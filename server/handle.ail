@@ -38,8 +38,24 @@ pub fn max_body(t Target) int
 
 pub DEFAULT_MAX_BODY := 1048576
 
+## More rewrites than this for one request is a loop: `500`.
+MAX_REWRITES := 10
+
 ## The reply to `req` (body read), which arrived on `ctx.port`.
-pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
+pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
+    mut req := first
+    mut t := first_t
+    # Rewrites change the path, then the route is chosen again for it.
+    mut rounds := 0
+    while t.site >= 0
+        next := mw.rewrite(t.chosen.settings, req) else break
+        if next.target == req.target
+            break
+        rounds += 1
+        if rounds > MAX_REWRITES
+            return msg.error_page(500)
+        req = next
+        t = target_of(ctx, req)
     if t.site == route.REDIRECT
         return to_https(req)
     if t.site < 0

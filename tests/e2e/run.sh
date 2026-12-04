@@ -48,6 +48,7 @@ global
     root $work/www
     files
     http2 on
+    rewrite /legacy/* -> /sub/{1}
     compress gzip, br, zstd
     header X-Test yes
     /api/*
@@ -137,6 +138,9 @@ expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr 
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
 expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
  404"
+
+# Rewrites.
+expect "rewrite" "$(curl_ "$H/legacy/")" "sub"
 
 # Authentication.
 expect "basic none" "$(code "$H/basic")" "401"

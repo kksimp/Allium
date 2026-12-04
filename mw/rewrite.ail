@@ -1,0 +1,65 @@
+## Rewrites (spec 3.5): `rewrite MATCH -> TO` changes the request's path
+## before routing goes on, as nginx's `rewrite ... last` does. TO may use
+## the placeholders, and `{1}` to `{9}`: a pattern's groups, or for a
+## prefix (`/old/*`) the rest of the path after it. A TO with a `?` sets the
+## query; otherwise the query is kept.
+use config
+use msg
+use route
+
+## The request after the first `rewrite` in `s` that matches its path, or
+## none when none does.
+@allow("expr.match.3") pub fn rewrite(s List[config.Setting], req msg.Request) msg.Request?
+    for st in config.find_all(s, "rewrite")
+        m := st.get("match") else continue
+        caps := match m
+            config.Value.Where(w) => matches(w, req.path) else continue
+            _ => continue
+        v := route.Vars(req: req, captures: caps)
+        to := route.expand(st.text("to", ""), v)
+        if not to.starts_with("/")
+            continue
+        return with_target(req, to)
+    none
+
+## The captures when matcher `w` matches `path`.
+@allow("expr.match.3") fn matches(w config.Matcher, path str) List[str]?
+    match w
+        config.Matcher.Exact(p) => if path == p then List[str]() else none
+        config.Matcher.Prefix(p) =>
+            rest := path.strip_prefix(p) else return none
+            [path, rest]
+        config.Matcher.Pattern(re, ic) =>
+            compiled := regex.compile(if ic then "(?i){re}" else re) else return none
+            c := regex.captures(compiled, path) else return none
+            [g else "" for g in c.groups]
+        _ => none
+
+## `req` sent to `to` (a path, with or without a query).
+fn with_target(req msg.Request, to str) msg.Request
+    mut r := req
+    if i := to.find("?")
+        r.path = to.slice(0, i)
+        r.query = to.slice(i + 1, to.len())
+    else
+        r.path = to
+    r.target = if r.query == "" then r.path else "{r.path}?{r.query}"
+    r
+
+fn rewrite_rules(text str) List[config.Setting]
+    c := config.parse(":80\n{text}\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    c.sites[0].settings
+
+fn get(path str, query str) msg.Request
+    msg.Request(method: "GET", target: path, path: path, query: query, version: "HTTP/1.1")
+
+@test fn rewrites()
+    s := rewrite_rules("    rewrite /old/* -> /new/\{1}\n    rewrite ~ ^/u/(\\d+)$ -> /user?id=\{1}\n    rewrite /x -> /y")
+    a := rewrite(s, get("/old/a/b", "q=1")) else get("", "")
+    assert_eq(a.target, "/new/a/b?q=1")
+    b := rewrite(s, get("/u/42", "")) else get("", "")
+    assert_eq((b.path, b.query), ("/user", "id=42"))
+    c := rewrite(s, get("/x", "")) else get("", "")
+    assert_eq(c.path, "/y")
+    assert(rewrite(s, get("/other", "")) == none)

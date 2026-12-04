@@ -35,9 +35,9 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
-| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
+| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite` | `use` and `chain` blocks |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `auth`, `limit`, `cors`, `errors`, `header`, `expires`, `hsts`, `compress` | `rewrite`, `cache`, `crawlers`, `tokens` |
+| Middleware | `allow`, `deny`, `auth`, `limit`, `cors`, `rewrite`, `errors`, `header`, `expires`, `hsts`, `compress` | `cache`, `crawlers`, `tokens` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
 The settings in the "not built" column, and global settings such as `admin`,
@@ -84,6 +84,19 @@ redirect.
 Inside the site, the route is chosen by the rules in
 [config.md](config.md#which-route-wins), and its settings (its own, then its
 parents') decide what happens.
+
+A `rewrite` in force for that route changes the path first, and the route
+is chosen again for the new one, as nginx's `rewrite ... last` does:
+
+```
+rewrite /blog/* -> /posts/{1}
+rewrite ~ ^/u/(\d+)$ -> /user?id={1}
+```
+
+`{1}` to `{9}` are a pattern's groups, or for a prefix the rest of the path
+after it. A target with a `?` replaces the query; otherwise the query is
+kept. The first matching line applies; more than ten rewrites for one
+request is a loop and gets `500`.
 
 ## The order of work for one request
 

@@ -89,6 +89,7 @@ pub BUILT := {
     "keepalive",
     "limit",
     "auth",
+    "rewrite",
     "cors",
     "errors",
     "methods",
