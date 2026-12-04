@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying, h2c and gRPC backends | h2c by `Upgrade`, HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |

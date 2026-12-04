@@ -24,9 +24,10 @@ mkdir -p .build
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
 "$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
+"$ail" build tests/e2e/grpc.ail -o "$work/grpc" || { echo "e2e: the gRPC server does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
@@ -181,6 +182,10 @@ chain tiny_limit
         respond 200 "hi {remote_user}"
     /tpl/*
         errors 404 -> /tpl.html template
+    /echo.Echo/*
+        proxy -> grpc://127.0.0.1:$gr
+    /h2up/*
+        proxy -> h2c://127.0.0.1:$gr
     /rfc7239/*
         proxy -> 127.0.0.1:$b1
             forwarded on
@@ -275,6 +280,7 @@ CONF
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
+"$work/grpc" serve "127.0.0.1:$gr" & pids+=($!)
 # Redis, for the redis provider, when it is installed.
 if command -v redis-server > /dev/null; then
     redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw > /dev/null & pids+=($!)
@@ -429,6 +435,10 @@ expect "oidc login" "$(curl_ -L -c "$work/jar" -b "$work/jar" "$H/sso/page")" "h
 expect "oidc session" "$(curl_ -b "$work/jar" "$H/sso/other")" "hi alice@test"
 expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/other")" "302"
 expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")" "400"
+expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
+expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
+expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
+expect "h2c backend" "$(code "$H/h2up/x")" "415"
 expect "templated error page" "$(curl_ "$H/tpl/a%3Cb%3E")" '<style>p { margin: 0 }</style><p>404 Not Found at /tpl/a&lt;b&gt;</p>'
 expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
 expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"

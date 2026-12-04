@@ -225,8 +225,8 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(u.settings, mut out)
         for sv in u.servers
             sc := sv.target.scheme
-            if sc != "http" and sc != "https"
-                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http or https")
+            if not BACKEND_SCHEMES.contains(sc)
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c or grpc")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
@@ -269,23 +269,27 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: the {s.text("kind", "")} provider is not built yet; the http, consul, etcd and redis providers are")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
-        elif (s.name == "proxy" or s.name == "mcp") and odd_scheme(s) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
+        elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c or grpc")
+        elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
         elif [
             "fastcgi",
             "scgi",
             "uwsgi",
-        ].contains(s.name) and odd_scheme(s) != "" and odd_scheme(s) != "https"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" {s.name} servers are not built yet; use host:port")
+        ].contains(s.name) and bad_scheme(s, ["http", "https"]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" {s.name} servers are not built yet; use host:port")
         unbuilt(s.children, mut out)
 
-## The first backend scheme of a `proxy` setting other than http and
-## https, or "".
-@allow("expr.match.3") fn odd_scheme(s config.Setting) str
+## The backend schemes `proxy` serves.
+BACKEND_SCHEMES := ["http", "https", "h2c", "grpc"]
+
+## The first backend scheme of setting `s` that is not in `allowed`, or "".
+@allow("expr.match.3") fn bad_scheme(s config.Setting, allowed List[str]) str
     for v in config.many_of(s.get("to"))
         match v
             config.Value.Dest(t) =>
-                if t.scheme != "http" and t.scheme != "https"
+                if t.scheme != "" and not allowed.contains(t.scheme)
                     return t.scheme
             _ => continue
     ""
@@ -1063,7 +1067,11 @@ fn h2_send(s http2.Stream, method str, r msg.Reply) int
         hs["content-length"] = "{r.length}"
     s.respond(r.status, hs) else return 0
     sent := h2_body(s, r.body, msg.bodiless(method, r.status))
-    s.finish(Map[str, str]()) else return sent
+    mut ts := Map[str, str]()
+    if tr := r.trailers
+        for t in tr.cell.get()
+            ts[t.name] = t.value
+    s.finish(ts) else return sent
     sent
 
 fn h2_body(s http2.Stream, body msg.Body, skip bool) int

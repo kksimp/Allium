@@ -31,7 +31,8 @@ A `proxy` line names its backends directly, or names an `upstream` whose
 `server` lines list them. Settings in the `proxy` block win over the
 upstream's. A target is `host:port`, or `http://` or `https://` with an
 optional path; an `https` backend is reached over TLS with its certificate
-verified.
+verified. `h2c://` and `grpc://` backends speak HTTP/2 (see
+[HTTP/2 and gRPC backends](#http2-and-grpc-backends)).
 
 A `server` marked `down` is left out. One marked `backup` gets requests only
 when every other backend is down.
@@ -381,12 +382,38 @@ full HTTP/1.1 head; either way it streams back as it arrives.
 `allium import` converts nginx's `scgi_pass` and `uwsgi_pass` with their
 `_param` and `_read_timeout` lines.
 
+## HTTP/2 and gRPC backends
+
+```
+api.example.com
+    /helloworld.Greeter/*
+        proxy -> grpc://10.0.0.7:50051, grpc://10.0.0.8:50051
+    /*
+        proxy -> h2c://10.0.0.9:8080
+```
+
+An `h2c://` or `grpc://` backend gets the request over cleartext HTTP/2
+with prior knowledge (RFC 9113 3.3); the two schemes mean the same thing.
+The reply is passed on as it arrives, so server-streaming calls stream, and
+the backend's trailers (`grpc-status`, `grpc-message` and any others) reach
+clients that speak HTTP/2. Balancing, retries, breakers, `header_up` and
+`header_down` work as for any backend. Clients reach gRPC routes over
+HTTP/2: TLS with ALPN `h2`, or `http2 on` on a plain port.
+
+- Each request opens its own backend connection; connections are not yet
+  pooled or multiplexed.
+- The request body is read whole before it is sent, so a bidirectional
+  call whose client waits for a reply before it finishes sending does not
+  work yet; unary, server-streaming and client-streaming calls do.
+- `grpcs://` (gRPC over TLS) waits on ALPN in AIL's TLS client.
+- Health checks speak HTTP/1.1; use `health tcp` for these backends.
+
 ## Not built yet
 
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
-[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http` or `https`
-(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI, SCGI or uwsgi server is
+[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
+`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like). A FastCGI, SCGI or uwsgi server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
 PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not

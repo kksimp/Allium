@@ -195,6 +195,8 @@ fn attempt_one(
     s List[config.Setting],
     v route.Vars,
 ) msg.Reply ! Failed
+    if b.target.scheme == "h2c" or b.target.scheme == "grpc"
+        return h2_attempt(pool, g, b, req, v)
     # With `proxy_protocol on` every connection starts with the client's
     # addresses (PROXY protocol v1), so it serves that client only.
     pp := bool_opt(g.opts, "proxy_protocol", false)

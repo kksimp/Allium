@@ -1,0 +1,330 @@
+## HTTP/2 to backends (spec 3.3): `h2c://` and `grpc://` targets get the
+## request over cleartext HTTP/2 with prior knowledge (RFC 9113 3.3), one
+## request per connection, and the reply comes back as it arrives, with
+## its trailers (which gRPC needs) passed on to HTTP/2 clients.
+##
+## This is a small client: the connection carries stream 1 only, honours
+## the backend's flow-control windows and frame size, opens its own
+## receive window as data is passed on, and answers SETTINGS and PING.
+use config
+use http1
+use msg
+use route
+use std.net.http2
+
+## RFC 9113 frame types.
+FRAME_DATA := 0
+FRAME_HEADERS := 1
+FRAME_RST := 3
+FRAME_SETTINGS := 4
+FRAME_PING := 6
+FRAME_GOAWAY := 7
+FRAME_WINDOW := 8
+FRAME_CONTINUATION := 9
+
+## The largest frame payload Allium accepts (its SETTINGS_MAX_FRAME_SIZE is
+## the default) and the longest header block it reads.
+H2_FRAME_MAX := 16384
+H2_HEADERS_MAX := 262144
+
+H2_PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+## One backend connection and its one stream.
+struct H2Up
+    conn net.Conn
+    buf bytes = b""
+    hp http2.Hpack
+    conn_win int = 65535
+    stream_win int = 65535
+    init_win int = 65535
+    max_frame int = 16384
+    ## The response header block, then the trailers.
+    head List[http2.Field] = []
+    trailers List[http2.Field] = []
+    blocks int = 0
+    blk bytes = b""
+    blk_end bool = false
+    in_blk bool = false
+    data List[bytes] = []
+    ended bool = false
+    rst int = -1
+
+fn frame_of(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16) & 255)
+    h.push_u8((n >> 8) & 255)
+    h.push_u8(n & 255)
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h).concat(payload)
+
+fn u32_bytes(v int) bytes
+    mut h := List[u8]()
+    h.push_u32_be(v)
+    bytes.from_list(h)
+
+fn H2Up.put(mut self, frame bytes) ! Fail
+    self.conn.write_bytes(frame) else err
+        return Fail(msg: "{err}")
+
+## Reads one whole frame: (type, flags, stream, payload).
+fn H2Up.frame(mut self)(int, int, int, bytes) ! str
+    while true
+        if self.buf.len() >= 9
+            n := (self.buf[0].to_int() << 16) | (self.buf[1].to_int() << 8) | self.buf[2].to_int()
+            if n > H2_FRAME_MAX
+                return "the backend sent a frame of {n} bytes, over {H2_FRAME_MAX}"
+            if self.buf.len() >= 9 + n
+                ty := self.buf[3].to_int()
+                flags := self.buf[4].to_int()
+                sid := self.buf.u32_be(5) & 2147483647
+                payload := self.buf[9..9 + n]
+                self.buf = self.buf[9 + n..]
+                return (ty, flags, sid, payload)
+        chunk := self.conn.read_bytes(65536) else err
+            return "{err}"
+        if chunk.len() == 0
+            return "the backend closed the connection"
+        self.buf = self.buf.concat(chunk)
+    return "unreachable"
+
+## The payload of a DATA or HEADERS frame without padding and priority.
+fn h2_body(ty int, flags int, data bytes) bytes ! str
+    mut at := 0
+    mut end := data.len()
+    if (flags & 8) != 0
+        if end == 0
+            return "a padded frame with no pad length"
+        at = 1
+        end -= data[0].to_int()
+    if ty == FRAME_HEADERS and (flags & 32) != 0
+        at += 5
+    if at > end
+        return "a frame's padding is longer than the frame"
+    data[at..end]
+
+## Handles one frame from the backend.
+fn H2Up.pump(mut self) ! Fail
+    got := self.frame()?
+    ty := got.0
+    flags := got.1
+    sid := got.2
+    p := got.3
+    if ty == FRAME_SETTINGS
+        if (flags & 1) == 0
+            mut at := 0
+            while at + 6 <= p.len()
+                id := p.u16_be(at)
+                v := p.u32_be(at + 2)
+                if id == 4
+                    self.stream_win += v - self.init_win
+                    self.init_win = v
+                elif id == 5
+                    self.max_frame = v.min(H2_FRAME_MAX)
+                at += 6
+            self.put(frame_of(FRAME_SETTINGS, 1, 0, b""))?
+    elif ty == FRAME_WINDOW and p.len() >= 4
+        inc := p.u32_be(0) & 2147483647
+        if sid == 0
+            self.conn_win += inc
+        elif sid == 1
+            self.stream_win += inc
+    elif ty == FRAME_PING
+        if (flags & 1) == 0
+            self.put(frame_of(FRAME_PING, 1, 0, p))?
+    elif ty == FRAME_GOAWAY
+        if p.len() >= 4 and (p.u32_be(0) & 2147483647) < 1 and not self.ended
+            return Fail(msg: "the backend refused the request (GOAWAY)")
+    elif ty == FRAME_RST and sid == 1
+        self.rst = if p.len() >= 4 then p.u32_be(0) else 0
+        self.ended = true
+    elif ty == FRAME_HEADERS and sid == 1
+        self.blk = h2_body(ty, flags, p)?
+        self.blk_end = (flags & 1) != 0
+        if (flags & 4) != 0
+            self.block_done()?
+        else
+            self.in_blk = true
+    elif ty == FRAME_CONTINUATION and sid == 1 and self.in_blk
+        self.blk = self.blk.concat(p)
+        if self.blk.len() > H2_HEADERS_MAX
+            return Fail(msg: "the backend's header block is over {H2_HEADERS_MAX} bytes")
+        if (flags & 4) != 0
+            self.block_done()?
+    elif ty == FRAME_DATA and sid == 1
+        body := h2_body(ty, flags, p)?
+        if body.len() > 0
+            self.data.push(body)
+        if p.len() > 0
+            # The data is passed on as it comes, so the windows open again.
+            n := u32_bytes(p.len())
+            self.put(frame_of(FRAME_WINDOW, 0, 0, n).concat(frame_of(FRAME_WINDOW, 0, 1, n)))?
+        if (flags & 1) != 0
+            self.ended = true
+
+fn H2Up.block_done(mut self) ! Fail
+    fields := self.hp.decode(self.blk) else err
+        return Fail(msg: "a bad header block: {err}")
+    self.blk = b""
+    self.in_blk = false
+    if self.blocks == 0
+        # An informational (1xx) head is passed over.
+        if fields.any(|f| f.name == ":status" and f.value.starts_with("1"))
+            return
+        self.head = fields
+    else
+        self.trailers.extend(fields)
+    self.blocks += 1
+    if self.blk_end
+        self.ended = true
+
+## Opens the connection: the preface and an empty SETTINGS.
+fn h2_open(conn net.Conn) H2Up ! str
+    mut up := H2Up(conn: conn, hp: http2.decoder())
+    up.put(H2_PREFACE.concat(frame_of(FRAME_SETTINGS, 0, 0, b"")))?
+    up
+
+## Sends the request: its header block (split into CONTINUATION frames as
+## needed) and its body within the backend's windows.
+fn H2Up.send(mut self, fields List[http2.Field], body bytes) ! Fail
+    block := http2.encode(fields)
+    mut at := 0
+    mut first := true
+    while first or at < block.len()
+        n := (block.len() - at).min(self.max_frame)
+        last := at + n == block.len()
+        flags := (if last then 4 else 0) | (if first and body.len() == 0 then 1 else 0)
+        ty := if first then FRAME_HEADERS else FRAME_CONTINUATION
+        self.put(frame_of(ty, flags, 1, block[at..at + n]))?
+        at += n
+        first = false
+    mut sent := 0
+    while sent < body.len()
+        while self.conn_win <= 0 or self.stream_win <= 0
+            self.pump()?
+            if self.ended
+                return Fail(msg: "the backend ended the stream before the request was sent")
+        n := (body.len() - sent).min(self.conn_win).min(self.stream_win).min(self.max_frame)
+        fin := sent + n == body.len()
+        self.put(frame_of(FRAME_DATA, if fin then 1 else 0, 1, body[sent..sent + n]))?
+        self.conn_win -= n
+        self.stream_win -= n
+        sent += n
+
+## Reads until the response head has arrived; its status.
+fn H2Up.read_head(mut self) int ! str
+    while self.blocks == 0
+        if self.ended
+            if self.rst >= 0
+                return "the backend reset the stream (code {self.rst})"
+            return "the backend ended the stream with no reply"
+        self.pump()?
+    for f in self.head
+        if f.name == ":status"
+            return f.value.to_int() else return "a bad :status"
+    return "the reply has no :status"
+
+## The next piece of the body; empty at its end.
+fn H2Up.next_data(mut self) bytes ! str
+    while self.data.len() == 0
+        if self.ended
+            if self.rst > 0
+                return "the backend reset the stream (code {self.rst})"
+            return b""
+        self.pump()?
+    self.data.remove_at(0)
+
+## The request's header fields: the pseudo-headers, then the headers the
+## HTTP/1.1 proxy would send, without those HTTP/2 forbids (RFC 9113
+## 8.2.2), and `te: trailers` when the client asked for trailers (gRPC).
+fn h2_fields(req msg.Request, g Group, b Backend, v route.Vars) List[http2.Field]
+    hs := up_headers(req, g, b, v)
+    mut authority := ""
+    for h in hs
+        if h.name == "host"
+            authority = h.value
+    mut out := [
+        http2.Field(name: ":method", value: req.method),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":authority", value: authority),
+        http2.Field(name: ":path", value: upstream_target(req, g.opts, b)),
+    ]
+    for h in hs
+        if [
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "te",
+        ].contains(h.name)
+            continue
+        out.push(http2.Field(name: h.name.to_lower(), value: h.value))
+    if req.header_all("te").any(|t| t.to_lower().contains("trailers"))
+        out.push(http2.Field(name: "te", value: "trailers"))
+    out
+
+## The backend state a body source reads from.
+struct H2Body
+    up H2Up
+    trailers Mutex[List[msg.Header]]
+
+## One attempt against an HTTP/2 backend.
+fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.Reply ! Failed
+    if req.wants_websocket()
+        return failed(502, "{b.key}: WebSocket over an HTTP/2 backend is not supported", false)
+    conn := dial_backend(b, g.opts)?
+    begin(pool, b)
+    gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
+    conn.set_timeout(gap_ms)
+    mut up := h2_open(conn) else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "{b.key}: {err}", true)
+    up.send(h2_fields(req, g, b, v), req.body) else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "{b.key}: {err}", true)
+    status := up.read_head() else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "{b.key}: {err}", false)
+    mut r := msg.Reply(status: status, handler: "proxy", upstream: b.target.text(), length: -1)
+    for f in up.head
+        if f.name.starts_with(":") or f.name == "content-length" or HOP.contains(f.name)
+            continue
+        r.headers.push(msg.Header(name: f.name, value: f.value))
+    edit_headers(mut r.headers, g.opts, "header_down", v)
+    note_load(pool, g, b, r.headers)
+    cell := Mutex(List[msg.Header]())
+    st := ref H2Body(up: up, trailers: cell)
+    r.trailers = msg.Trailers(cell: cell)
+    r.body = msg.Body.Stream(msg.Source(next: || h2_piece(st), done: |ok| h2_done(pool, b, st)))
+    if req.method == "HEAD" or status == 204 or status == 304
+        r.length = 0
+    r
+
+fn h2_piece(st ref H2Body) bytes ! str
+    p := st.up.next_data()?
+    if p.len() == 0
+        mut ts := List[msg.Header]()
+        for f in st.up.trailers
+            if not f.name.starts_with(":")
+                ts.push(msg.Header(name: f.name, value: f.value))
+        st.trailers.set(ts)
+    p
+
+fn h2_done(pool Pool, b Backend, st ref H2Body)
+    st.up.conn.close()
+    end(pool, b)
+
+@test fn h2_frames_and_fields()
+    f := frame_of(FRAME_PING, 1, 0, b"12345678")
+    assert_eq(f.len(), 17)
+    assert_eq(f[3].to_int(), FRAME_PING)
+    padded := b"\x02ab\x00\x00"
+    assert_eq(h2_body(FRAME_DATA, 8, padded) else b"bad", b"ab")
+    assert((h2_body(FRAME_DATA, 8, b"\x09ab") else b"bad") == b"bad")
