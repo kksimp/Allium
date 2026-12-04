@@ -44,6 +44,11 @@ to renew.
   `allium: serving port 443` when it does. Port 80 serves from the start.
 - A renewed certificate replaces the old one on the open listener; new
   connections get it at once, and open ones are not touched.
+- A reload or a configuration provider that adds a name starts its
+  certificate within seconds, without a restart. When the name joins an
+  existing certificate (a site that gains an address), the certificate is
+  ordered again with every name, since a stored certificate that lacks one
+  can't be renewed in place.
 
 ## Wildcard certificates (DNS-01)
 
@@ -171,7 +176,7 @@ the same account across machines.
 back-off, the state file, and the locks. `tests/acme/run.sh` gets a wildcard
 certificate end to end: Allium against Pebble, answering DNS-01 with signed
 RFC 2136 updates to a small DNS server built on dnspython, and a second
-certificate through TLS-ALPN-01, then serving HTTPS with both. The Cloudflare provider is covered by unit tests only,
+certificate through TLS-ALPN-01, then serving HTTPS with both, and a third name added by a reload. The Cloudflare provider is covered by unit tests only,
 since checking it for real needs a Cloudflare account. The protocol is tested in AIL
 against Pebble, Let's Encrypt's test CA (`tools/acme-interop/run.sh` in the
 AIL repository). Nothing in Allium's tests contacts a real CA. Never point a

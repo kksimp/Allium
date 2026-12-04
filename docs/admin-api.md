@@ -108,7 +108,7 @@ and routes in force. It updates every two seconds from `/status`,
 tab. It may run only its own script, reach only the admin listener, and
 can't be framed by another site.
 
-## Configuration from an HTTP endpoint or a key-value store
+## Configuration from providers
 
 Sites can also come from a service that knows what should be served, as
 with Traefik's providers:
@@ -127,6 +127,8 @@ global
 | `consul` | Consul's HTTP API | the value at `key` (`GET /v1/kv/KEY?raw`) |
 | `etcd` | etcd's HTTP gateway (v3) | the value at `key` (`POST /v3/kv/range`) |
 | `redis` | `HOST:PORT` or `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]` | the string at `key` (`GET`) |
+| `docker` | the Docker Engine API over HTTP | the labels of the running containers (below) |
+| `kubernetes` | the Kubernetes API over HTTP | the Ingress resources (below) |
 
 `key` is `allium/config` unless set. A key that is not set is an empty
 configuration.
@@ -143,9 +145,61 @@ The history above records the configurations Allium was given; each one is
 served with the providers' current answers added. Adding or removing a
 `provider` line needs a restart.
 
+### Docker
+
+```
+global
+    provider docker http://127.0.0.1:2375
+```
+
+Each running container with an `allium.host` label is served:
+
+| Label | Meaning |
+|---|---|
+| `allium.host` | Site addresses, comma-separated, as in the file: `app.example.com`, `http://app.internal:8080`. Required. |
+| `allium.port` | The container port to send to. Default: the lowest TCP port it exposes. |
+| `allium.path` | A route pattern such as `/api/*`. Default: the whole site. |
+| `allium.network` | The network whose address is used. Default: the first. |
+| `allium.enable` | `false` leaves the container out. |
+
+Containers with the same addresses and path form one group of backends,
+so replicas share the load. Label values are checked before they reach the
+configuration; a container whose labels are not plain addresses, paths and
+numbers is left out and logged. The Docker socket itself
+(`/var/run/docker.sock`) waits on Unix sockets in AIL
+([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)); until then,
+reach it through a socket proxy that serves the API over HTTP and allows
+only `GET /containers/json`.
+
+### Kubernetes
+
+```
+global
+    provider kubernetes http://127.0.0.1:8001
+```
+
+Allium reads `networking.k8s.io/v1` Ingress resources whose
+`ingressClassName` is `allium` or unset. Each rule's host becomes a site
+(with automatic HTTPS), each path a route, and each backend the service's
+cluster name, `SERVICE.NAMESPACE.svc:PORT`. A `Prefix` path matches itself
+and everything under it; `Exact` matches itself. The address is the API
+server over HTTP, as `kubectl proxy` serves it beside Allium in the same pod;
+the API server's HTTPS port waits on TLS client options in AIL
+([kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)). Service
+ports must be numbers, and TLS secrets are not read yet: certificates come
+from ACME.
+
+### Ports and certificates
+
+A provider can add sites, routes and backends but not listening ports, so
+the file must already open the ports its sites use: for HTTPS sites, any
+HTTPS site in the file opens 80 and 443. Names a provider or a reload adds
+get their automatic certificates within seconds, without a restart.
+
 ## Not built yet
 
 - Patching part of the configuration, and sending it as JSON instead of text.
-- The Docker and Kubernetes providers (spec 3.8); `run` refuses them by name.
+- The Docker provider over the Unix socket, and Kubernetes over the API
+  server's HTTPS port (above).
 - TLS to Redis (`rediss://`), and watching a key instead of reading it on a
   timer.

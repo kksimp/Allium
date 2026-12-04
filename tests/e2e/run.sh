@@ -33,6 +33,8 @@ printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$
 mkdir -p "$work/v1/kv/allium"
 printf 'http://consul.test:%s\n    respond 200 "from consul"\n' "$http" > "$work/v1/kv/allium/consul"
 printf 'http://etcd.test:%s\n    respond 200 "from etcd"\n' "$http" > "$work/etcd.conf"
+mkdir -p "$work/docker/containers"
+printf '[{"Names":["/one"],"State":"running","Labels":{"allium.host":"http://docker.test:%s","allium.port":"%s"},"NetworkSettings":{"Networks":{"lo":{"IPAddress":"127.0.0.1"}}}}]' "$http" "$b1" > "$work/docker/containers/json"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
@@ -81,6 +83,7 @@ global
     provider consul http://127.0.0.1:$http key allium/consul every 1s
     provider etcd http://127.0.0.1:$b1 key $work/etcd.conf every 1s
     provider redis redis://:pw@127.0.0.1:$rds/1 key allium/redis every 1s
+    provider docker http://127.0.0.1:$http/docker every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
@@ -148,6 +151,8 @@ chain tiny_limit
     /provided/*
         root $work
     /v1/kv/*
+        root $work
+    /docker/*
         root $work
         files
     /rolled
@@ -433,6 +438,7 @@ for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "changed" ]
 expect "provider change" "$(curl_ -H 'Host: provided.test' "$H/")" "changed"
 expect "consul provider" "$(curl_ -H 'Host: consul.test' "$H/")" "from consul"
 expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
+expect "docker provider" "$(curl_ -H 'Host: docker.test' "$H/x" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
 if command -v redis-server > /dev/null; then
     expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
 fi

@@ -266,8 +266,8 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
-        elif s.name == "provider" and not PROVIDER_KINDS.contains(s.text("kind", ""))
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: the {s.text("kind", "")} provider is not built yet; the http, consul, etcd and redis providers are")
+        elif s.name == "provider" and s.text("endpoint", "").starts_with("unix:")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: providers over Unix sockets are not built yet; use an http:// address")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
@@ -482,7 +482,9 @@ fn serve(
         .checks_of(first.plan, first.pool)
         .concat(proxy.stream_checks(c.streams, first.pool))
         g.add(spawn proxy.run_check(first.pool, chk))
-    if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
+    if auto.len() > 0
+        or sources.len() > 0
+        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -493,7 +495,7 @@ fn serve(
             sh,
         ))
     if wants_stapling(c, plan, auto, [o.index for o in opened])
-        g.add(spawn ocsp_loop(c, auto, [o.l for o in opened], [o.index for o in opened], sh))
+        g.add(spawn ocsp_loop(c, [o.l for o in opened], [o.index for o in opened], sh))
     mut addrs := [o.l.addr() for o in opened]
     addrs.extend([s.l.addr() for s in streams])
     ports := addrs.join(", ")

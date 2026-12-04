@@ -250,11 +250,12 @@ fn wants_stapling(c config.Config, plan route.Plan, auto List[AutoCert], idx Lis
 ## listeners `ls` (plan ports `idx`). Each minute it reapplies them, since
 ## loading new certificates drops them; it fetches them again every
 ## OCSP_EVERY_MS, or at once when a listener's certificates change.
-fn ocsp_loop(c config.Config, auto List[AutoCert], ls List[net.Listener], idx List[int], sh Shared)
+fn ocsp_loop(c config.Config, ls List[net.Listener], idx List[int], sh Shared)
     root := storage_root(c)
     mut kept := [Stapled() for _ in ls]
     while not sh.stopping.load()
         live := sh.live.get()
+        auto := auto_certs(c, live.plan)
         now := time.mono_ns() / 1000000
         for i in 0..ls.len()
             if sh.stopping.load()

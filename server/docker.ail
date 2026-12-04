@@ -1,0 +1,168 @@
+## The Docker provider (spec 3.8): `provider docker URL` reads the running
+## containers from the Docker Engine API and serves each one that carries
+## an `allium.host` label, as Traefik does with its labels.
+##
+## URL is the API over HTTP, such as a docker-socket-proxy at
+## `http://127.0.0.1:2375`; the Unix socket itself waits on kksimp/ail#2269.
+##
+## Labels:
+##
+##     allium.host     site addresses, comma-separated (required)
+##     allium.port     the container port to send to (default: the only
+##                     or lowest TCP port it exposes)
+##     allium.path     a route pattern (default: the whole site)
+##     allium.network  the network whose address is used (default: the first)
+##     allium.enable   `false` leaves the container out
+##
+## Containers with the same addresses and path are one backend group, so
+## replicas share the load. Label values are checked before they reach the
+## configuration, so a label can't add settings of its own.
+use config
+use route
+use std.regex
+
+## One container's route.
+struct DockerRoute
+    hosts str
+    path str
+    target str
+
+## The configuration the containers at `base` describe, as text.
+fn docker_value(base str) str ! Fail
+    mut o := net.options()
+    o.timeout_ms = 10000
+    url := "{base.strip_suffix("/") else base}/containers/json"
+    got := net.request("GET", url, o) else err
+        return Fail(msg: "can't reach docker at {base}: {err}")
+    if got.status != 200
+        return Fail(msg: "docker at {base} answered {got.status}")
+    doc := parse_json(got.body) else return Fail(msg: "docker at {base} did not answer JSON")
+    list := doc.as_arr() else return Fail(msg: "docker at {base} did not answer a list")
+    docker_config(list)
+
+## The configuration text for the containers in `list` (the API's
+## answer to `GET /containers/json`).
+fn docker_config(list List[Json]) str
+    mut routes := List[DockerRoute]()
+    for c in list
+        if r := docker_route(c)
+            routes.push(r)
+    mut sites := List[str]()
+    mut paths := Map[str, Map[str, List[str]]]()
+    for r in routes
+        if not paths.contains(r.hosts)
+            sites.push(r.hosts)
+            paths[r.hosts] = Map[str, List[str]]()
+        mut by_path := paths[r.hosts]
+        mut ts := by_path.get(r.path) else List[str]()
+        if not ts.contains(r.target)
+            ts.push(r.target)
+        by_path[r.path] = ts
+        paths[r.hosts] = by_path
+    mut out := List[str]()
+    for hosts in sites
+        out.push(hosts)
+        by_path := paths[hosts]
+        mut keys := by_path.keys()
+        keys.sort()
+        for path in keys
+            targets := by_path[path].join(", ")
+            if path == ""
+                out.push("    proxy -> {targets}")
+            else
+                out.push("    {path}")
+                out.push("        proxy -> {targets}")
+        out.push("")
+    out.join("\n")
+
+## The route of one container, or none when it has no usable labels.
+fn docker_route(c Json) DockerRoute?
+    mut found := List[Json]()
+    if l := c.get("Labels")
+        found.push(l)
+    if found.len() == 0
+        return none
+    labels := found[0]
+    hosts := labels.str("allium.host") else return none
+    name := (c.arr("Names") else List[Json]()).map(|n| n.as_str() else "").join(",")
+    if (labels.str("allium.enable") else "true").to_lower() == "false"
+        return none
+    if (c.str("State") else "running") != "running"
+        return none
+    clean := hosts.split(",").map(|h| h.trim()).filter(|h| h != "")
+    host_re := regex.compile(r"^(https?://)?(\*\.)?[A-Za-z0-9.-]*(:[0-9]{1,5})?$") else return none
+    if clean.len() == 0 or not clean.all(|h| host_re.is_match(h))
+        io.eprint("allium: docker {name}: allium.host {hosts} is not a list of site addresses")
+        return none
+    path := labels.str("allium.path") else ""
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]*$") else return none
+    if path != "" and not path_re.is_match(path)
+        io.eprint("allium: docker {name}: allium.path {path} is not a route pattern")
+        return none
+    port := docker_port(c, labels) else
+        io.eprint("allium: docker {name}: no allium.port label and no exposed TCP port")
+        return none
+    ip := docker_ip(c, labels.str("allium.network") else "") else
+        io.eprint("allium: docker {name}: no network address")
+        return none
+    target := if ip.contains(":") then "[{ip}]:{port}" else "{ip}:{port}"
+    DockerRoute(hosts: clean.join(", "), path: path, target: target)
+
+fn docker_port(c Json, labels Json) int?
+    if p := labels.str("allium.port")
+        n := p.trim().to_int() else return none
+        return if n > 0 and n < 65536 then n else none
+    mut best := 0
+    for x in c.arr("Ports") else List[Json]()
+        if (x.str("Type") else "tcp") != "tcp"
+            continue
+        n := x.int("PrivatePort") else continue
+        if best == 0 or n < best
+            best = n
+    if best == 0 then none else best
+
+fn docker_ip(c Json, network str) str?
+    mut nets := Json.Null
+    if ns := c.get("NetworkSettings")
+        if n := ns.get("Networks")
+            nets = n
+    mut names := [m.key for m in (nets.as_obj() else [])]
+    names.sort()
+    for n in names
+        if network != "" and n != network
+            continue
+        mut v := Json.Null
+        if got := nets.get(n)
+            v = got
+        ip := v.str("IPAddress") else ""
+        if route.parse_ip(ip) != none
+            return ip
+        ip6 := v.str("GlobalIPv6Address") else ""
+        if route.parse_ip(ip6) != none
+            return ip6
+    none
+
+@test fn containers_become_sites()
+    answer := r"""
+    [
+        {"Names":["/web1"],"State":"running","Labels":{"allium.host":"app.test:8080"},
+         "Ports":[{"PrivatePort":3000,"Type":"tcp"},{"PrivatePort":9229,"Type":"tcp"}],
+         "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}},
+        {"Names":["/web2"],"State":"running","Labels":{"allium.host":"app.test:8080"},
+         "Ports":[{"PrivatePort":3000,"Type":"tcp"}],
+         "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.3"}}}},
+        {"Names":["/api"],"State":"running","Labels":{"allium.host":"app.test:8080","allium.path":"/api/*","allium.port":"9000"},
+         "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.4"}}}},
+        {"Names":["/off"],"State":"running","Labels":{"allium.host":"off.test","allium.enable":"false"}},
+        {"Names":["/evil"],"State":"running","Labels":{"allium.host":"x.test\n    root /etc"},
+         "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.9"}}}}
+    ]"""
+    list := (parse_json(answer) else Json.Null).as_arr() else List[Json]()
+    text := docker_config(list)
+    assert_eq(
+        text,
+        "app.test:8080\n    proxy -> 172.17.0.2:3000, 172.17.0.3:3000\n    /api/*\n        proxy -> 172.17.0.4:9000\n",
+    )
+    c := config.parse(text, "docker") else err
+        unreachable("{err}")
+    assert_eq(c.sites.len(), 1)

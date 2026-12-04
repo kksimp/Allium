@@ -1,7 +1,9 @@
-## Dynamic configuration from an HTTP endpoint or a key-value store
-## (spec 3.8): `provider http URL`, `provider consul URL`, `provider etcd
-## URL` or `provider redis ADDRESS`, each with `[key NAME]` (stores; default
-## `allium/config`) and `[every DURATION]`, in the global block.
+## Dynamic configuration from an HTTP endpoint, a key-value store, Docker
+## or Kubernetes (spec 3.8): `provider http URL`, `provider consul URL`,
+## `provider etcd URL` or `provider redis ADDRESS`, each with `[key NAME]`
+## (stores; default `allium/config`), and `provider docker URL` and
+## `provider kubernetes URL` (server/docker.ail, server/kube.ail), all with
+## `[every DURATION]`, in the global block.
 ##
 ## The endpoint, or the value at the key, holds sites, routes, upstreams,
 ## chains and stream blocks, either as `allium.conf` text or as the JSON
@@ -18,7 +20,7 @@ use route
 PROVIDER_EVERY_MS := 10000
 
 ## The kinds of provider that are built.
-pub PROVIDER_KINDS := ["http", "consul", "etcd", "redis"]
+pub PROVIDER_KINDS := ["http", "consul", "etcd", "redis", "docker", "kubernetes"]
 
 ## One `provider` line.
 struct Source
@@ -43,7 +45,10 @@ fn http_providers(g List[config.Setting]) List[Source]
 
 ## How a source is named in messages.
 fn Source.name(self) str
-    if self.kind == "http" then self.endpoint else "{self.kind} {self.endpoint} key {self.key}"
+    match self.kind
+        "http" => self.endpoint
+        "docker" | "kubernetes" => "{self.kind} {self.endpoint}"
+        _ => "{self.kind} {self.endpoint} key {self.key}"
 
 ## What source `p` serves, as a configuration with no global block.
 fn fetch_provided(p Source) config.Config ! str
@@ -58,6 +63,8 @@ fn provider_value(p Source) str ! Fail
         "consul" => consul_value(p.endpoint, p.key)
         "etcd" => etcd_value(p.endpoint, p.key)
         "redis" => redis_value(p.endpoint, p.key)
+        "docker" => docker_value(p.endpoint)
+        "kubernetes" => kube_value(p.endpoint)
         _ => http_value(p.endpoint)
 
 fn http_value(url str) str ! Fail
