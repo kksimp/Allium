@@ -121,8 +121,6 @@ Notes on method:
   an answer and count as errors, and Allium's numbers swing from run to
   run. A tool with any errors can't lead a row, so Allium can't pass these
   rows until that runtime change lands.
-- **Unconfirmed setups.** The Envoy AI Gateway, Kong and agentgateway
-  configurations follow those projects' documentation but have not yet run
-  on a benchmark host; the first run may need small corrections, which the
-  harness reports as a tool that did not start or answered wrongly. The
-  first runs, on 2026-12-04, needed fixes only for LiteLLM.
+- **Checked setups.** Every AI gateway's configuration has run on a
+  benchmark host (2026-12-04); only LiteLLM needed changes (a master key, and
+  time for its database setup).
