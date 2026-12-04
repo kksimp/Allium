@@ -65,7 +65,7 @@ main.ail              the `allium` program: calls cli.run
 ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
-dns01/                ACME DNS-01 challenges: the Cloudflare, RFC 2136, deSEC, Route 53 and command providers, the propagation check
+dns01/                ACME DNS-01 challenges: the Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 and command providers, the propagation check
 cli/                  the command line (docs/cli.md), including `allium build --with`
 ext/                  the interface extensions implement (docs/extensions.md)
 extensions/           the extensions compiled in: none here; `allium build` rewrites it in its copy

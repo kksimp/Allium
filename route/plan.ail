@@ -301,5 +301,10 @@ fn text_of(ch Chosen) str
     assert_eq((r53.provider, r53.key, r53.secret, r53.zone), ("route53", "AKID", "SECRET", "Z123"))
     desec := cert_of(config.find(c.sites[1].settings, "tls")).dns
     assert_eq((desec.provider, desec.token), ("desec", "TOKEN"))
+    do_text := "*.d.example.com\n    tls\n        dns digitalocean DOTOKEN\n    respond 204\n"
+    dc := config.parse(do_text, "t") else err
+        unreachable("{err}")
+    ocean := cert_of(config.find(dc.sites[0].settings, "tls")).dns
+    assert_eq((ocean.provider, ocean.token), ("digitalocean", "DOTOKEN"))
     hook := cert_of(config.find(c.sites[2].settings, "tls")).dns
     assert_eq((hook.provider, hook.command), ("exec", "/usr/local/bin/dns-hook"))

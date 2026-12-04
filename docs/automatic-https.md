@@ -71,6 +71,7 @@ check it, and removes it again.
 | Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API, with an API token that may edit the zone's DNS (Zone, DNS, Edit) |
 | RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates sent to the zone's primary server over TCP, signed with TSIG (`hmac-sha256` by default, or `hmac-sha384`, `hmac-sha512`): BIND, Knot, PowerDNS and Windows DNS all accept them |
 | deSEC | `dns desec TOKEN` | the deSEC API, with an API token of the account that owns the domain |
+| DigitalOcean | `dns digitalocean TOKEN` | the DigitalOcean API, with a personal access token that may update the domain's records |
 | Route 53 | `dns route53 KEY_ID SECRET [zone ZONE_ID]` | the Amazon Route 53 API, signed with Signature Version 4, with an access key allowed `route53:ListHostedZonesByName`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange` |
 | Any other host | `dns exec COMMAND` | a program of your own, run as `COMMAND present NAME VALUE` and later `COMMAND cleanup NAME VALUE` |
 
@@ -81,7 +82,9 @@ server itself. For Cloudflare the zone is the longest suffix of the name that
 the token can see, and the check asks the zone's name servers, found through
 the resolver in `/etc/resolv.conf`.
 
-For deSEC the domain is the one of the account that owns the name, and new
+For DigitalOcean the domain is the longest suffix of the name that the
+account has, and each challenge value is a record of its own with a TTL of 30
+seconds. For deSEC the domain is the one of the account that owns the name, and new
 record sets get deSEC's smallest TTL, 3600 seconds; when deSEC asks Allium to
 slow down (HTTP 429), it waits as long as deSEC says, up to a minute, and
 tries again. For Route 53 the hosted zone is the public zone whose name is
@@ -210,7 +213,7 @@ the same account across machines.
 back-off, the state file, and the locks. `tests/acme/run.sh` gets a wildcard
 certificate end to end: Allium against Pebble, answering DNS-01 with signed
 RFC 2136 updates to a small DNS server built on dnspython, and a second
-certificate through TLS-ALPN-01, then serving HTTPS with both, and a third name added by a reload. The Cloudflare, deSEC and Route 53 providers are
+certificate through TLS-ALPN-01, then serving HTTPS with both, and a third name added by a reload. The Cloudflare, deSEC, DigitalOcean and Route 53 providers are
 covered by unit tests only, since checking them for real needs an account;
 the Route 53 signature is checked against AWS's own Signature Version 4 test
 vector, and the `exec` provider by running a hook script. The protocol is tested in AIL
@@ -221,7 +224,8 @@ test at Let's Encrypt's production directory; use its staging directory
 
 ## What's next
 
-- More DNS providers (Google Cloud DNS, DigitalOcean, Hetzner and others);
+- More DNS providers, such as Google Cloud DNS (which needs RSA signing in
+  AIL) and Hetzner;
   until then, `dns exec` reaches them.
 - On-demand certificates guarded by an `ask` endpoint. These wait on a hook
   in AIL's TLS server for names that match no certificate

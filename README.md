@@ -30,7 +30,7 @@ and none of them is a release.
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | built |
 | M4 Proxy | load balancing, health checks, retries, connection reuse | built, with DNS service discovery (SRV, A and AAAA), WebSocket, FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, and TCP and UDP streams |
 | M5 Middleware | authentication, rate limits, CORS, error pages, compression | built: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) |
-| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | built, with cluster storage locks and DNS-01 through Cloudflare, RFC 2136, deSEC, Route 53 or a command; on-demand TLS waits on kksimp/ail#2277 |
+| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | built, with cluster storage locks and DNS-01 through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command; on-demand TLS waits on kksimp/ail#2277 |
 | M7 Dynamic config | admin API, metrics | built: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
 | M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | started: QUIC frames, packets and transport parameters, HTTP/3 frames and QPACK; packet protection waits on kksimp/ail#2291 |
 | M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`); binary upgrade waits on kksimp/ail#2314 and #2278 |
