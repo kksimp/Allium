@@ -38,7 +38,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `allium reload` and `allium stop`, `user` (giving root up after binding) | socket handoff |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as

@@ -538,6 +538,7 @@ expect "admin history" "$(curl_ "$A/history" | grep -o '"source":"[a-z]*"' | pas
 expect "admin rollback" "$(curl_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
 expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
 expect "admin purge" "$(curl_ -X POST -d '{"prefix":""}' "$A/cache/purge" | grep -c '"purged"')" "1"
+expect "admin dashboard" "$(curl_ "$A/" | grep -c '<title>Allium</title>') $(curl_ -D - -o /dev/null "$A/" | grep -ic '^x-frame-options: DENY')" "1 1"
 expect "admin metrics" "$(curl_ "$A/metrics" | grep -c '^allium_build_info{')" "1"
 
 # watch on: saving the file reloads it.

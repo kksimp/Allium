@@ -34,6 +34,7 @@ the default once AIL's standard library has Unix sockets.
 
 | Method and path | Does |
 |---|---|
+| `GET /` | the dashboard (below) |
 | `GET /config` | the configuration in force, as JSON (the structured model of spec section 4.5) |
 | `GET /config/text` | the text it was loaded from |
 | `POST /config` | checks the `allium.conf` text in the body and puts it in force |
@@ -96,8 +97,18 @@ $ curl -s http://127.0.0.1:2019/status
 
 `not_after` is `null` for a certificate that has not been obtained yet.
 
+## Dashboard
+
+Opening the admin address in a browser (`http://127.0.0.1:2019/`) shows the
+dashboard: requests a second per site with a two-minute graph, totals and
+`5xx` counts, backend health, certificates and their expiry, and the sites
+and routes in force. It updates every two seconds from `/status`,
+`/metrics` and `/config`, so it shows nothing the API doesn't. With a
+`token_file`, the page asks for the token once and keeps it for the browser
+tab. It may run only its own script, reach only the admin listener, and
+can't be framed by another site.
+
 ## Not built yet
 
-- The dashboard (spec 3.7).
 - Patching part of the configuration, and sending it as JSON instead of text.
 - Docker, Kubernetes and key-value configuration providers (spec 3.8).

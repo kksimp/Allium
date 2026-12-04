@@ -172,7 +172,10 @@ fn admin_conn(conn net.Conn, a Admin, path str, started route.Plan, sh Shared)
     send_admin(conn, admin_answer(r, a, path, started, sh))
 
 fn send_admin(conn net.Conn, r AdminReply)
-    conn.write("HTTP/1.1 {r.status} {reason(r.status)}\r\ncontent-type: {r.ctype}\r\ncontent-length: {r.body.byte_len()}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{r.body}") else
+    # The dashboard may run only its own inline script, talk only to this
+    # listener, and never be framed by another page.
+    guard := "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+    conn.write("HTTP/1.1 {r.status} {reason(r.status)}\r\ncontent-type: {r.ctype}\r\ncontent-length: {r.body.byte_len()}\r\ncache-control: no-store\r\n{guard}connection: close\r\n\r\n{r.body}") else
         conn.close()
         return
     conn.close()
@@ -246,7 +249,9 @@ fn admin_refusal(r AdminReq, a Admin) AdminReply?
                 status: 403,
                 body: json_error(["requests from web pages are refused"]),
             )
-    if a.token != ""
+    # The dashboard page holds no data: it asks for the token itself.
+    page := r.method == "GET" and (r.path == "/" or r.path == "/dashboard")
+    if a.token != "" and not page
         got := r.headers.get("authorization") else ""
         if not crypto.ct_eq(hash.sha256_bytes(got), hash.sha256_bytes("Bearer {a.token}"))
             return AdminReply(status: 401, body: json_error(["a bearer token is needed"]))
@@ -258,6 +263,8 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
         return no
     get := r.method == "GET" or r.method == "HEAD"
     post := r.method == "POST"
+    if (r.path == "/" or r.path == "/dashboard") and get
+        return AdminReply(status: 200, body: DASHBOARD, ctype: "text/html; charset=utf-8")
     if r.path == "/config" and get
         h := sh.history.get()
         if h.len() == 0
@@ -340,6 +347,8 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
             ctype: "text/plain; version=0.0.4; charset=utf-8",
         )
     known := [
+        "/",
+        "/dashboard",
         "/config",
         "/config/text",
         "/reload",

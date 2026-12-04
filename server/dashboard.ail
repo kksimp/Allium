@@ -1,0 +1,188 @@
+## The dashboard (spec 3.7): one page on the admin listener, at `/`, that
+## shows the sites and routes, live traffic, backend health and
+## certificates. It is static: the page reads `/status`, `/metrics` and
+## `/config` from the same listener every two seconds, so it shows nothing
+## the API doesn't, and with a token set it asks for it and sends it as the
+## API requires.
+
+## The page itself, with its styles and script inline (the admin listener
+## serves nothing else).
+DASHBOARD := r"""
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Allium</title>
+    <style>
+    :root { --bg: #f7f7f5; --card: #fff; --ink: #1d1f21; --dim: #6b7075; --line: #e3e3df; --ok: #1f8a4c; --bad: #c0392b; --warn: #b7791f; --accent: #5b6cff; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #141518; --card: #1d1f23; --ink: #e8e8e6; --dim: #9a9ea4; --line: #2c2f34; --ok: #3cc178; --bad: #ef6b5b; --warn: #e0a33a; --accent: #8c98ff; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; }
+    header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; padding: 20px 24px 8px; }
+    h1 { font-size: 20px; margin: 0; letter-spacing: .02em; }
+    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 10px; }
+    .facts { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--dim); }
+    .facts b { color: var(--ink); font-weight: 600; }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 12px 24px 32px; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+    section.wide { grid-column: 1 / -1; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+    th { font-weight: 600; color: var(--dim); font-size: 12px; }
+    td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+    .up { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+    .down { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
+    .soon { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+    .empty { color: var(--dim); }
+    code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    svg { display: block; width: 100%; height: 64px; margin-bottom: 8px; }
+    #err { color: var(--bad); padding: 0 24px; }
+    @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+    @media (max-width: 480px) { header, main { padding-left: 16px; padding-right: 16px; } }
+    </style>
+    </head>
+    <body>
+    <header>
+      <h1>Allium</h1>
+      <div class="facts" id="facts"></div>
+    </header>
+    <div id="err" role="alert"></div>
+    <main>
+      <section class="wide"><h2>Traffic</h2><svg id="spark" viewBox="0 0 300 64" preserveAspectRatio="none" aria-label="Requests a second, last two minutes"></svg><table id="traffic"></table></section>
+      <section><h2>Backends</h2><table id="backends"></table></section>
+      <section><h2>Certificates</h2><table id="certs"></table></section>
+      <section class="wide"><h2>Sites and routes</h2><table id="sites"></table></section>
+    </main>
+    <script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+    let token = sessionStorage.getItem('allium-token') || '';
+    let last = null, history = [];
+
+    async function get(path) {
+      const headers = token ? {Authorization: 'Bearer ' + token} : {};
+      const r = await fetch(path, {headers, cache: 'no-store'});
+      if (r.status === 401) {
+        token = prompt('Admin API token') || '';
+        sessionStorage.setItem('allium-token', token);
+        throw new Error('the admin API needs its token');
+      }
+      if (!r.ok) throw new Error(path + ' answered ' + r.status);
+      return path === '/metrics' ? r.text() : r.json();
+    }
+
+    function since(s) {
+      const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+      return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm ' + (s % 60) + 's';
+    }
+
+    function counters(text) {
+      const sites = {};
+      for (const line of text.split('\n')) {
+        let m = line.match(/^allium_requests_total\{site="([^"]*)",code="(\d+)"\} (\d+)/);
+        if (m) {
+          const s = sites[m[1]] = sites[m[1]] || {req: 0, err: 0, bytes: 0};
+          s.req += +m[3];
+          if (+m[2] >= 500) s.err += +m[3];
+        }
+        m = line.match(/^allium_response_bytes_total\{site="([^"]*)"\} (\d+)/);
+        if (m) (sites[m[1]] = sites[m[1]] || {req: 0, err: 0, bytes: 0}).bytes = +m[2];
+      }
+      return sites;
+    }
+
+    function bytes(n) {
+      const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+      while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+      return (i ? n.toFixed(1) : n) + ' ' + u[i];
+    }
+
+    function traffic(text, now) {
+      const cur = counters(text);
+      const rows = [];
+      let total = 0;
+      for (const [site, c] of Object.entries(cur).sort()) {
+        const p = last && last.sites[site];
+        const dt = last ? (now - last.at) / 1000 : 0;
+        const rate = p && dt > 0 ? Math.max(0, (c.req - p.req) / dt) : 0;
+        total += rate;
+        rows.push('<tr><td><code>' + esc(site || '(no site)') + '</code></td><td class="n">' + rate.toFixed(1) + '</td><td class="n">' + c.req + '</td><td class="n">' + c.err + '</td><td class="n">' + bytes(c.bytes) + '</td></tr>');
+      }
+      last = {at: now, sites: cur};
+      history.push(total);
+      if (history.length > 60) history.shift();
+      $('traffic').innerHTML = '<tr><th>Site</th><th class="n">Requests/s</th><th class="n">Requests</th><th class="n">5xx</th><th class="n">Sent</th></tr>' + (rows.join('') || '<tr><td class="empty" colspan="5">No requests yet</td></tr>');
+      const max = Math.max(1, ...history);
+      const pts = history.map((v, i) => (i * 300 / 59).toFixed(1) + ',' + (62 - v / max * 58).toFixed(1));
+      $('spark').innerHTML = '<polyline fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke" points="' + pts.join(' ') + '"/>';
+    }
+
+    function routeText(r) {
+      return (r.matchers || []).map(m => m.kind === 'Prefix' ? m.path + '*' : (m.path || m.pattern || m.kind)).join(' ') || '/';
+    }
+
+    function handlerText(settings) {
+      const names = ['proxy', 'files', 'fastcgi', 'scgi', 'uwsgi', 'respond', 'redirect', 'mcp'];
+      const h = (settings || []).find(s => names.includes(s.name));
+      if (!h) return '';
+      const to = h.values && h.values.to;
+      const dests = to && to.kind === 'Many' ? to.items : to ? [to] : [];
+      const t = dests.map(d => d.t ? (d.t.upstream || d.t.host + ':' + d.t.port) : (d.s || '')).filter(Boolean);
+      return h.name + (t.length ? ' → ' + t.join(', ') : '');
+    }
+
+    function sites(cfg) {
+      const rows = [];
+      const walk = (site, routes, depth) => {
+        for (const r of routes || []) {
+          rows.push('<tr><td></td><td style="padding-left:' + (8 + depth * 16) + 'px"><code>' + esc(routeText(r)) + '</code></td><td>' + esc(handlerText(r.settings)) + '</td></tr>');
+          walk(site, r.routes, depth + 1);
+        }
+      };
+      for (const s of cfg.sites || []) {
+        rows.push('<tr><td><code>' + esc(s.addresses.map(a => a.text).join(', ')) + '</code></td><td></td><td>' + esc(handlerText(s.settings)) + '</td></tr>');
+        walk(s, s.routes, 0);
+      }
+      for (const st of cfg.streams || []) rows.push('<tr><td><code>stream :' + esc(st.port) + '</code></td><td></td><td>' + esc(handlerText(st.settings)) + '</td></tr>');
+      $('sites').innerHTML = '<tr><th>Site</th><th>Route</th><th>Handler</th></tr>' + rows.join('');
+    }
+
+    function status(st) {
+      $('facts').innerHTML = [
+        ['Version', st.version], ['Uptime', since(st.uptime_seconds)], ['Configuration', '#' + st.config_id],
+        ['Reloads', st.reloads], ['In flight', st.in_flight], ['Ports', st.ports.map(p => p.port + (p.tls ? ' (TLS)' : '')).join(', ') || 'none'],
+      ].map(([k, v]) => k + ' <b>' + esc(v) + '</b>').join('');
+      $('backends').innerHTML = '<tr><th>Backend</th><th>State</th><th class="n">Active</th><th class="n">Failures</th></tr>' + (st.backends.map(b =>
+        '<tr><td><code>' + esc(b.backend) + '</code></td><td><span class="pill ' + (b.up ? 'up">up' : 'down">down') + '</span></td><td class="n">' + b.active + '</td><td class="n">' + b.failures + '</td></tr>'
+      ).join('') || '<tr><td class="empty" colspan="4">No backends</td></tr>');
+      $('certs').innerHTML = '<tr><th>Names</th><th>Source</th><th>Expires</th></tr>' + (st.certificates.map(c => {
+        let exp = '<span class="pill down">not yet obtained</span>';
+        if (c.not_after) {
+          const days = Math.floor((Date.parse(c.not_after) - Date.now()) / 86400000);
+          exp = '<span class="pill ' + (days < 14 ? 'soon' : 'up') + '">' + days + ' days</span>';
+        }
+        return '<tr><td><code>' + esc(c.names.join(', ')) + '</code></td><td>' + esc(c.source) + '</td><td>' + exp + '</td></tr>';
+      }).join('') || '<tr><td class="empty" colspan="3">No certificates</td></tr>');
+    }
+
+    let configId = -1;
+    async function tick() {
+      try {
+        const [st, metrics] = await Promise.all([get('/status'), get('/metrics')]);
+        status(st);
+        traffic(metrics, Date.now());
+        if (st.config_id !== configId) { sites(await get('/config')); configId = st.config_id; }
+        $('err').textContent = '';
+      } catch (e) {
+        $('err').textContent = 'Not updated: ' + e.message;
+      }
+    }
+    tick();
+    setInterval(tick, 2000);
+    </script>
+    </body>
+    </html>
+    """
