@@ -1,0 +1,13 @@
+# Allium documentation
+
+Start with the [README](../README.md) for what Allium is and where it stands.
+
+| Document | Read it to |
+|---|---|
+| [v1-spec.md](v1-spec.md) | learn what v1 contains, how it is configured and built, and the performance bar it must clear |
+| [cli.md](cli.md) | use the `allium` command: its commands, options and exit codes |
+| [development.md](development.md) | build Allium, run its tests, find your way around the code, and contribute |
+| [benchmarks.md](benchmarks.md) | see how Allium is compared with nginx and the other servers, run the comparison, and read the results |
+
+Every change that alters behaviour updates these documents in the same pull
+request, so they always describe the code on `main`.

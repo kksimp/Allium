@@ -5,8 +5,8 @@
 #   tools/test.sh cli        only the command-line tests
 #
 # 1. The AIL pin in .ail-version matches version/version.ail.
-# 2. `ail fmt --check` and `ail check` over the package and the tools.
-# 3. `ail test` runs every @test in the package and the tools.
+# 2. `ail fmt --check` and `ail check` over the package and the standalone programs (tools/clitest, bench/report).
+# 3. `ail test` runs every @test in them.
 # 4. `ail build` writes .build/allium, and tools/clitest runs tests/cli/*.test against it.
 # 5. `bash -n` on every shell script.
 set -euo pipefail
@@ -17,6 +17,9 @@ ail="$(tools/ail.sh --path)"
 fail=0
 step() { echo "== $*" >&2; }
 bad() { echo "FAIL: $*" >&2; fail=1; }
+
+# The standalone AIL programs beside the package (each checked and tested on its own).
+PROGRAMS="tools/clitest/clitest.ail bench/report/report.ail"
 
 ail_files() { git ls-files '*.ail'; git ls-files --others --exclude-standard '*.ail'; }
 
@@ -32,11 +35,11 @@ if [ -z "$only" ]; then
 
     step "check"
     "$ail" check --no-tests . || bad "ail check ."
-    "$ail" check --no-tests tools/clitest/clitest.ail || bad "ail check tools/clitest"
+    for p in $PROGRAMS; do "$ail" check --no-tests "$p" || bad "ail check $p"; done
 
     step "unit tests"
     "$ail" test . || bad "ail test ."
-    "$ail" test tools/clitest/clitest.ail || bad "ail test tools/clitest"
+    for p in $PROGRAMS; do "$ail" test "$p" || bad "ail test $p"; done
 
     step "shell"
     for f in $(git ls-files '*.sh'); do bash -n "$f" || bad "bash -n $f"; done

@@ -105,7 +105,8 @@ if [ -n "$need_apt" ]; then
     $sudo_cmd apt-get update -q >/dev/null && $sudo_cmd apt-get install -y -q $need_apt >/dev/null
 fi
 
-work="$here/work"
+# Scratch space outside the repository (`ail test` copies the package directory).
+work="${XDG_CACHE_HOME:-$HOME/.cache}/allium/bench"
 mkdir -p "$work/www" "$work/tls" "$work/conf"
 [ -s "$work/www/1k.bin" ] || head -c 1024 /dev/zero | tr '\0' 'a' > "$work/www/1k.bin"
 [ -s "$work/www/100m.bin" ] || head -c 104857600 /dev/zero > "$work/www/100m.bin"
@@ -134,7 +135,6 @@ build_h2o() {
     rm -rf "$ctx"; mkdir -p "$ctx"
     git clone -q "$H2O_REPO" "$ctx/h2o"
     git -C "$ctx/h2o" -c advice.detachedHead=false checkout -q "$H2O_COMMIT"
-    git -C "$ctx/h2o" submodule update -q --init --recursive
     cp "$here/images/h2o/Dockerfile" "$ctx/"
     docker build -q --network host -t "$h2o_image" "$ctx" >/dev/null
     rm -rf "$ctx"
@@ -145,7 +145,7 @@ PREFIX=allium-bench
 cleanup() { docker ps -aq --filter "name=$PREFIX-" | xargs -r docker rm -f >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-# A config with @THREADS@ replaced by the server core count, in bench/work/conf.
+# A config with @THREADS@ replaced by the server core count, in the scratch space.
 conf() { sed "s/@THREADS@/$threads/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
 
 # Open files per server: 200,000, or the most this host lets a container have.
@@ -192,8 +192,8 @@ start_tool() {
             drun server "$SERVER_CPUS" -e GOMAXPROCS="$threads" -v "$here/tools/traefik/traefik.yml:/etc/traefik/traefik.yml:ro" \
                 -v "$here/tools/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro" "$TRAEFIK_IMAGE" ;;
         varnish:cache)
-            drun server "$SERVER_CPUS" -v "$here/tools/varnish/default.vcl:/etc/varnish/default.vcl:ro" --tmpfs /var/lib/varnish:exec \
-                "$VARNISH_IMAGE" varnishd -F -f /etc/varnish/default.vcl -a :8080 -s malloc,256m -p thread_pools="$threads" ;;
+            drun server "$SERVER_CPUS" -v "$here/tools/varnish/default.vcl:/etc/varnish/default.vcl:ro" \
+                "$VARNISH_IMAGE" varnishd -F -n /tmp/varnishd -f /etc/varnish/default.vcl -a :8080 -s malloc,256m -p thread_pools="$threads" ;;
         allium:*)
             # Allium joins a row once the milestone that builds its feature lands (v1 spec section 6).
             local bin="$root/.build/allium" cf="$here/tools/allium/$kind.conf"
@@ -251,15 +251,15 @@ load() {
     case "$(row_kind "$row")" in proxy | balance | cache) cpus="$LOAD_CPUS_PROXY" ;; *) cpus="$LOAD_CPUS_DIRECT" ;; esac
     n="$(cpu_count "$cpus")"
     case "$row" in
-        2) taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --latency "$url" > "$file" 2>&1 ;;
-        4) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --latency -H 'Connection: close' "$url" > "$file" 2>&1 ;;
+        2) taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
+        4) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Connection: close' "$url" > "$file" 2>&1 ;;
         5)
             taskset -c "$cpus" h2load -t "$n" -c 64 -m 100 -D "$secs" --log-file "$work/h2load.log" "$url" > "$file" 2>&1
             # h2load prints no percentiles; its log has each request's time in microseconds (third column).
             awk '{ print $3 }' "$work/h2load.log" | sort -n | awk '{ v[NR] = $1 } END { if (NR) { i = int(NR * 0.99); if (i < 1) i = 1; printf "p99_us: %d\n", v[i] } }' >> "$file"
             rm -f "$work/h2load.log" ;;
-        10) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
-        *) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --latency "$url" > "$file" 2>&1 ;;
+        10) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
+        *) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
     esac
 }
 
