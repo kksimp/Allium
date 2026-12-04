@@ -1,0 +1,405 @@
+## QUIC's wire format (RFC 9000), the parts that need no keys: variable-
+## length integers (section 16), frames (section 19) and transport
+## parameters (section 18). Packet protection waits on AIL
+## (kksimp/ail#2291); these are written and fuzzed ahead of it.
+
+## A QUIC transport error (RFC 9000 20.1): its code and why.
+pub error struct QuicError "{self.reason} (QUIC error {self.code})"
+    pub code int
+    pub reason str
+
+## Transport error codes (RFC 9000 20.1).
+pub FRAME_ENCODING_ERROR := 7
+pub PROTOCOL_VIOLATION := 10
+pub TRANSPORT_PARAMETER_ERROR := 8
+
+## The largest value a variable-length integer holds (2^62 - 1).
+pub VARINT_MAX := 4611686018427387903
+
+fn qerr(code int, reason str) QuicError
+    QuicError(code: code, reason: reason)
+
+## Bytes being read, and where.
+pub struct Cursor
+    pub b bytes
+    pub at int = 0
+
+pub fn cursor(b bytes) Cursor
+    Cursor(b: b)
+
+## Bytes left to read.
+pub fn Cursor.left(self) int
+    self.b.len() - self.at
+
+## One byte.
+pub fn Cursor.byte(mut self) int ! QuicError
+    if self.at >= self.b.len()
+        return qerr(FRAME_ENCODING_ERROR, "truncated")
+    v := self.b[self.at].to_int()
+    self.at += 1
+    v
+
+## `n` bytes.
+pub fn Cursor.take(mut self, n int) bytes ! QuicError
+    if n < 0 or n > self.left()
+        return qerr(FRAME_ENCODING_ERROR, "truncated")
+    out := self.b[self.at..self.at + n]
+    self.at += n
+    out
+
+## A variable-length integer (RFC 9000 16): the top two bits of the first
+## byte give its length, 1, 2, 4 or 8 bytes.
+pub fn Cursor.varint(mut self) int ! QuicError
+    first := self.byte()?
+    n := 1 << (first >> 6)
+    mut v := first & 63
+    for _ in 1..n
+        v = (v << 8) | self.byte()?
+    v
+
+## Appends `v` as a variable-length integer, in the fewest bytes.
+pub fn put_varint(mut out List[u8], v int)
+    if v < 64
+        out.push(v.to_u8())
+    elif v < 16384
+        out.push((64 | (v >> 8)).to_u8())
+        out.push((v & 255).to_u8())
+    elif v < 1073741824
+        out.push((128 | (v >> 24)).to_u8())
+        out.push(((v >> 16) & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+        out.push((v & 255).to_u8())
+    else
+        out.push((192 | (v >> 56)).to_u8())
+        for s in [48, 40, 32, 24, 16, 8, 0]
+            out.push(((v >> s) & 255).to_u8())
+
+## The bytes of `v` as a variable-length integer.
+pub fn varint_bytes(v int) bytes
+    mut out := List[u8]()
+    put_varint(mut out, v)
+    bytes.from_list(out)
+
+## One range of acknowledged packet numbers, both ends included.
+pub struct AckRange
+    pub lo int
+    pub hi int
+
+## A QUIC frame (RFC 9000 19).
+pub enum Frame
+    Padding(n int)
+    Ping
+    ## Ranges from the largest down; `delay` in the peer's units; ECN
+    ## counts (ect0, ect1, ce) when `ecn`.
+    Ack(ranges List[AckRange], delay int, ecn bool, ect0 int, ect1 int, ce int)
+    ResetStream(id int, code int, final_size int)
+    StopSending(id int, code int)
+    Crypto(offset int, data bytes)
+    NewToken(token bytes)
+    Stream(id int, offset int, data bytes, fin bool)
+    MaxData(max int)
+    MaxStreamData(id int, max int)
+    MaxStreams(bidi bool, max int)
+    DataBlocked(limit int)
+    StreamDataBlocked(id int, limit int)
+    StreamsBlocked(bidi bool, limit int)
+    NewConnectionId(seq int, retire_prior_to int, cid bytes, reset_token bytes)
+    RetireConnectionId(seq int)
+    PathChallenge(data bytes)
+    PathResponse(data bytes)
+    ## `app` for an application close (0x1d), which has no frame type.
+    ConnectionClose(app bool, code int, frame_type int, reason str)
+    HandshakeDone
+
+## Every frame in a packet's payload.
+pub fn parse_frames(payload bytes) List[Frame] ! QuicError
+    mut c := cursor(payload)
+    mut out := List[Frame]()
+    while c.left() > 0
+        out.push(parse_frame(mut c)?)
+    if out.len() == 0
+        return qerr(PROTOCOL_VIOLATION, "a packet with no frames")
+    out
+
+## The next frame at `c`.
+pub fn parse_frame(mut c Cursor) Frame ! QuicError
+    t := c.varint()?
+    if t == 0
+        mut n := 1
+        while c.left() > 0 and c.b[c.at].to_int() == 0
+            c.at += 1
+            n += 1
+        return Frame.Padding(n)
+    if t == 1
+        return Frame.Ping
+    if t == 2 or t == 3
+        return parse_ack(mut c, t == 3)
+    if t == 4
+        id := c.varint()?
+        code := c.varint()?
+        return Frame.ResetStream(id: id, code: code, final_size: c.varint()?)
+    if t == 5
+        id := c.varint()?
+        return Frame.StopSending(id: id, code: c.varint()?)
+    if t == 6
+        off := c.varint()?
+        n := c.varint()?
+        if off + n > VARINT_MAX
+            return qerr(FRAME_ENCODING_ERROR, "CRYPTO past the largest offset")
+        return Frame.Crypto(offset: off, data: c.take(n)?)
+    if t == 7
+        n := c.varint()?
+        if n == 0
+            return qerr(FRAME_ENCODING_ERROR, "an empty NEW_TOKEN")
+        return Frame.NewToken(c.take(n)?)
+    if t >= 8 and t <= 15
+        id := c.varint()?
+        off := if (t & 4) != 0 then c.varint()? else 0
+        n := if (t & 2) != 0 then c.varint()? else c.left()
+        if off + n > VARINT_MAX
+            return qerr(FRAME_ENCODING_ERROR, "STREAM past the largest offset")
+        return Frame.Stream(id: id, offset: off, data: c.take(n)?, fin: (t & 1) != 0)
+    if t == 16
+        return Frame.MaxData(c.varint()?)
+    if t == 17
+        id := c.varint()?
+        return Frame.MaxStreamData(id: id, max: c.varint()?)
+    if t == 18 or t == 19
+        n := c.varint()?
+        if n > 1152921504606846976
+            return qerr(FRAME_ENCODING_ERROR, "MAX_STREAMS over 2^60")
+        return Frame.MaxStreams(t == 18, n)
+    if t == 20
+        return Frame.DataBlocked(c.varint()?)
+    if t == 21
+        id := c.varint()?
+        return Frame.StreamDataBlocked(id: id, limit: c.varint()?)
+    if t == 22 or t == 23
+        n := c.varint()?
+        if n > 1152921504606846976
+            return qerr(FRAME_ENCODING_ERROR, "STREAMS_BLOCKED over 2^60")
+        return Frame.StreamsBlocked(t == 22, n)
+    if t == 24
+        seq := c.varint()?
+        prior := c.varint()?
+        n := c.byte()?
+        if n < 1 or n > 20 or prior > seq
+            return qerr(FRAME_ENCODING_ERROR, "a malformed NEW_CONNECTION_ID")
+        cid := c.take(n)?
+        return Frame.NewConnectionId(
+            seq: seq,
+            retire_prior_to: prior,
+            cid: cid,
+            reset_token: c.take(16)?,
+        )
+    if t == 25
+        return Frame.RetireConnectionId(c.varint()?)
+    if t == 26
+        return Frame.PathChallenge(c.take(8)?)
+    if t == 27
+        return Frame.PathResponse(c.take(8)?)
+    if t == 28 or t == 29
+        code := c.varint()?
+        ft := if t == 28 then c.varint()? else 0
+        n := c.varint()?
+        reason := c.take(n)?
+        return Frame.ConnectionClose(
+            app: t == 29,
+            code: code,
+            frame_type: ft,
+            reason: reason.to_str() else "",
+        )
+    if t == 30
+        return Frame.HandshakeDone
+    qerr(FRAME_ENCODING_ERROR, "unknown frame type {t}")
+
+fn parse_ack(mut c Cursor, ecn bool) Frame ! QuicError
+    largest := c.varint()?
+    delay := c.varint()?
+    count := c.varint()?
+    first := c.varint()?
+    if first > largest
+        return qerr(FRAME_ENCODING_ERROR, "an ACK range below zero")
+    mut ranges := [AckRange(lo: largest - first, hi: largest)]
+    mut lo := largest - first
+    for _ in 0..count
+        gap := c.varint()?
+        n := c.varint()?
+        hi := lo - gap - 2
+        if hi < 0 or hi - n < 0
+            return qerr(FRAME_ENCODING_ERROR, "an ACK range below zero")
+        ranges.push(AckRange(lo: hi - n, hi: hi))
+        lo = hi - n
+    mut e0 := 0
+    mut e1 := 0
+    mut ce := 0
+    if ecn
+        e0 = c.varint()?
+        e1 = c.varint()?
+        ce = c.varint()?
+    Frame.Ack(ranges: ranges, delay: delay, ecn: ecn, ect0: e0, ect1: e1, ce: ce)
+
+## Appends frame `f` in its wire form.
+pub fn put_frame(mut out List[u8], f Frame)
+    match f
+        Frame.Padding(n) =>
+            for _ in 0..n
+                out.push(0.to_u8())
+        Frame.Ping => out.push(1.to_u8())
+        Frame.Ack(ranges, delay, ecn, e0, e1, ce) =>
+            put_varint(mut out, if ecn then 3 else 2)
+            put_varint(mut out, ranges[0].hi)
+            put_varint(mut out, delay)
+            put_varint(mut out, ranges.len() - 1)
+            put_varint(mut out, ranges[0].hi - ranges[0].lo)
+            for i in 1..ranges.len()
+                put_varint(mut out, ranges[i - 1].lo - ranges[i].hi - 2)
+                put_varint(mut out, ranges[i].hi - ranges[i].lo)
+            if ecn
+                put_varint(mut out, e0)
+                put_varint(mut out, e1)
+                put_varint(mut out, ce)
+        Frame.ResetStream(id, code, size) =>
+            put_varint(mut out, 4)
+            put_varint(mut out, id)
+            put_varint(mut out, code)
+            put_varint(mut out, size)
+        Frame.StopSending(id, code) =>
+            put_varint(mut out, 5)
+            put_varint(mut out, id)
+            put_varint(mut out, code)
+        Frame.Crypto(off, data) =>
+            put_varint(mut out, 6)
+            put_varint(mut out, off)
+            put_varint(mut out, data.len())
+            out.push_bytes(data)
+        Frame.NewToken(token) =>
+            put_varint(mut out, 7)
+            put_varint(mut out, token.len())
+            out.push_bytes(token)
+        Frame.Stream(id, off, data, fin) =>
+            # Always with its length, so more frames may follow.
+            put_varint(mut out, 8 | 2 | (if off > 0 then 4 else 0) | (if fin then 1 else 0))
+            put_varint(mut out, id)
+            if off > 0
+                put_varint(mut out, off)
+            put_varint(mut out, data.len())
+            out.push_bytes(data)
+        Frame.MaxData(n) =>
+            put_varint(mut out, 16)
+            put_varint(mut out, n)
+        Frame.MaxStreamData(id, n) =>
+            put_varint(mut out, 17)
+            put_varint(mut out, id)
+            put_varint(mut out, n)
+        Frame.MaxStreams(bidi, n) =>
+            put_varint(mut out, if bidi then 18 else 19)
+            put_varint(mut out, n)
+        Frame.DataBlocked(n) =>
+            put_varint(mut out, 20)
+            put_varint(mut out, n)
+        Frame.StreamDataBlocked(id, n) =>
+            put_varint(mut out, 21)
+            put_varint(mut out, id)
+            put_varint(mut out, n)
+        Frame.StreamsBlocked(bidi, n) =>
+            put_varint(mut out, if bidi then 22 else 23)
+            put_varint(mut out, n)
+        Frame.NewConnectionId(seq, prior, cid, token) =>
+            put_varint(mut out, 24)
+            put_varint(mut out, seq)
+            put_varint(mut out, prior)
+            out.push(cid.len().to_u8())
+            out.push_bytes(cid)
+            out.push_bytes(token)
+        Frame.RetireConnectionId(seq) =>
+            put_varint(mut out, 25)
+            put_varint(mut out, seq)
+        Frame.PathChallenge(data) =>
+            put_varint(mut out, 26)
+            out.push_bytes(data)
+        Frame.PathResponse(data) =>
+            put_varint(mut out, 27)
+            out.push_bytes(data)
+        Frame.ConnectionClose(app, code, ft, reason) =>
+            put_varint(mut out, if app then 29 else 28)
+            put_varint(mut out, code)
+            if not app
+                put_varint(mut out, ft)
+            r := reason.to_bytes()
+            put_varint(mut out, r.len())
+            out.push_bytes(r)
+        Frame.HandshakeDone => out.push(30.to_u8())
+
+## The wire form of `frames`.
+pub fn frames_bytes(frames List[Frame]) bytes
+    mut out := List[u8]()
+    for f in frames
+        put_frame(mut out, f)
+    bytes.from_list(out)
+
+@test fn varints_round_trip()
+    for v in [
+        0,
+        37,
+        63,
+        64,
+        15293,
+        16383,
+        16384,
+        494878333,
+        1073741823,
+        1073741824,
+        151288809941952652,
+        VARINT_MAX,
+    ]
+        mut c := cursor(varint_bytes(v))
+        assert_eq(c.varint() else -1, v)
+        assert_eq(c.left(), 0)
+    # RFC 9000 appendix A.1's examples.
+    for ex in [
+        (b"\xc2\x19\x7c\x5e\xff\x14\xe8\x8c", 151288809941952652),
+        (b"\x9d\x7f\x3e\x7d", 494878333),
+        (b"\x7b\xbd", 15293),
+        (b"\x25", 37),
+        (b"\x40\x25", 37),
+    ]
+        mut c := cursor(ex.0)
+        assert_eq(c.varint() else -1, ex.1)
+
+@test fn frames_round_trip()
+    frames := [
+        Frame.Ping,
+        Frame.Ack(
+            ranges: [AckRange(lo: 7, hi: 10), AckRange(lo: 2, hi: 4)],
+            delay: 25,
+            ecn: false,
+            ect0: 0,
+            ect1: 0,
+            ce: 0,
+        ),
+        Frame.Crypto(offset: 0, data: b"hello"),
+        Frame.Stream(id: 4, offset: 100, data: b"data", fin: true),
+        Frame.Stream(id: 0, offset: 0, data: b"", fin: false),
+        Frame.MaxStreams(bidi: true, max: 100),
+        Frame.NewConnectionId(
+            seq: 1,
+            retire_prior_to: 0,
+            cid: b"\x01\x02\x03\x04",
+            reset_token: b"0123456789abcdef",
+        ),
+        Frame.ConnectionClose(app: false, code: 10, frame_type: 6, reason: "bad"),
+        Frame.ConnectionClose(app: true, code: 256, frame_type: 0, reason: ""),
+        Frame.HandshakeDone,
+        Frame.Padding(3),
+    ]
+    got := parse_frames(frames_bytes(frames)) else err
+        unreachable("{err}")
+    assert_eq(got.len(), frames.len())
+    assert_eq(frames_bytes(got), frames_bytes(frames))
+
+@test fn bad_frames_are_errors()
+    # Empty, a truncated CRYPTO, an unknown type, an ACK range below zero.
+    for b in [b"", b"\x06\x00\x05ab", b"\x1f", b"\x02\x05\x00\x00\x09"]
+        got := parse_frames(b) else continue
+        unreachable("parsed {got.len()} frames from a bad payload")

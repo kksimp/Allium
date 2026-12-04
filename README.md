@@ -32,7 +32,8 @@ and none of them is a release.
 | M5 Middleware | authentication, rate limits, CORS, error pages, compression | in review: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; semantic caching to come |
 | M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review, with cluster storage locks; on-demand TLS to come |
 | M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
-| M8 to M9 | HTTP/3, migration | not started |
+| M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | started: QUIC frames, packets and transport parameters, HTTP/3 frames and QPACK; packet protection waits on kksimp/ail#2291 |
+| M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd) |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every

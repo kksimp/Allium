@@ -3,8 +3,11 @@
 ## each with generated inputs; `tools/fuzz.sh` runs each as a coverage-guided
 ## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
 use config
+use std.net.http2
 use mw
 use proxy
+use quic
+use h3
 use server
 
 ## Parsing never traps, whatever the input: it gives a config or problems.
@@ -94,3 +97,31 @@ fn positionless(c config.Config) str
         re := regex.compile("\"{k}\":[0-9]+") else continue
         j = re.replace(j, "\"{k}\":0")
     j
+
+## QUIC frames (quic/wire.ail): parsing never traps, and what parses
+## encodes to bytes that parse back to the same frames.
+@test fn fuzz_quic_frames(payload bytes)
+    frames := quic.parse_frames(payload) else return
+    once := quic.frames_bytes(frames)
+    again := quic.parse_frames(once) else err
+        unreachable("re-encoded frames don't parse: {err}")
+    assert_eq(quic.frames_bytes(again), once)
+
+## QUIC packet headers and transport parameters never trap.
+@test fn fuzz_quic_packets(d bytes)
+    hs := quic.split_datagram(d, 8) else List[quic.Header]()
+    for h in hs
+        assert(h.end <= d.len() and h.pn_at <= h.end)
+    p := quic.parse_client_params(d) else quic.Params(active_cid_limit: 2)
+    assert(p.active_cid_limit >= 2)
+
+## QPACK and HTTP/3 frames: decoding never traps, and decoded fields
+## encode to a section that decodes the same.
+@test fn fuzz_h3(section bytes)
+    fields := h3.decode(section) else List[http2.Field]()
+    again := h3.decode(h3.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+    got := h3.next_frame(section) else none
+    if pair := got
+        assert(pair.1 <= section.len())

@@ -7,6 +7,8 @@ use http1
 use route
 use files
 use proxy
+use quic
+use h3
 use server
 
 fn main()

@@ -1,0 +1,156 @@
+## HTTP/3 frames (RFC 9114 7): each is a type and a length, both QUIC
+## variable-length integers, then its payload. A request stream carries
+## HEADERS and DATA; the control stream SETTINGS first, then GOAWAY and
+## MAX_PUSH_ID. Unknown types are skipped (7.2.8), and HTTP/2's frame types
+## that HTTP/3 left out are errors (7.2.8, H3_FRAME_UNEXPECTED).
+use quic
+
+## Why an HTTP/3 stream or connection fails: its error code (RFC 9114 8.1)
+## and the reason.
+pub error struct H3Error "{self.reason} (HTTP/3 error {self.code})"
+    pub code int
+    pub reason str
+
+pub H3_GENERAL_PROTOCOL_ERROR := 257
+pub H3_FRAME_UNEXPECTED := 261
+pub H3_FRAME_ERROR := 262
+pub H3_EXCESSIVE_LOAD := 263
+pub H3_SETTINGS_ERROR := 265
+pub H3_MISSING_SETTINGS := 266
+
+## Settings identifiers (RFC 9114 7.2.4.1, RFC 9204 5, RFC 9220).
+pub SETTINGS_QPACK_MAX_TABLE_CAPACITY := 1
+pub SETTINGS_MAX_FIELD_SECTION_SIZE := 6
+pub SETTINGS_QPACK_BLOCKED_STREAMS := 7
+pub SETTINGS_ENABLE_CONNECT_PROTOCOL := 8
+
+## Unidirectional stream types (RFC 9114 6.2, RFC 9204 4.2).
+pub STREAM_CONTROL := 0
+pub STREAM_PUSH := 1
+pub STREAM_QPACK_ENCODER := 2
+pub STREAM_QPACK_DECODER := 3
+
+## The largest frame payload Allium reads, but DATA (which is passed on
+## as it comes).
+pub FRAME_MAX := 65536
+
+fn h3err(code int, reason str) H3Error
+    H3Error(code: code, reason: reason)
+
+## An HTTP/3 frame.
+pub enum H3Frame
+    Data(payload bytes)
+    Headers(section bytes)
+    CancelPush(id int)
+    Settings(pairs List[(int, int)])
+    PushPromise(id int, section bytes)
+    Goaway(id int)
+    MaxPushId(id int)
+    ## A type this server doesn't know, skipped.
+    Unknown(kind int)
+
+## The next whole frame at the start of `buf`, and how many bytes it took;
+## none while it is incomplete.
+pub fn next_frame(buf bytes)(H3Frame, int)? ! H3Error
+    mut c := quic.cursor(buf)
+    kind := c.varint() else return none
+    n := c.varint() else return none
+    if kind != 0 and n > FRAME_MAX
+        return h3err(H3_EXCESSIVE_LOAD, "a frame of {n} bytes")
+    if c.left() < n
+        return none
+    body := c.take(n) else return none
+    (frame_of(kind, body)?, c.at)
+
+fn frame_of(kind int, body bytes) H3Frame ! H3Error
+    if kind == 0
+        return H3Frame.Data(body)
+    if kind == 1
+        return H3Frame.Headers(body)
+    if kind == 2 or kind == 6 or kind == 8 or kind == 9
+        return h3err(H3_FRAME_UNEXPECTED, "HTTP/2 frame type {kind} on HTTP/3")
+    mut c := quic.cursor(body)
+    if kind == 3 or kind == 7 or kind == 13
+        id := c.varint() else return h3err(H3_FRAME_ERROR, "a malformed frame")
+        if c.left() != 0
+            return h3err(H3_FRAME_ERROR, "a frame longer than its contents")
+        return if kind
+            == 3 then H3Frame.CancelPush(id) elif kind
+            == 7 then H3Frame.Goaway(id) else H3Frame.MaxPushId(id)
+    if kind == 4
+        mut pairs := List[(int, int)]()
+        mut seen := Set[int]()
+        while c.left() > 0
+            id := c.varint() else return h3err(H3_FRAME_ERROR, "a malformed SETTINGS")
+            v := c.varint() else return h3err(H3_FRAME_ERROR, "a malformed SETTINGS")
+            if id >= 2 and id <= 5
+                return h3err(H3_SETTINGS_ERROR, "HTTP/2 setting {id} on HTTP/3")
+            if not seen.add(id)
+                return h3err(H3_SETTINGS_ERROR, "setting {id} twice")
+            pairs.push((id, v))
+        return H3Frame.Settings(pairs)
+    if kind == 5
+        id := c.varint() else return h3err(H3_FRAME_ERROR, "a malformed PUSH_PROMISE")
+        return H3Frame.PushPromise(id: id, section: c.take(c.left()) else b"")
+    H3Frame.Unknown(kind)
+
+## The wire form of frame `f` (an `Unknown` frame has no form; it is empty).
+pub fn frame_bytes(f H3Frame) bytes
+    mut out := List[u8]()
+    match f
+        H3Frame.Data(p) => put_frame(mut out, 0, p)
+        H3Frame.Headers(s) => put_frame(mut out, 1, s)
+        H3Frame.CancelPush(id) => put_frame(mut out, 3, quic.varint_bytes(id))
+        H3Frame.Settings(pairs) =>
+            mut body := List[u8]()
+            for p in pairs
+                quic.put_varint(mut body, p.0)
+                quic.put_varint(mut body, p.1)
+            put_frame(mut out, 4, bytes.from_list(body))
+        H3Frame.PushPromise(id, s) => put_frame(mut out, 5, quic.varint_bytes(id).concat(s))
+        H3Frame.Goaway(id) => put_frame(mut out, 7, quic.varint_bytes(id))
+        H3Frame.MaxPushId(id) => put_frame(mut out, 13, quic.varint_bytes(id))
+        H3Frame.Unknown(_) => return b""
+    bytes.from_list(out)
+
+fn put_frame(mut out List[u8], kind int, body bytes)
+    quic.put_varint(mut out, kind)
+    quic.put_varint(mut out, body.len())
+    out.push_bytes(body)
+
+## The SETTINGS Allium sends: no dynamic QPACK table, and the largest
+## field section it reads.
+pub fn our_settings() H3Frame
+    H3Frame.Settings([
+        (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+        (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
+        (SETTINGS_MAX_FIELD_SECTION_SIZE, FIELDS_MAX),
+    ])
+
+@test fn h3_frames_round_trip()
+    for f in [
+        H3Frame.Data(b"hello"),
+        H3Frame.Headers(b"\x00\x00\xd1"),
+        our_settings(),
+        H3Frame.Goaway(8),
+        H3Frame.MaxPushId(0),
+    ]
+        b := frame_bytes(f)
+        got := next_frame(b) else err
+            unreachable("{err}")
+        pair := got else unreachable("incomplete")
+        assert_eq(pair.1, b.len())
+        assert_eq(frame_bytes(pair.0), b)
+    # Incomplete, then an unknown type skipped whole.
+    part := next_frame(b"\x00\x05hel") else err
+        unreachable("{err}")
+    assert(part == none)
+    unk := next_frame(b"\x21\x02ab") else err
+        unreachable("{err}")
+    u := unk else unreachable("incomplete")
+    assert_eq(u.1, 4)
+
+@test fn h3_frame_errors()
+    for b in [b"\x02\x00", b"\x04\x02\x02\x00", b"\x04\x04\x01\x00\x01\x00"]
+        got := next_frame(b) else continue
+        unreachable("accepted a bad frame")

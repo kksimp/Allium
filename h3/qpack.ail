@@ -1,0 +1,291 @@
+## QPACK (RFC 9204), the header compression of HTTP/3, without a dynamic
+## table: Allium announces a table capacity of 0 (SETTINGS_QPACK_MAX_TABLE_CAPACITY),
+## so a peer may use only the static table and literals, and a field
+## section that refers to a dynamic entry is an error
+## (QPACK_DECOMPRESSION_FAILED). Huffman-coded strings use HPACK's code
+## (RFC 7541 appendix B), decoded by std.net.http2's HPACK decoder.
+use std.net.http2
+
+## Why a field section can't be decoded.
+pub error struct QpackError "{self.reason}"
+    pub reason str
+
+## HTTP/3's code for a field section that can't be decoded (RFC 9204 6).
+pub QPACK_DECOMPRESSION_FAILED := 512
+
+## The largest field section Allium decodes, in bytes of names and values.
+pub FIELDS_MAX := 65536
+
+fn qp(reason str) QpackError
+    QpackError(reason: reason)
+
+## The static table (RFC 9204 appendix A).
+STATIC := [
+    (":authority", ""),
+    (":path", "/"),
+    ("age", "0"),
+    ("content-disposition", ""),
+    ("content-length", "0"),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("referer", ""),
+    ("set-cookie", ""),
+    (":method", "CONNECT"),
+    (":method", "DELETE"),
+    (":method", "GET"),
+    (":method", "HEAD"),
+    (":method", "OPTIONS"),
+    (":method", "POST"),
+    (":method", "PUT"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "103"),
+    (":status", "200"),
+    (":status", "304"),
+    (":status", "404"),
+    (":status", "503"),
+    ("accept", "*/*"),
+    ("accept", "application/dns-message"),
+    ("accept-encoding", "gzip, deflate, br"),
+    ("accept-ranges", "bytes"),
+    ("access-control-allow-headers", "cache-control"),
+    ("access-control-allow-headers", "content-type"),
+    ("access-control-allow-origin", "*"),
+    ("cache-control", "max-age=0"),
+    ("cache-control", "max-age=2592000"),
+    ("cache-control", "max-age=604800"),
+    ("cache-control", "no-cache"),
+    ("cache-control", "no-store"),
+    ("cache-control", "public, max-age=31536000"),
+    ("content-encoding", "br"),
+    ("content-encoding", "gzip"),
+    ("content-type", "application/dns-message"),
+    ("content-type", "application/javascript"),
+    ("content-type", "application/json"),
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("content-type", "image/gif"),
+    ("content-type", "image/jpeg"),
+    ("content-type", "image/png"),
+    ("content-type", "text/css"),
+    ("content-type", "text/html; charset=utf-8"),
+    ("content-type", "text/plain"),
+    ("content-type", "text/plain;charset=utf-8"),
+    ("range", "bytes=0-"),
+    ("strict-transport-security", "max-age=31536000"),
+    ("strict-transport-security", "max-age=31536000; includesubdomains"),
+    ("strict-transport-security", "max-age=31536000; includesubdomains; preload"),
+    ("vary", "accept-encoding"),
+    ("vary", "origin"),
+    ("x-content-type-options", "nosniff"),
+    ("x-xss-protection", "1; mode=block"),
+    (":status", "100"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "302"),
+    (":status", "400"),
+    (":status", "403"),
+    (":status", "421"),
+    (":status", "425"),
+    (":status", "500"),
+    ("accept-language", ""),
+    ("access-control-allow-credentials", "FALSE"),
+    ("access-control-allow-credentials", "TRUE"),
+    ("access-control-allow-headers", "*"),
+    ("access-control-allow-methods", "get"),
+    ("access-control-allow-methods", "get, post, options"),
+    ("access-control-allow-methods", "options"),
+    ("access-control-expose-headers", "content-length"),
+    ("access-control-request-headers", "content-type"),
+    ("access-control-request-method", "get"),
+    ("access-control-request-method", "post"),
+    ("alt-svc", "clear"),
+    ("authorization", ""),
+    ("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"),
+    ("early-data", "1"),
+    ("expect-ct", ""),
+    ("forwarded", ""),
+    ("if-range", ""),
+    ("origin", ""),
+    ("purpose", "prefetch"),
+    ("server", ""),
+    ("timing-allow-origin", "*"),
+    ("upgrade-insecure-requests", "1"),
+    ("user-agent", ""),
+    ("x-forwarded-for", ""),
+    ("x-frame-options", "deny"),
+    ("x-frame-options", "sameorigin"),
+]
+
+## A field section's bytes, and where.
+struct Reader
+    b bytes
+    at int = 0
+
+fn Reader.byte(mut self) int ! QpackError
+    if self.at >= self.b.len()
+        return qp("truncated field section")
+    v := self.b[self.at].to_int()
+    self.at += 1
+    v
+
+## A prefixed integer (RFC 7541 5.1) whose first byte is `first`, with
+## `n` bits of it in the prefix.
+fn Reader.int(mut self, first int, n int) int ! QpackError
+    max := (1 << n) - 1
+    mut v := first & max
+    if v < max
+        return v
+    mut shift := 0
+    while true
+        b := self.byte()?
+        if shift > 56
+            return qp("integer too large")
+        v += (b & 127) << shift
+        shift += 7
+        if (b & 128) == 0
+            break
+    v
+
+## A string whose first byte is `first`: the Huffman flag at bit `h`, then
+## an `n`-bit prefixed length.
+fn Reader.string(mut self, first int, h int, n int) str ! QpackError
+    huff := (first & (1 << h)) != 0
+    len := self.int(first, n)?
+    if len > self.b.len() - self.at
+        return qp("truncated string")
+    raw := self.b[self.at..self.at + len]
+    self.at += len
+    if huff
+        return unhuff(raw)?
+    raw.to_str() else return qp("a string that is not UTF-8")
+
+## Decodes HPACK's Huffman code, by handing the bytes to the HPACK
+## decoder as the value of a literal field.
+fn unhuff(raw bytes) str ! QpackError
+    mut block := [0.to_u8(), 1.to_u8(), 120.to_u8()]
+    put_int(mut block, 128, 7, raw.len())
+    block.push_bytes(raw)
+    mut d := http2.decoder()
+    fields := d.decode(bytes.from_list(block)) else return qp("bad Huffman code")
+    if fields.len() != 1
+        return qp("bad Huffman code")
+    fields[0].value
+
+## Appends a prefixed integer: `flags` in the bits above the `n`-bit prefix.
+fn put_int(mut out List[u8], flags int, n int, v int)
+    max := (1 << n) - 1
+    if v < max
+        out.push((flags | v).to_u8())
+        return
+    out.push((flags | max).to_u8())
+    mut rest := v - max
+    while rest >= 128
+        out.push(((rest & 127) | 128).to_u8())
+        rest = rest >> 7
+    out.push(rest.to_u8())
+
+## The fields of an encoded field section (RFC 9204 4.5).
+pub fn decode(section bytes) List[http2.Field] ! QpackError
+    mut r := Reader(b: section)
+    ric := r.int(r.byte()?, 8)?
+    if ric != 0
+        return qp("a field section that needs the dynamic table")
+    _ := r.int(r.byte()?, 7)?
+    mut out := List[http2.Field]()
+    mut total := 0
+    while r.at < section.len()
+        b := r.byte()?
+        mut name := ""
+        mut value := ""
+        if (b & 128) != 0
+            if (b & 64) == 0
+                return qp("a dynamic table reference")
+            i := r.int(b, 6)?
+            if i >= STATIC.len()
+                return qp("static index {i} out of range")
+            name = STATIC[i].0
+            value = STATIC[i].1
+        elif (b & 64) != 0
+            if (b & 16) == 0
+                return qp("a dynamic table reference")
+            i := r.int(b, 4)?
+            if i >= STATIC.len()
+                return qp("static index {i} out of range")
+            name = STATIC[i].0
+            value = r.string(r.byte()?, 7, 7)?
+        elif (b & 32) != 0
+            name = r.string(b, 3, 3)?
+            value = r.string(r.byte()?, 7, 7)?
+        else
+            return qp("a dynamic table reference")
+        total += name.byte_len() + value.byte_len() + 32
+        if total > FIELDS_MAX
+            return qp("field section too large")
+        out.push(http2.Field(name: name, value: value))
+    out
+
+## The field section for `fields`: static entries where name and value
+## match, a static name with a literal value where the name matches, and
+## literal names otherwise. Strings are not Huffman coded.
+pub fn encode(fields List[http2.Field]) bytes
+    mut out := [0.to_u8(), 0.to_u8()]
+    for f in fields
+        mut exact := -1
+        mut named := -1
+        for i in 0..STATIC.len()
+            if STATIC[i].0 == f.name
+                if STATIC[i].1 == f.value
+                    exact = i
+                    break
+                if named < 0
+                    named = i
+        if exact >= 0
+            put_int(mut out, 192, 6, exact)
+        elif named >= 0
+            put_int(mut out, 80, 4, named)
+            v := f.value.to_bytes()
+            put_int(mut out, 0, 7, v.len())
+            out.push_bytes(v)
+        else
+            n := f.name.to_bytes()
+            put_int(mut out, 32, 3, n.len())
+            out.push_bytes(n)
+            v := f.value.to_bytes()
+            put_int(mut out, 0, 7, v.len())
+            out.push_bytes(v)
+    bytes.from_list(out)
+
+@test fn qpack_round_trip()
+    fields := [
+        http2.Field(name: ":status", value: "200"),
+        http2.Field(name: "content-type", value: "text/html; charset=utf-8"),
+        http2.Field(name: "content-length", value: "1234"),
+        http2.Field(
+            name: "x-allium",
+            value: "a value longer than one hundred and twenty-seven bytes, so that its length needs a second byte in the prefixed integer encoding that QPACK uses",
+        ),
+    ]
+    got := decode(encode(fields)) else err
+        unreachable("{err}")
+    assert_eq(got.len(), 4)
+    for i in 0..4
+        assert_eq((got[i].name, got[i].value), (fields[i].name, fields[i].value))
+
+@test fn qpack_huffman()
+    # RFC 7541 C.4.1: "www.example.com" Huffman coded, as a literal with
+    # static name :authority (index 0).
+    section := b"\x00\x00\x50\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
+    got := decode(section) else err
+        unreachable("{err}")
+    assert_eq((got[0].name, got[0].value), (":authority", "www.example.com"))
+
+@test fn qpack_refuses_the_dynamic_table()
+    for b in [b"\x01\x00", b"\x00\x00\x80", b"\x00\x00\x10", b"\x00\x00\xff\x7f"]
+        got := decode(b) else continue
+        unreachable("decoded {got.len()} fields")

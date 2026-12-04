@@ -540,6 +540,14 @@ every other client HTTP/1.1. The `Upgrade: h2c` handshake is not offered:
 such a request is answered over HTTP/1.1, as RFC 9113 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
+HTTP/3 is being built. QUIC's frames, packet headers and transport
+parameters, HTTP/3's frames and QPACK are written and fuzzed (the `quic`
+and `h3` modules). Protecting QUIC packets and running the TLS handshake
+inside QUIC need two things from AIL's runtime: AEAD encryption with a
+given nonce, and its TLS 1.3 handshake without TLS records
+([kksimp/ail#2291](https://github.com/kksimp/ail/issues/2291)). Until
+then, `http3 on` is refused at startup.
+
 ## Compression
 
 ```
