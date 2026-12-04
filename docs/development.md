@@ -34,7 +34,9 @@ takes about a minute. It prints each step and every failure, and ends with
 | e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`) |
 
 `tools/test.sh cli` rebuilds and runs only the command-line tests;
-`tools/test.sh e2e` only the end-to-end ones.
+`tools/test.sh e2e` only the end-to-end ones. `tests/acme/run.sh` is run on
+its own: it downloads Pebble and dnspython on first use, then gets a wildcard
+certificate through DNS-01 and serves HTTPS with it.
 
 ### The AIL toolchain
 
@@ -63,13 +65,14 @@ main.ail              the `allium` program: calls cli.run
 ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
+dns01/                ACME DNS-01 challenges: the Cloudflare and RFC 2136 providers, the propagation check
 cli/                  the command line (docs/cli.md)
 msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
 files/                static files: path safety, validators, ranges, listings, media types
-mw/                   middleware: rate limits, CORS, error pages
-proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool
+mw/                   middleware: rate limits, CORS, error pages, auth, rewrite, the response cache
+proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
 server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS, reload
 config/               configuration (docs/config.md): read in this order
   syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
@@ -85,7 +88,8 @@ fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
-tests/e2e/            end-to-end tests: run.sh drives curl against `allium run` and backend.ail
+tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail
+tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
 tools/
   ail.sh              sets up the pinned AIL toolchain

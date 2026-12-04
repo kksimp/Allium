@@ -502,7 +502,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
 | `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
-| `dns` | `dns PROVIDER [TOKEN]` | a tls block | Solve ACME DNS-01 challenges through this DNS provider. |
+| `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 
 ### files blocks
 

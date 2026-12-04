@@ -4,8 +4,8 @@ Allium gets and renews TLS certificates on its own, the way Caddy and Traefik
 do (v1 spec, section 3.4). This page explains how that works today and where
 the pieces live. `allium run` gets certificates for every site that uses
 automatic HTTPS, answers the HTTP-01 challenge on port 80, and loads new
-certificates into its TLS listeners without closing them. Wildcard names,
-which need DNS-01, are not served yet.
+certificates into its TLS listeners without closing them. Wildcard names
+get theirs through DNS-01, with the site's DNS provider.
 
 > **Unaudited.** The ACME, signing and certificate code (Allium's and AIL's)
 > has had no outside security review. See [SECURITY.md](../SECURITY.md).
@@ -43,6 +43,37 @@ to renew.
   `allium: serving port 443` when it does. Port 80 serves from the start.
 - A renewed certificate replaces the old one on the open listener; new
   connections get it at once, and open ones are not touched.
+
+## Wildcard certificates (DNS-01)
+
+```
+*.example.com, example.com
+    tls
+        dns rfc2136 ns1.example.com key allium-acme secret env.TSIG_SECRET
+    proxy -> app:8080
+```
+
+Only the DNS-01 challenge can prove control of a wildcard name, so a
+wildcard site needs a `dns` line in its `tls` block; `allium run` refuses one
+without it. With a provider set, every name of the site's certificate is
+proved through DNS: Allium adds the TXT record `_acme-challenge.NAME`, waits
+until the zone's name servers answer it (up to five minutes), lets the CA
+check it, and removes it again.
+
+| Provider | Written as | How |
+|---|---|---|
+| Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API, with an API token that may edit the zone's DNS (Zone, DNS, Edit) |
+| RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates sent to the zone's primary server over TCP, signed with TSIG (`hmac-sha256` by default, or `hmac-sha384`, `hmac-sha512`): BIND, Knot, PowerDNS and Windows DNS all accept them |
+
+Write secrets as `env.NAME` so they stay out of the file. For RFC 2136 the
+zone is found from the server's SOA records, the server's reply to a signed
+update must be signed with the same key, and the propagation check asks the
+server itself. For Cloudflare the zone is the longest suffix of the name that
+the token can see, and the check asks the zone's name servers, found through
+the resolver in `/etc/resolv.conf`.
+
+The DNS client is AIL's standard module `std.net.dns` (queries, RFC 2136
+updates and TSIG), contributed with Allium.
 
 ## When certificates renew
 
@@ -85,7 +116,11 @@ the same account across machines.
 ## Testing
 
 `tools/test.sh` runs the unit tests of the `acme` module: renewal timing,
-back-off, the state file, and the locks. The protocol is tested in AIL
+back-off, the state file, and the locks. `tests/acme/run.sh` gets a wildcard
+certificate end to end: Allium against Pebble, answering DNS-01 with signed
+RFC 2136 updates to a small DNS server built on dnspython, then serving HTTPS
+with the certificate. The Cloudflare provider is covered by unit tests only,
+since checking it for real needs a Cloudflare account. The protocol is tested in AIL
 against Pebble, Let's Encrypt's test CA (`tools/acme-interop/run.sh` in the
 AIL repository). Nothing in Allium's tests contacts a real CA. Never point a
 test at Let's Encrypt's production directory; use its staging directory
@@ -94,7 +129,7 @@ test at Let's Encrypt's production directory; use its staging directory
 ## What's next
 
 - TLS-ALPN-01 from the TLS listener, for hosts where port 80 is closed.
-- DNS-01 providers for wildcard certificates.
+- More DNS providers (Route 53, Google Cloud DNS, deSEC, and a command hook).
 - On-demand certificates guarded by an `ask` endpoint, a local CA for
   `localhost` and internal names (`tls internal`), and a key-value store for
   clusters.

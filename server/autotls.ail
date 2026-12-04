@@ -4,6 +4,7 @@
 ## listeners without closing them.
 use acme
 use config
+use dns01
 use route
 use std.net.acme as stdacme
 
@@ -13,6 +14,8 @@ pub struct AutoCert
     pub directory str
     pub root str
     pub contacts List[str]
+    ## The DNS provider for DNS-01, or none (provider "") for HTTP-01.
+    pub dns route.Dns
 
 ## The automatic certificates a plan needs, one per set of names.
 pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
@@ -25,11 +28,24 @@ pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
         for cert in p.certs
             if cert.mode != "auto"
                 continue
-            names := cert.names.filter(|n| not n.starts_with("*."))
+            names := auto_names(cert)
             if names.len() == 0 or out.any(|a| a.names == names)
                 continue
-            out.push(AutoCert(names: names, directory: dir, root: root, contacts: contacts))
+            out.push(AutoCert(
+                names: names,
+                directory: dir,
+                root: root,
+                contacts: contacts,
+                dns: cert.dns,
+            ))
     out
+
+## The names an automatic certificate is obtained for: all of them through
+## DNS-01; through HTTP-01, all but wildcards, which only DNS-01 can prove.
+pub fn auto_names(c route.Cert) List[str]
+    if c.dns.provider != ""
+        return c.names
+    c.names.filter(|n| not n.starts_with("*."))
 
 fn text_of_global(c config.Config, name str, slot str, fallback str) str
     st := c.setting(name) else return fallback
@@ -67,11 +83,12 @@ pub fn acme_loop(
     waiting List[int],
     sh Shared,
 )
-    solver := stdacme.Solver(
+    http01 := stdacme.Solver(
         kind: "http-01",
         present: |p| present(sh, p),
         cleanup: |p| cleanup(sh, p),
     )
+    denv := dns01.default_env()
     iss_of := |a AutoCert| acme.Issuer(
         directory: a.directory,
         contacts: a.contacts,
@@ -93,7 +110,7 @@ pub fn acme_loop(
                 acme.open(a.root),
                 iss_of(a),
                 a.names,
-                solver,
+                if a.dns.provider != "" then dns_solver(a.dns, denv) else http01,
                 time.now_ms() / 1000,
             ) else err
                 io.eprint("allium: certificate for {a.names.join(", ")}: {err}")
@@ -136,6 +153,18 @@ pub fn acme_loop(
             time.sleep_ms(1000)
             waited += 1000
     g.wait_all() else return
+
+## A DNS-01 solver through provider `d`.
+fn dns_solver(d route.Dns, e dns01.Env) stdacme.Solver
+    stdacme.Solver(
+        kind: "dns-01",
+        present: |p| dns_present(d, e, p),
+        cleanup: |p| dns01.cleanup(d, e, p.dns_name, p.dns_value),
+    )
+
+fn dns_present(d route.Dns, e dns01.Env, p stdacme.Pending) ! Fail
+    _ := dns01.present(d, e, p.dns_name, p.dns_value) else err
+        return Fail(msg: err)
 
 fn present(sh Shared, p stdacme.Pending) ! Fail
     if p.kind != "http-01"

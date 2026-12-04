@@ -1,0 +1,6 @@
+# A wildcard site with an automatic certificate needs a DNS provider: only DNS-01 proves a wildcard name (exit 1).
+args: run tests/cli/data/wildcard.conf
+exit: 1
+---
+tests/cli/data/wildcard.conf:1:1: *.example.com needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`
+allium: tests/cli/data/wildcard.conf uses settings this build of Allium can't serve yet

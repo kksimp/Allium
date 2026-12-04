@@ -36,6 +36,21 @@ pub struct Cert
     pub mode str
     pub cert str = ""
     pub key str = ""
+    ## How ACME DNS-01 challenges are answered (`dns` in the tls block);
+    ## `provider` is "" for HTTP-01.
+    pub dns Dns
+
+## A DNS provider for DNS-01 challenges.
+pub struct Dns
+    pub provider str = ""
+    ## Cloudflare: the API token.
+    pub token str = ""
+    ## RFC 2136: the primary server, the TSIG key name, its base64 secret and
+    ## algorithm.
+    pub server str = ""
+    pub key str = ""
+    pub secret str = ""
+    pub algorithm str = "hmac-sha256"
 
 ## The site index that means "redirect this host to HTTPS".
 pub REDIRECT := -2
@@ -100,7 +115,7 @@ fn Plan.port_index(mut self, port int, tls bool) int ! str
 ## Records that `host` is served on this port with certificates from `c`.
 fn Port.add_cert(mut self, host str, c Cert)
     for mut have in self.certs
-        if have.mode == c.mode and have.cert == c.cert and have.key == c.key
+        if have.mode == c.mode and have.cert == c.cert and have.key == c.key and have.dns == c.dns
             if not have.names.contains(host)
                 have.names.push(host)
             return
@@ -110,9 +125,15 @@ fn Port.add_cert(mut self, host str, c Cert)
 
 ## The certificate source a site's `tls` setting names.
 fn cert_of(t config.Setting?) Cert
-    s := t else return Cert(names: [], mode: "auto")
+    s := t else return Cert(names: [], mode: "auto", dns: Dns())
     if s.has("cert")
-        return Cert(names: [], mode: "files", cert: s.text("cert", ""), key: s.text("key", ""))
+        return Cert(
+            names: [],
+            mode: "files",
+            cert: s.text("cert", ""),
+            key: s.text("key", ""),
+            dns: Dns(),
+        )
     if c := config.find(s.children, "cert")
         k := config.find(s.children, "key")
         return Cert(
@@ -120,10 +141,19 @@ fn cert_of(t config.Setting?) Cert
             mode: "files",
             cert: c.text("path", ""),
             key: if k == none then "" else (k else c).text("path", ""),
+            dns: Dns(),
         )
     if s.text("mode", "") == "internal"
-        return Cert(names: [], mode: "internal")
-    Cert(names: [], mode: "auto")
+        return Cert(names: [], mode: "internal", dns: Dns())
+    d := config.find(s.children, "dns") else return Cert(names: [], mode: "auto", dns: Dns())
+    Cert(names: [], mode: "auto", dns: Dns(
+        provider: d.text("provider", ""),
+        token: d.text("token", ""),
+        server: d.text("server", ""),
+        key: d.text("key", ""),
+        secret: d.text("secret", ""),
+        algorithm: d.text("algorithm", "hmac-sha256"),
+    ))
 
 ## The site that answers `host` on this port: an exact name, then the
 ## longest wildcard, then the site for any host; -1 when none does.
