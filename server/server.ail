@@ -33,6 +33,9 @@ struct Live
     pool proxy.Pool
     limits http1.Limits
     idle_ms int
+    ## Per port of the plan: whether cleartext HTTP/2 (h2c with prior
+    ## knowledge) is answered beside HTTP/1.1.
+    h2c List[bool]
     header_ms int
 
 ## How many tasks wait in `accept` on each listener, so a slow TLS
@@ -168,6 +171,7 @@ fn live_of(c config.Config, plan route.Plan) Live
         pool: proxy.new_pool(plan),
         limits: lim,
         idle_ms: ms_of(g, "idle_timeout", 75000),
+        h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
     )
 
@@ -337,6 +341,17 @@ fn h2_off(c config.Config, port route.Port) bool
                 return true
     false
 
+## Whether a site on plain port `port` turns cleartext HTTP/2 on
+## (`http2 on`); it is off by default without TLS.
+fn h2c_on(c config.Config, port route.Port) bool
+    for s in c.sites
+        if not s.addresses.any(|a| a.port == port.port)
+            continue
+        if h := s.setting("http2")
+            if h.on("bool", false)
+                return true
+    false
+
 ## Whether any `tls` block lists `tls1.2` in `protocols`.
 fn wants_tls12(c config.Config) bool
     for s in c.sites
@@ -380,16 +395,35 @@ fn accept_loop(l net.Listener, index int, sh Shared)
 ## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
 fn serve_conn(conn net.Conn, index int, sh Shared)
     if conn.alpn() == "h2"
-        serve_h2(conn, index, sh)
+        serve_h2(conn, index, sh, b"")
+        return
+    live := sh.live.get()
+    if live.h2c[index]
+        # h2c with prior knowledge (RFC 9113 3.3): the client starts with
+        # the HTTP/2 preface instead of a request line.
+        mut rd := http1.reader(conn)
+        rd.idle_ms = live.idle_ms
+        is_h2 := rd.starts_with(H2_PREFACE) else
+            conn.close()
+            return
+        if is_h2
+            serve_h2(conn, index, sh, rd.take())
+            return
+        serve_h1_with(conn, index, sh, rd)
         return
     serve_h1(conn, index, sh)
+
+H2_PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 ## The HTTP/1.x loop: one request at a time, until the client or a reply
 ## closes the connection.
 fn serve_h1(conn net.Conn, index int, sh Shared)
+    serve_h1_with(conn, index, sh, http1.reader(conn))
+
+fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     mut live := sh.live.get()
     mut ver := sh.version.load()
-    mut rd := http1.reader(conn)
+    mut rd := start
     rd.idle_ms = live.idle_ms
     rd.read_ms = live.header_ms
     peer := conn.peer()
@@ -495,10 +529,10 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, status int, bytes in
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
 ## request, answered by the same code as HTTP/1.1.
-fn serve_h2(conn net.Conn, index int, sh Shared)
+fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     peer := conn.peer()
     tls_ver := conn.tls_version()
-    http2.serve_streams(conn, |s| h2_stream(s, index, sh, peer, tls_ver)) else err
+    http2.serve_streams_after(conn, early, |s| h2_stream(s, index, sh, peer, tls_ver)) else err
         return
 
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)

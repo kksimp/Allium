@@ -27,6 +27,18 @@ fn Reader.more(mut self) bool ! Bad
         self.buf = self.buf + got
     true
 
+## Whether the connection starts with `prefix`: reads only until the bytes
+## differ from it or there are enough, and keeps them all for the next read.
+pub fn Reader.starts_with(mut self, prefix bytes) bool ! Bad
+    self.conn.set_timeout(self.idle_ms)
+    while self.buf.len() < prefix.len()
+        n := self.buf.len()
+        if self.buf != prefix[0..n]
+            return false
+        if not self.more()?
+            return false
+    self.buf[0..prefix.len()] == prefix
+
 ## The next request head, or none when the client closed the connection
 ## between requests.
 pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad

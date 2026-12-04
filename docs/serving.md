@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS, WebSocket proxying | h2c, HTTP/3, gRPC proxying, WebSocket over HTTP/2 |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
@@ -156,6 +156,11 @@ always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
 
 HTTP/2 is offered over TLS through ALPN, and clients that don't ask for it get
 HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.
+On a plain port HTTP/2 is off unless a site there says `http2 on`; then a
+client that opens with the HTTP/2 preface (h2c with prior knowledge, as
+gRPC clients and `curl --http2-prior-knowledge` do) is served HTTP/2, and
+every other client HTTP/1.1. The `Upgrade: h2c` handshake is not offered:
+such a request is answered over HTTP/1.1, as RFC 9113 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
 ## Compression

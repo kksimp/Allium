@@ -43,6 +43,7 @@ global
 :$http
     root $work/www
     files
+    http2 on
     compress gzip, br, zstd
     header X-Test yes
     /api/*
@@ -129,6 +130,11 @@ sleep 2.5
 names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | sort -u | tr '\n' ' ')"
 expect "health check" "$names" "one "
 curl_ -o /dev/null "http://127.0.0.1:$b2/well"
+
+# Cleartext HTTP/2 (h2c with prior knowledge) beside HTTP/1.1.
+expect "h2c" "$(curl_ --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "2 200"
+expect "h2c proxy" "$(curl_ --http2-prior-knowledge "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
+expect "h1 beside h2c" "$(curl_ --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "1.1 200"
 
 # WebSocket proxying.
 expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
