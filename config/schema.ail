@@ -71,7 +71,7 @@ fn blk(name str, where str, block str, forms List[str], doc str) Spec
 fn all_specs() List[Spec]
     [
         # The global block.
-        s("admin", "G", ["at:addr|off"], "Where the admin API and dashboard listen, or off."),
+        s("admin", "G", ["at:addr|off [token_file path]"], "Where the admin API listens (off by default); a public address needs a bearer token file."),
         s("bind", "G", ["host:any"], "The local address every port listens on; all IPv4 addresses (0.0.0.0) by default."),
         s("email", "GX", ["str"], "The contact address for ACME certificate accounts."),
         s("acme_ca", "GX", ["url"], "The ACME directory URL; Let's Encrypt by default."),
@@ -84,6 +84,7 @@ fn all_specs() List[Spec]
         many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any]"], "A dynamic configuration source."),
         s("max_connections", "GT", ["int"], "The most client connections open at once."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
+        s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
         s("grace", "G", ["duration"], "How long a reload or shutdown waits for requests in flight."),
         # Timeouts and limits.
         s("read_timeout", "GSPUM", ["duration"], "How long to wait for the client's request body, or for a backend's response."),
@@ -149,6 +150,12 @@ fn all_specs() List[Spec]
         s("ciphers", "X", ["names:any..."], "The TLS 1.2 cipher suites offered, in order."),
         s("client_ca", "X", ["path [optional]"], "Require (or with optional, request) client certificates signed by this CA."),
         s("ocsp", "X", ["bool"], "Staple OCSP responses (on by default)."),
+        s(
+            "challenge",
+            "X",
+            ["kind:http-01|tls-alpn-01"],
+            "The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443.",
+        ),
         s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
         s(
             "dns",

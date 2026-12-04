@@ -12,6 +12,7 @@ Start with the [README](../README.md) for what Allium is and where it stands.
 | [ai.md](ai.md) | run Allium as an AI gateway: token streams, model backends, token quotas, the semantic cache, the MCP gateway and AI crawler controls |
 | [nginx-import.md](nginx-import.md) | move from nginx with `allium import`, and see what maps to what |
 | [development.md](development.md) | build Allium, run its tests, find your way around the code, and contribute |
+| [admin-api.md](admin-api.md) | read, check, apply and roll back the configuration of a running server, and see its status |
 | [automatic-https.md](automatic-https.md) | learn how Allium gets and renews certificates, where it stores them, and what happens when renewal fails |
 | [benchmarks.md](benchmarks.md) | see how Allium is compared with nginx and the other servers, run the comparison, and read the results |
 

@@ -1,0 +1,102 @@
+# The admin API
+
+The admin API lets a person, a script or an AI agent read the configuration
+in force, check a new one and see what it would change, apply it, roll back,
+and see how the server is doing, all without a restart (v1 spec, sections 3.8
+and 3.12). It speaks JSON over HTTP on a listener of its own.
+
+## Turning it on
+
+It is off unless the global block names an address:
+
+```
+global
+    admin 127.0.0.1:2019
+```
+
+On a loopback address (`127.0.0.1`, `localhost`, `[::1]`) anyone who can
+open a connection on the machine can use it, as with Caddy's admin endpoint.
+Any other address needs a bearer token, read from a file of at least 16
+characters:
+
+```
+global
+    admin 10.0.0.2:2019 token_file /etc/allium/admin.token
+```
+
+Every request then needs `Authorization: Bearer TOKEN`. Requests with a `Host`
+other than the admin address, and requests from a web page (an `Origin` header
+that is not the admin address), are refused with 403, so a page in a browser
+can't reach the API, even through DNS rebinding. A local socket will become
+the default once AIL's standard library has Unix sockets.
+
+## Endpoints
+
+| Method and path | Does |
+|---|---|
+| `GET /config` | the configuration in force, as JSON (the structured model of spec section 4.5) |
+| `GET /config/text` | the text it was loaded from |
+| `POST /config` | checks the `allium.conf` text in the body and puts it in force |
+| `POST /config?dry_run=1` | only checks it, and shows what would change |
+| `POST /reload` | loads the configuration file again, as `SIGHUP` does |
+| `GET /history` | the last ten configurations put in force |
+| `POST /rollback/ID` | puts configuration `ID` of the history in force again |
+| `GET /status` | version, uptime, ports, backend health and certificates |
+| `POST /cache/purge` | removes cached replies: `{"key": "..."}` or `{"prefix": "..."}` |
+| `GET /metrics` | the Prometheus metrics, as on the `metrics` listener |
+
+A configuration is checked in full before it replaces the running one, the
+same way as `allium check` and a reload. A change that needs a restart (the
+listening ports, `client_ca`, stream blocks) is refused with 409 and the
+reason. A configuration sent to the API can't use `include`, since nothing is
+read from disk; and it is not written to the configuration file, so a later
+`SIGHUP`, `POST /reload` or a change seen by `watch on` goes back to the
+file.
+
+## Checking a change first
+
+A dry run answers with the lines that would change:
+
+```
+$ curl -s -X POST --data-binary @new.conf 'http://127.0.0.1:2019/config?dry_run=1'
+{"ok":true,"applied":false,"diff":["-     respond 418 \"short and stout\"","+     respond 418 \"tall\""]}
+```
+
+Without `dry_run`, the answer also has the configuration's history `id`. An
+error answers with `"ok": false` and an `errors` list, each naming the line
+and column:
+
+```
+{"ok":false,"errors":["allium.conf:2:5: unknown setting \"nonsense\"..."]}
+```
+
+## Rolling back
+
+`GET /history` lists the configurations put in force, oldest first:
+
+```
+[{"id":1,"at":"2026-12-04T10:00:00.000Z","source":"start","lines":42},
+ {"id":2,"at":"2026-12-04T10:05:12.311Z","source":"api","lines":43}]
+```
+
+`POST /rollback/1` puts configuration 1 in force again; it becomes a new
+entry (`"source": "rollback 1"`). The history lives in memory and starts again
+when Allium restarts.
+
+## Status
+
+```
+$ curl -s http://127.0.0.1:2019/status
+{"version":"0.1.0","ail":"...","uptime_seconds":3600,"reloads":2,"in_flight":3,
+ "config_id":3,"ports":[{"port":443,"tls":true}],
+ "backends":[{"backend":"http://10.0.0.5:8080","up":true,"active":1,"failures":0}],
+ "certificates":[{"names":["example.com"],"source":"auto","not_after":"..."}]}
+```
+
+`not_after` is `null` for a certificate that has not been obtained yet.
+
+## Not built yet
+
+- The dashboard (spec 3.7).
+- Patching part of the configuration, and sending it as JSON instead of text.
+- Docker, Kubernetes and key-value configuration providers (spec 3.8).

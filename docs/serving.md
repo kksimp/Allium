@@ -34,18 +34,18 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Area | Built | Not built yet |
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`) | `tls internal`, on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk |
-| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port) | the admin API, metrics, privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
-The settings in the "not built" column, and global settings such as `admin`,
-`metrics`, `workers` and `user`, stop `allium run` with the message above.
+The settings in the "not built" column, and global settings such as
+`workers`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -62,7 +62,17 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   file again; if it is valid, each connection switches to the new
   configuration at its next request, and nothing is dropped. A file with an
   error is refused and the running configuration stays. Changing which ports
-  are listened on needs a restart.
+  are listened on needs a restart. With `watch on` in the global block,
+  saving the file (or a file it includes) reloads it the same way, within
+  about a second. The [admin API](admin-api.md) does the same over HTTP,
+  with dry runs and rollback.
+- **Running as root:** `user NAME [group GROUP]` in the global block lets
+  Allium start as root, open its ports (80 and 443 need root on most Unix
+  systems), and then run on as `NAME`. Everything after that runs as that
+  user: the storage directory, log files and certificate files must be
+  writable or readable by it. A TLS port still waiting for its first
+  certificate opens at start with a stand-in from the local CA, since it
+  could not be opened later. Not available on Windows.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
   default), and exits.
@@ -253,9 +263,9 @@ hits carry `Age`.
 
 The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
-client. The disk tier and purging through the admin API are not built yet.
-A `cache` block with `semantic` is the model-reply cache of
-[ai.md](ai.md#semantic-cache).
+client. The [admin API](admin-api.md) purges entries by key or prefix. The disk
+tier is not built yet. A `cache` block with `semantic` is the model-reply
+cache of [ai.md](ai.md#semantic-cache).
 
 ## Error pages
 
@@ -399,6 +409,58 @@ move on, and it writes in batches. A JSON line looks like this:
 Some handlers add fields of their own: `mcp_method`, `mcp_tool` and
 `mcp_denied` for the MCP gateway, and `tokens_in` and `tokens_out` on routes
 with token quotas ([ai.md](ai.md)).
+
+## Metrics
+
+```
+global
+    metrics 127.0.0.1:9180
+```
+
+`metrics ADDRESS` opens a listener of its own that answers `GET /metrics` in
+the Prometheus text format. Keep it on a private address: it is not
+authenticated, and it names every site and backend.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `allium_requests_total` | counter | `site`, `code` |
+| `allium_request_duration_seconds` | histogram | `site` |
+| `allium_response_bytes_total` | counter | `site` |
+| `allium_requests_in_flight` | gauge | |
+| `allium_upstream_up` | gauge | `backend`: 0 while it is marked down or failing health checks |
+| `allium_upstream_active_requests` | gauge | `backend` |
+| `allium_upstream_failures` | gauge | `backend`: failures in a row |
+| `allium_reloads_total` | counter | |
+| `allium_build_info` | gauge | `version`, `ail` |
+| `allium_start_time_seconds` | gauge | |
+
+`site` is the site's first address as written, or `-` for requests no site
+answered. The duration runs from the request head to the last byte of the
+reply. Counters are kept across reloads.
+
+## Tracing
+
+`tracing URL [sample F]` in the global block sends an OpenTelemetry span for
+each request to the collector at `URL`, over OTLP/HTTP with the JSON
+encoding (to `URL/v1/traces`), in batches every two seconds:
+
+```
+global
+    tracing http://otel-collector:4318 sample 0.1
+```
+
+- A request with a W3C `traceparent` header continues the caller's trace,
+  and the caller's sampled flag decides whether the span is sent. Any other
+  request starts a trace, sent with probability `sample` (1, every request,
+  by default).
+- Backends get a `traceparent` that names Allium's span, so their spans
+  join the same trace.
+- Each span is named after the method and carries the semantic-convention
+  attributes: method, path, query, scheme, host, port, client address,
+  protocol version, status, body size and user agent, plus `allium.site`.
+  Replies of 500 and above mark the span as an error.
+- If the collector falls behind, spans beyond 8,192 waiting are dropped
+  rather than slowing requests.
 
 ## Limits and timeouts
 

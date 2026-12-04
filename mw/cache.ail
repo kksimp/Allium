@@ -21,9 +21,14 @@ COALESCE_WAIT_MS := 5000
 ## 4.2.2's heuristically cacheable ones that make sense to keep here).
 KEEP := {200, 203, 204, 300, 301, 308, 404, 410}
 
+## How many locks the entries are spread over.
+CACHE_SHARDS := 64
+
 ## The shared store.
 pub struct Cache
-    entries Mutex[Map[str, Stored]]
+    ## The entries by key, spread over `CACHE_SHARDS` maps so a request locks (and
+    ## copies, kksimp/ail#2275) only the shard of its key.
+    entries List[Mutex[Map[str, Stored]]]
     used Atomic[int]
     tick Atomic[int]
     filling Mutex[Set[str]]
@@ -43,11 +48,34 @@ struct Stored
 
 pub fn new_cache() Cache
     Cache(
-        entries: Mutex(Map[str, Stored]()),
+        entries: [Mutex(Map[str, Stored]()) for _ in 0..CACHE_SHARDS],
         used: Atomic(0),
         tick: Atomic(0),
         filling: Mutex(Set[str]()),
     )
+
+## Removes the entry stored under `key`, or with `prefix` every entry whose
+## key starts with it (the admin API's purge); how many went.
+pub fn purge(cache Cache, key str, prefix bool) int
+    mut n := 0
+    want := shard_index(cache, key)
+    for i in 0..cache.entries.len()
+        if not prefix and i != want
+            continue
+        with cache.entries[i] as mut m
+            for k in m.keys()
+                if k == key or (prefix and k.starts_with(key))
+                    if e := m.remove(k)
+                        cache.used.add(-e.size)
+                        n += 1
+    n
+
+## The shard that holds `key`.
+fn shard_of(cache Cache, key str) Mutex[Map[str, Stored]]
+    cache.entries[shard_index(cache, key)]
+
+fn shard_index(cache Cache, key str) int
+    hash.hash64(key).abs() % cache.entries.len()
 
 ## What the cache has for a request.
 pub enum Found
@@ -79,7 +107,7 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
         size: 0,
     )
     mut hit := false
-    with cache.entries as mut m
+    with shard_of(cache, key) as mut m
         if e := m.get(key)
             if e.stale_until > now and vary_matches(e.vary, req)
                 mut u := e
@@ -115,7 +143,7 @@ pub fn wait_fill(cache Cache, key str, req msg.Request) msg.Reply?
         time.sleep_ms(5)
         waited += 5
     now := now_ms()
-    e := (cache.entries.get()).get(key) else return none
+    e := (shard_of(cache, key).get()).get(key) else return none
     if e.fresh_until <= now or not vary_matches(e.vary, req)
         return none
     with_status(reply_of(e, now), "hit")
@@ -174,23 +202,28 @@ pub fn store(cache Cache, c config.Setting, key str, req msg.Request, r msg.Repl
         used: cache.tick.add(1),
         size: size,
     )
-    with cache.entries as mut m
+    with shard_of(cache, key) as mut m
         if old := m.get(key)
             cache.used.add(-old.size)
         m[key] = e
         cache.used.add(size)
-        if cache.used.load() > cache_size(c)
-            evict(mut m, cache.used, cache_size(c) * 9 / 10)
+    if cache.used.load() > cache_size(c)
+        evict(cache, cache_size(c) * 9 / 10)
     with_status(out, "fwd=miss; stored")
 
-## Drops the least recently used entries until `target` bytes are used.
-fn evict(mut m Map[str, Stored], used Atomic[int], target int)
-    order := [(e.used, k) for k, e in m].sorted(by: |p| p.0)
-    for p in order
-        if used.load() <= target
+## Drops the least recently used entries, over every shard, until `target`
+## bytes are used.
+fn evict(cache Cache, target int)
+    mut order := List[(int, str)]()
+    for shard in cache.entries
+        for k, e in shard.get()
+            order.push((e.used, k))
+    for p in order.sorted(by: |p| p.0)
+        if cache.used.load() <= target
             break
-        if e := m.remove(p.1)
-            used.add(-e.size)
+        with shard_of(cache, p.1) as mut m
+            if e := m.remove(p.1)
+                cache.used.add(-e.size)
 
 fn read_all(src msg.Source, n int) bytes ! str
     f := src.next

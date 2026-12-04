@@ -74,7 +74,7 @@ files/                static files: path safety, validators, ranges, listings, m
 mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
 ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
-server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS, reload
+server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS and the local CA, reload, metrics, the admin API
 config/               configuration (docs/config.md): read in this order
   syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
   schema.ail          every setting: where it may appear, its forms, its docs
@@ -111,8 +111,8 @@ docs/                 the documentation (docs/README.md)
 ```
 
 Each later milestone adds its modules as directories (v1 spec, section
-5.2). HTTP/2 comes from AIL's `std.net.http2`; `h3`, `cache`, `provider`
-and `admin` are still to come. Each module has its
+5.2). HTTP/2 comes from AIL's `std.net.http2`; the admin API is in
+`server/admin.ail`; `h3` and `provider` are still to come. Each module has its
 own `@test` functions; protocol modules are also tested against reference
 clients such as curl and h2load.
 

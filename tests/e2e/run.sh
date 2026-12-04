@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -56,6 +56,11 @@ openssl x509 -req -in "$work/client.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key
 cat > "$work/allium.conf" <<CONF
 global
     bind 127.0.0.1
+    metrics 127.0.0.1:$mport
+    storage $work/data
+    admin 127.0.0.1:$aport
+    watch on
+    tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
     grace 1s
 
@@ -160,6 +165,13 @@ stream :$st4
     deny 127.0.0.0/8
     proxy -> 127.0.0.1:$b1
 
+https://app.localhost:$lca, https://127.0.0.1:$lca
+    respond 200 "local"
+
+intra.example.com:$lca
+    tls internal
+    respond 200 "intra"
+
 localhost:$mtls
     tls
         cert $work/cert.pem
@@ -186,7 +198,7 @@ localhost:$https, other.test:$https
 CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
-"$work/backend" two "127.0.0.1:$b2" & pids+=($!)
+"$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" & pids+=($!)
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
@@ -386,6 +398,21 @@ expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 
+# Tracing: a caller's trace goes on to the backend with Allium's span, and
+# the spans reach the collector (backend two).
+T=4bf92f3577b34da6a3ce929d0e0e4736
+tp="$(curl_ -H "traceparent: 00-$T-00f067aa0ba902b7-01" "$H/one/tp")"
+expect "trace continues" "$(echo "$tp" | cut -d- -f1,2,4)" "00-$T-01"
+expect "trace new span" "$([ "$(echo "$tp" | cut -d- -f3)" != 00f067aa0ba902b7 ] && echo yes)" "yes"
+curl_ -o /dev/null -H "traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa0ba902b7-00" "$H/one/tp"
+for _ in $(seq 60); do grep -q "$T" "$work/traces.jsonl" 2>/dev/null && break; sleep 0.1; done
+expect "trace exported" "$(grep -o "\"traceId\":\"$T\",\"spanId\":\"[0-9a-f]*\",\"parentSpanId\":\"00f067aa0ba902b7\"" "$work/traces.jsonl" | wc -l | tr -d ' ')" "1"
+expect "unsampled not exported" "$(grep -c aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$work/traces.jsonl")" "0"
+
+# Connection reuse: two requests in a row reach the backend over one connection.
+c1="$(curl_ "$H/one/conn")"; c2="$(curl_ "$H/one/conn")"
+expect "backend connection reused" "$([ -n "$c1" ] && [ "$c1" = "$c2" ] && echo yes)" "yes"
+
 # PROXY protocol to the backend: the client's address and Allium's.
 expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
 
@@ -403,8 +430,59 @@ expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$wor
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
 expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 
+# The local CA: local names by default, and `tls internal`.
+R="$work/data/pki/local/root.crt"
+expect "local ca root" "$(test -s "$R" && echo yes)" "yes"
+expect "local ca name" "$(curl_ --cacert "$R" --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "local"
+expect "local ca address" "$(curl_ --cacert "$R" "https://127.0.0.1:$lca/")" "local"
+expect "tls internal" "$(curl_ --cacert "$R" --resolve "intra.example.com:$lca:127.0.0.1" "https://intra.example.com:$lca/")" "intra"
+expect "local ca untrusted" "$(curl_ -o /dev/null -w '%{http_code}' --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "000"
+
+# Prometheus metrics.
+curl_ "http://127.0.0.1:$mport/metrics" > "$work/metrics.txt"
+expect "metrics teapot" "$(grep -c "^allium_requests_total{site=\":$http\",code=\"418\"} 1\$" "$work/metrics.txt")" "1"
+expect "metrics histogram" "$(grep -c "^allium_request_duration_seconds_count{site=\":$http\"}" "$work/metrics.txt")" "1"
+expect "metrics backend" "$(grep -c "^allium_upstream_up{backend=\"http://127.0.0.1:$b1\"} 1\$" "$work/metrics.txt")" "1"
+expect "metrics build" "$(grep -c '^allium_build_info{' "$work/metrics.txt")" "1"
+expect "metrics 404" "$(code "http://127.0.0.1:$mport/other")" "404"
+
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"
+
+# The admin API.
+A="http://127.0.0.1:$aport"
+expect "admin status" "$(curl_ "$A/status" | grep -o '"config_id":1')" '"config_id":1'
+expect "admin config json" "$(curl_ "$A/config" | grep -c '"sites"')" "1"
+expect "admin host check" "$(code -H 'Host: evil.example' "$A/status")" "403"
+expect "admin origin check" "$(code -H 'Origin: http://evil.example' "$A/status")" "403"
+sed 's/short and stout/tall and wide/' "$work/allium.conf" > "$work/new.conf"
+expect "admin dry run" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config?dry_run=1" | grep -o '"applied":false.*"+ *respond 418 \\"tall and wide\\""' | wc -l | tr -d ' ')" "1"
+expect "admin dry run changes nothing" "$(curl_ "$H/teapot")" "short and stout"
+expect "admin apply" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config" | grep -o '"id":2')" '"id":2'
+expect "admin applied" "$(curl_ "$H/teapot")" "tall and wide"
+expect "admin bad config" "$(printf 'example.com\n    nonsense 1\n' | code -X POST --data-binary @- "$A/config")" "400"
+expect "admin history" "$(curl_ "$A/history" | grep -o '"source":"[a-z]*"' | paste -sd, -)" '"source":"start","source":"api"'
+expect "admin rollback" "$(curl_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
+expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
+expect "admin purge" "$(curl_ -X POST -d '{"prefix":""}' "$A/cache/purge" | grep -c '"purged"')" "1"
+expect "admin metrics" "$(curl_ "$A/metrics" | grep -c '^allium_build_info{')" "1"
+
+# watch on: saving the file reloads it.
+sed -i.bak 's/short and stout/saved and seen/' "$work/allium.conf"
+for _ in $(seq 50); do [ "$(curl_ "$H/teapot")" = "saved and seen" ] && break; sleep 0.1; done
+expect "watch reloads" "$(curl_ "$H/teapot")" "saved and seen"
+expect "watch history" "$(curl_ "$A/history" | grep -o '"source":"reload"' | head -n 1)" '"source":"reload"'
+
+# user: root binds, then runs on as another user (only when run as root).
+uport=$((base + 14))
+printf 'global\n    bind 127.0.0.1\n    user no-such-user\n\n:%s\n    respond 200 "u"\n' "$uport" > "$work/user.conf"
+expect "user unknown" "$(.build/allium run "$work/user.conf" 2>&1 >/dev/null | grep -c 'allium: user no-such-user')" "1"
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    sed -i.bak 's/no-such-user/nobody/' "$work/user.conf"
+    .build/allium run "$work/user.conf" 2>/dev/null & upid=$!; pids+=($upid)
+    for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$uport/" && break; sleep 0.1; done
+    expect "user drops root" "$(curl_ "http://127.0.0.1:$uport/") $(ps -o user= -p "$upid" | tr -d ' ')" "u nobody"
+fi
 
 echo "e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

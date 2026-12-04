@@ -44,6 +44,10 @@ pub struct Request
     pub start_ns int = 0
     ## The user `auth` let in, or "".
     pub user str = ""
+    ## Tracing (`tracing`): Allium's span as `TRACE-SPAN-FLAGS`, and the
+    ## caller's span id; "" when not traced.
+    pub trace str = ""
+    pub trace_parent str = ""
 
 ## The first value of header `name` (lower case), if present.
 pub fn Request.header(self, name str) str?

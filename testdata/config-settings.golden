@@ -2,7 +2,7 @@
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
-| `admin` | `admin ADDRESS\|off` | the global block | Where the admin API and dashboard listen, or off. |
+| `admin` | `admin ADDRESS\|off [token_file PATH]` | the global block | Where the admin API listens (off by default); a public address needs a bearer token file. |
 | `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
@@ -15,6 +15,7 @@
 | `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT]` | the global block | A dynamic configuration source. |
 | `max_connections` | `max_connections NUMBER` | the global block, a stream block | The most client connections open at once. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
+| `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
 | `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
 | `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |
@@ -99,6 +100,7 @@
 | `ciphers` | `ciphers NAMES...` | a tls block | The TLS 1.2 cipher suites offered, in order. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
+| `challenge` | `challenge http-01\|tls-alpn-01` | a tls block | The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443. |
 | `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
 | `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 

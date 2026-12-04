@@ -26,6 +26,9 @@ pub struct Shared
     pub logs Logs
     ## ACME HTTP-01 answers: challenge path to key authorization.
     pub challenges Mutex[Map[str, str]]
+    ## ACME TLS-ALPN-01 challenge certificates, served beside the real ones
+    ## to handshakes that ask for `acme-tls/1` alone.
+    pub alpn Mutex[List[net.TlsCert]]
     ## TLS listeners opened after start, once their first automatic
     ## certificate arrived; closed at a stop like the rest.
     pub late Mutex[List[net.Listener]]
@@ -38,6 +41,20 @@ pub struct Shared
     ## Token quotas, the semantic cache and MCP sessions (spec 3.12), kept
     ## across reloads.
     pub ai ai.State
+    ## Prometheus counters, kept across reloads.
+    pub metrics Metrics
+    ## The configurations put in force, newest last (admin API rollback).
+    pub history Mutex[List[Applied]]
+    ## The id of the last one.
+    pub applied Atomic[int]
+    ## Finished spans waiting for `export_loop`, and how many were dropped
+    ## because it fell behind.
+    spans Channel[str]
+    spans_dropped Atomic[int]
+    ## Held while a configuration is being put in force.
+    applying Atomic[bool]
+    ## Health checks of reloaded configurations, for `check_runner`.
+    checks Channel[CheckJob]
 
 struct Live
     plan route.Plan
@@ -72,6 +89,11 @@ pub BUILT := {
     "storage",
     "email",
     "acme_ca",
+    "admin",
+    "user",
+    "tracing",
+    "watch",
+    "challenge",
     "tls",
     "http2",
     "hsts",
@@ -111,6 +133,7 @@ pub BUILT := {
     "dns",
     "client_ca",
     "proxy_protocol",
+    "metrics",
     "bind",
     "fastcgi",
     "param",
@@ -156,6 +179,9 @@ pub BUILT := {
 pub fn not_built(c config.Config) List[str]
     mut out := List[str]()
     unbuilt(c.global, mut out)
+    bad := admin_problem(c)
+    if bad != ""
+        out.push(bad)
     for s in c.sites
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
@@ -189,7 +215,7 @@ fn wild_needs_dns(s config.Site, mut out List[str])
         if config.find(tt.children, "cert") != none or config.find(tt.children, "dns") != none
             return
     for a in s.addresses
-        if a.https and a.host.starts_with("*.")
+        if a.https and a.host.starts_with("*.") and not local_name(a.host)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: {a.host} needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`")
             return
 
@@ -202,8 +228,6 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
-        elif s.name == "tls" and s.text("mode", "") == "internal"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif (s.name == "proxy" or s.name == "mcp") and odd_scheme(s) != ""
@@ -278,23 +302,35 @@ fn serve(c config.Config, plan route.Plan, path str) int
         inflight: Atomic(0),
         logs: logs,
         challenges: Mutex(Map[str, str]()),
+        alpn: Mutex(List[net.TlsCert]()),
         late: Mutex(List[net.Listener]()),
         lim: mw.new_limiter(),
         auth: mw.new_auth(),
         cache: mw.new_cache(),
         ai: ai.new_state(),
+        metrics: new_metrics(),
+        history: Mutex(List[Applied]()),
+        applied: Atomic(0),
+        checks: Channel[CheckJob](64),
+        applying: Atomic(false),
+        spans: Channel[str](SPAN_QUEUE),
+        spans_dropped: Atomic(0),
     )
     sh.ai.cache.configure(c)
+    _ := remember(sh, "start", fs.read_text(path) else "", c)
     mut opened := List[Open]()
     mut waiting := List[int]()
     auto := auto_certs(c, plan)
+    # After `user` gives root up, a port below 1024 can't be opened later,
+    # so a port still waiting for its certificate opens now with a stand-in.
+    drops := c.setting("user") != none
     for i in 0..plan.ports.len()
         port := plan.ports[i]
-        if awaits_cert(port, auto)
+        if awaits_cert(port, auto) and not drops
             io.eprint("allium: port {port.port} opens once the certificate for {port_names(port)} arrives")
             waiting.push(i)
             continue
-        l := open_port(c, port, auto) else err
+        l := open_port(c, port, auto, drops) else err
             io.eprint("allium: port {port.port}: {err}")
             for o in opened
                 o.l.close()
@@ -308,11 +344,47 @@ fn serve(c config.Config, plan route.Plan, path str) int
     with sh.late as mut late
         for s in streams
             late.push(s.l)
+    mut scrape_at := List[net.Listener]()
+    if ms := c.setting("metrics")
+        at := ms.text("at", "off")
+        if at != "off"
+            ml := net.listen(at) else err
+                io.eprint("allium: metrics: can't listen on {at}: {err}")
+                for o in opened
+                    o.l.close()
+                return 1
+            scrape_at.push(ml)
+            with sh.late as mut late
+                late.push(ml)
+    admins := open_admin(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
+    with sh.late as mut late
+        for al in admins
+            late.push(al.l)
+    if u := c.setting("user")
+        name := u.text("name", "")
+        proc.drop_privileges(name, u.text("group", "")) else err
+            io.eprint("allium: user {name}: {err}")
+            for o in opened
+                o.l.close()
+            return 1
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
         for _ in 0..ACCEPTORS
             g.add(spawn stream_accept_loop(s, sh))
+    for ml in scrape_at
+        g.add(spawn metrics_loop(ml, sh))
+    for al in admins
+        g.add(spawn admin_loop(al, path, plan, sh))
+    g.add(spawn check_runner(sh.checks))
+    g.add(spawn export_loop(sh.spans, sh))
+    if w := c.setting("watch")
+        if w.on("bool", false)
+            g.add(spawn watch_loop(path, c.files, sh, plan))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -321,7 +393,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
     first := sh.live.get()
     for chk in proxy.checks_of(first.plan, first.pool)
         g.add(spawn proxy.run_check(first.pool, chk))
-    if auto.len() > 0
+    if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -358,42 +430,105 @@ fn serve(c config.Config, plan route.Plan, path str) int
     if sh.inflight.load() > 0
         io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
     (sh.live.get()).pool.stop.store(true)
+    sh.checks.close()
+    sh.spans.close()
     for f in logs.files
         f.ch.close()
     io.exit(0)
     g.wait_all() else return 0
     0
 
-## Loads the configuration again and, if it is valid and needs no new
-## listener, puts it in force. Connections pick it up at their next request.
+## Loads the configuration file again and puts it in force (SIGHUP).
+## Connections pick it up at their next request.
 fn reload(path str, sh Shared, started route.Plan)
+    _ := reload_files(path, sh, started)
+
+## As `reload`; the files the configuration was read from (the file and
+## its includes), or none when it could not be read.
+fn reload_files(path str, sh Shared, started route.Plan) List[str]?
     c := config.load(path) else err
         io.eprint("allium: reload refused: {err}")
-        return
-    problems := not_built(c)
+        return none
+    text := fs.read_text(path) else ""
+    _ := apply(c, text, "reload", sh, started) else err
+        io.eprint("allium: reload refused:\n{err}")
+        return c.files
+    io.eprint("allium: reloaded {path}")
+    c.files
+
+## `watch on`: reloads when the configuration file or one it includes
+## changes (checked each second; a change must hold still for 300 ms).
+fn watch_loop(path str, files List[str], sh Shared, started route.Plan)
+    mut watched := files
+    mut seen := stamps(watched)
+    while not sh.stopping.load()
+        mut waited := 0
+        while waited < 1000 and not sh.stopping.load()
+            time.sleep_ms(100)
+            waited += 100
+        now := stamps(watched)
+        if now == seen
+            continue
+        time.sleep_ms(300)
+        if stamps(watched) != now
+            continue
+        if got := reload_files(path, sh, started)
+            watched = got
+        seen = stamps(watched)
+
+## What changes when a file changes: its time and size, or that it is
+## missing.
+fn stamps(files List[str]) List[str]
+    mut out := List[str]()
+    for f in files
+        m := fs.metadata(f) else
+            out.push("{f} missing")
+            continue
+        out.push("{f} {m.modified_ms} {m.size}")
+    out
+
+## Why `c` can't replace the configuration in force without a restart;
+## empty when it can.
+fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
+    mut problems := not_built(c)
     if problems.len() > 0
-        for p in problems
-            io.eprint(p)
-        io.eprint("allium: reload refused")
-        return
+        return problems
     plan := route.build_plan(c) else err
-        io.eprint("allium: reload refused: {err}")
-        return
+        return [err]
     want := ["{p.port}/{p.tls}" for p in plan.ports].sorted()
     have := ["{p.port}/{p.tls}" for p in started.ports].sorted()
     if want != have
-        io.eprint("allium: reload refused: the listening ports changed; restart Allium to change them")
-        return
+        problems.push("the listening ports changed; restart Allium to change them")
     want_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in plan.ports].sorted()
     have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
     if want_ca != have_ca
-        io.eprint("allium: reload refused: client_ca changed; restart Allium to change it")
-        return
+        problems.push("client_ca changed; restart Allium to change it")
+    old := sh.live.get()
+    if live_of(c, plan).streams != old.streams
+        problems.push("stream blocks changed; restart Allium to change them")
+    problems
+
+## Puts `c` in force if `check_new` finds nothing, and records it in the
+## history; its history id, or the problems one per line.
+fn apply(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
+    # One configuration change at a time (a signal, the file watch, the
+    # admin API).
+    while not sh.applying.cas(false, true)
+        time.sleep_ms(5)
+    got := apply_now(c, text, source, sh, started) else err
+        sh.applying.store(false)
+        return err
+    sh.applying.store(false)
+    got
+
+fn apply_now(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
+    problems := check_new(c, sh, started)
+    if problems.len() > 0
+        return problems.join("\n")
+    plan := route.build_plan(c) else err
+        return err
     old := sh.live.get()
     mut nl := live_of(c, plan)
-    if nl.streams != old.streams
-        io.eprint("allium: reload refused: stream blocks changed; restart Allium to change them")
-        return
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         stats: old.pool.stats,
@@ -405,23 +540,38 @@ fn reload(path str, sh Shared, started route.Plan)
     sh.live.set(nl)
     sh.version.add(1)
     for chk in proxy.checks_of(nl.plan, nl.pool)
-        spawn_check(nl.pool, chk)
-    io.eprint("allium: reloaded {path}")
+        sh.checks.send(CheckJob(pool: nl.pool, chk: chk))
+    remember(sh, source, text, c)
 
-## Health checks started by a reload run in a group of their own, which
-## ends when the pool they check is stopped.
-fn spawn_check(pool proxy.Pool, chk proxy.Check)
-    proxy.run_check(pool, chk)
+## A health check for the check runner to start.
+struct CheckJob
+    pool proxy.Pool
+    chk proxy.Check
+
+## Starts the health checks of reloaded configurations, in a group of its
+## own; each ends when the pool it checks is stopped.
+fn check_runner(ch Channel[CheckJob])
+    g := TaskGroup()
+    while true
+        job := ch.recv() else break
+        g.add(spawn proxy.run_check(job.pool, job.chk))
+    g.wait_all() else return
 
 ## Opens the listener for one port: plain, or TLS with every certificate
 ## its sites have.
-fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener ! str
+fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool) net.Listener ! str
     addr := "{bind_host(c)}:{port.port}"
     if not port.tls
         l := net.listen(addr) else err
             return "can't listen on {addr}: {err}"
         return l
-    certs := tls_certs(port, auto)?
+    mut certs := tls_certs(port, auto, storage_root(c))?
+    if certs.len() == 0 and standin
+        mut names := List[str]()
+        for x in port.certs
+            names.extend(auto_names(x))
+        if names.len() > 0
+            certs.push(internal_cert(storage_root(c), names)?)
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
@@ -440,9 +590,10 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
 ## Whether TLS port `port` has only automatic certificates and none of
 ## them has been obtained yet, so it can't open until one arrives.
 fn awaits_cert(port route.Port, auto List[AutoCert]) bool
-    if not port.tls or port.certs.any(|c| c.mode != "auto")
+    if not port.tls
+        or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0 or c.challenge == "tls-alpn-01")
         return false
-    certs := tls_certs(port, auto) else return false
+    certs := tls_certs(port, auto, "") else return false
     certs.len() == 0
 
 fn port_names(port route.Port) str
@@ -479,11 +630,17 @@ fn wants_tls12(c config.Config) bool
                     return true
     false
 
-## The certificates of a TLS port: files read from disk, and automatic ones
-## from the ACME store when they have been obtained.
-fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
+## The certificates of a TLS port: files read from disk, ones the local CA
+## signs, and automatic ones from the ACME store when they have been
+## obtained.
+fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] ! str
     mut out := List[net.TlsCert]()
     for c in port.certs
+        local := internal_names(c)
+        if local.len() > 0
+            out.push(internal_cert(root, local)?)
+        if c.mode == "internal"
+            continue
         if c.mode == "files"
             cert := fs.read_text(c.cert) else err
                 return "can't read the certificate {c.cert}: {err.kind}"
@@ -491,10 +648,17 @@ fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
                 return "can't read the key {c.key}: {err.kind}"
             out.push(net.TlsCert(cert: cert, key: key))
         else
+            names := auto_names(c)
+            mut found := false
             for a in auto
-                if a.names == auto_names(c)
+                if names.len() > 0 and a.names == names
                     if got := a.load()
                         out.push(got)
+                        found = true
+            # TLS-ALPN-01 is answered on this port, so it opens before the
+            # first certificate arrives, with a stand-in from the local CA.
+            if not found and names.len() > 0 and c.challenge == "tls-alpn-01" and root != ""
+                out.push(internal_cert(root, names)?)
     out
 
 ## Accepts connections on `l` until it is closed, serving each in a task.
@@ -573,6 +737,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.client_name = client
         req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
+        begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
@@ -650,6 +815,10 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
     mut r := req
     r.user = reply.user
+    site := if t.site >= 0
+        and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
+    count(sh.metrics, site, reply.status, ms, bytes)
+    end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, bytes)
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
         req: r,
         status: reply.status,
@@ -726,6 +895,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
+    begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     body := s.read_all() else err
         return

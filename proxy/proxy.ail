@@ -66,22 +66,30 @@ pub struct Stat
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
 pub struct Pool
-    pub idle Mutex[Map[str, List[net.Conn]]]
+    ## Idle connections by backend key, in `IDLE_SHARDS` maps so a request
+    ## locks (and copies) only the shard of its backend.
+    pub idle List[Mutex[Map[str, List[net.Conn]]]]
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
     pub stop Atomic[bool]
+
+## How many locks the idle connections are spread over.
+IDLE_SHARDS := 16
+
+## An empty set of idle-connection shards.
+pub fn new_idle() List[Mutex[Map[str, List[net.Conn]]]]
+    [Mutex(Map[str, List[net.Conn]]()) for _ in 0..IDLE_SHARDS]
+
+## The shard that holds the idle connections of backend `key`.
+fn idle_shard(pool Pool, key str) Mutex[Map[str, List[net.Conn]]]
+    pool.idle[hash.hash64(key).abs() % pool.idle.len()]
 
 ## A pool for the upstreams of `plan`.
 pub fn new_pool(plan route.Plan) Pool
     mut ups := Map[str, config.Upstream]()
     for u in plan.upstreams
         ups[u.name] = u
-    Pool(
-        idle: Mutex(Map[str, List[net.Conn]]()),
-        stats: Mutex(Map[str, Stat]()),
-        upstreams: ups,
-        stop: Atomic(false),
-    )
+    Pool(idle: new_idle(), stats: Mutex(Map[str, Stat]()), upstreams: ups, stop: Atomic(false))
 
 ## The backends and options a proxy setting names.
 pub struct Group
@@ -471,7 +479,7 @@ fn tokens_of(hs List[msg.Header], name str) List[str]
 ## A connection to `b`: an idle one from the pool, or a new one.
 fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
     mut got := List[net.Conn]()
-    with pool.idle as mut idle
+    with idle_shard(pool, b.key) as mut idle
         if list := idle.get(b.key)
             if list.len() > 0
                 mut l := list
@@ -503,7 +511,7 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
         conn.close()
         return
     mut kept := false
-    with pool.idle as mut idle
+    with idle_shard(pool, b.key) as mut idle
         mut l := idle.get(b.key) else List[net.Conn]()
         if l.len() < b.keep
             l.push(conn)

@@ -5,7 +5,8 @@ do (v1 spec, section 3.4). This page explains how that works today and where
 the pieces live. `allium run` gets certificates for every site that uses
 automatic HTTPS, answers the HTTP-01 challenge on port 80, and loads new
 certificates into its TLS listeners without closing them. Wildcard names
-get theirs through DNS-01, with the site's DNS provider.
+get theirs through DNS-01, with the site's DNS provider, and `localhost`,
+IP addresses and internal names get theirs from a local CA.
 
 > **Unaudited.** The ACME, signing and certificate code (Allium's and AIL's)
 > has had no outside security review. See [SECURITY.md](../SECURITY.md).
@@ -75,6 +76,55 @@ the resolver in `/etc/resolv.conf`.
 The DNS client is AIL's standard module `std.net.dns` (queries, RFC 2136
 updates and TSIG), contributed with Allium.
 
+## TLS-ALPN-01 (port 443 only)
+
+HTTP-01, the default, needs port 80. Where only port 443 is open, a site can
+ask for the TLS-ALPN-01 challenge instead (RFC 8737):
+
+```
+example.com
+    tls
+        challenge tls-alpn-01
+```
+
+The CA then connects to port 443 asking for the `acme-tls/1` protocol, and
+Allium answers that handshake alone with a challenge certificate; every other
+client keeps getting the real one. Until the first certificate arrives, the
+port opens with a stand-in from the local CA, so the CA has something to
+connect to. Wildcard names still need DNS-01.
+
+## The local CA (`tls internal`)
+
+No public CA can prove `localhost`, an IP address, or a name like
+`nas.home.arpa`, so HTTPS sites named that way get their certificates from a
+certificate authority that Allium keeps itself. So does any site with
+`tls internal`, whatever its name:
+
+```
+https://localhost:8443, https://127.0.0.1:8443
+    respond "hello"
+
+intranet.example.com
+    tls internal
+    proxy -> 10.0.0.5:8080
+```
+
+The names that go to the local CA without `tls internal` are `localhost` and
+`*.localhost`, IP addresses, names of one label (`nas`), and names under
+`.local`, `.internal` and `.home.arpa`.
+
+- The first time it is needed, Allium makes the root (a P-256 key and a
+  certificate valid for ten years) under `ROOT/pki/local/` and prints its
+  path.
+- Each server certificate lives seven days and is signed again when less
+  than two days are left, so a leaked key is useful only briefly.
+- Browsers and tools trust these certificates once `ROOT/pki/local/root.crt`
+  is added to their trust store (for curl, `--cacert`). Allium doesn't change
+  the system trust store by itself.
+
+The root key never leaves the storage directory. Keep it as private as the
+other keys there: anyone with it can make certificates your machines trust.
+
 ## When certificates renew
 
 - If the CA gives a renewal window (ARI), Allium picks a random time inside
@@ -101,6 +151,8 @@ ROOT/certs/ISSUER/NAME/cert.pem            the certificate chain, leaf first
 ROOT/certs/ISSUER/NAME/key.pem             the certificate's private key
 ROOT/certs/ISSUER/NAME/state.json          renewal state
 ROOT/locks/NAME.lock/                      held while one node renews NAME
+ROOT/pki/local/root.crt, root.key          the local CA's root
+ROOT/pki/local/certs/NAME.crt, NAME.key    a certificate it signed (root after it)
 ```
 
 `ISSUER` is the CA directory's host and path, `ACCOUNT` the first contact
@@ -118,8 +170,8 @@ the same account across machines.
 `tools/test.sh` runs the unit tests of the `acme` module: renewal timing,
 back-off, the state file, and the locks. `tests/acme/run.sh` gets a wildcard
 certificate end to end: Allium against Pebble, answering DNS-01 with signed
-RFC 2136 updates to a small DNS server built on dnspython, then serving HTTPS
-with the certificate. The Cloudflare provider is covered by unit tests only,
+RFC 2136 updates to a small DNS server built on dnspython, and a second
+certificate through TLS-ALPN-01, then serving HTTPS with both. The Cloudflare provider is covered by unit tests only,
 since checking it for real needs a Cloudflare account. The protocol is tested in AIL
 against Pebble, Let's Encrypt's test CA (`tools/acme-interop/run.sh` in the
 AIL repository). Nothing in Allium's tests contacts a real CA. Never point a
@@ -128,8 +180,9 @@ test at Let's Encrypt's production directory; use its staging directory
 
 ## What's next
 
-- TLS-ALPN-01 from the TLS listener, for hosts where port 80 is closed.
 - More DNS providers (Route 53, Google Cloud DNS, deSEC, and a command hook).
-- On-demand certificates guarded by an `ask` endpoint, a local CA for
-  `localhost` and internal names (`tls internal`), and a key-value store for
-  clusters.
+- On-demand certificates guarded by an `ask` endpoint. These wait on a hook
+  in AIL's TLS server for names that match no certificate
+  ([kksimp/ail#2277](https://github.com/kksimp/ail/issues/2277)).
+- A key-value store for certificates shared by a cluster.
+- A command that adds the local CA's root to the system trust store.
