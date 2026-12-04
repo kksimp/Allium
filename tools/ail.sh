@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Puts the AIL toolchain that Allium pins (.ail-version) in .ail/ and prints the path of its `ail` command.
+# Puts the AIL toolchain that Allium pins (.ail-version) in ~/.cache/allium/ail and prints the path of its `ail` command.
+# It lives outside the repository because `ail test` copies the package directory.
 #
 #   tools/ail.sh            set up (first run clones and builds; later runs only check the pin)
 #   tools/ail.sh --path     print the path of `ail` only
 #
-# AIL_SRC=DIR uses an existing kksimp/ail checkout instead of .ail/ail (it is moved to the pinned commit).
+# AIL_SRC=DIR uses an existing kksimp/ail checkout instead of that clone (it is moved to the pinned commit).
 #
 # AIL builds itself from a published seed (AIL ADR 0855). Some hosts can't reach the seed mirror; for those this
 # script falls back to the oldest seed on GitHub releases and rebuilds the compiler at each later seed's commit
@@ -12,7 +13,8 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pin="$(head -n 1 "$root/.ail-version")"
-src="${AIL_SRC:-$root/.ail/ail}"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/allium"
+src="${AIL_SRC:-$cache/ail}"
 quiet=; [ "${1:-}" = --path ] && quiet=1
 say() { [ -n "$quiet" ] || echo "ail.sh: $*" >&2; }
 
@@ -40,7 +42,7 @@ seed_chain() {
         Darwin-arm64) asset=ail-seed-aarch64-macos ;;
         *) echo "ail.sh: no seed for $(uname -s) $(uname -m)" >&2; exit 2 ;;
     esac
-    work="$root/.ail/chain"
+    work="$cache/seed-chain"
     rm -rf "$work"; mkdir -p "$work"
     say "seed mirror unreachable: rebuilding through the seed chain from $CHAIN_SEED"
     if command -v gh >/dev/null 2>&1; then

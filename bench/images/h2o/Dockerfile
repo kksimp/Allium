@@ -6,8 +6,9 @@ RUN apt-get update -q && apt-get install -y -q --no-install-recommends \
         build-essential cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libuv1-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY h2o /src/h2o
-RUN cmake -S /src/h2o -B /build -DCMAKE_BUILD_TYPE=Release -DWITH_MRUBY=OFF -DCMAKE_INSTALL_PREFIX=/opt/h2o \
-    && cmake --build /build -j"$(nproc)" --target h2o && cmake --install /build
+RUN cmake -S /src/h2o -B /build -DCMAKE_BUILD_TYPE=Release -DWITH_MRUBY=OFF \
+    && cmake --build /build -j"$(nproc)" --target h2o \
+    && install -D /build/h2o /opt/h2o/bin/h2o
 
 FROM ubuntu:24.04
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends libssl3 zlib1g libbrotli1 libuv1 \

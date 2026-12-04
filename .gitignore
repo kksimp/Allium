@@ -1,5 +1,2 @@
-# The AIL toolchain that tools/ail.sh sets up, and build output.
-/.ail/
+# Build output.
 /.build/
-# Benchmark scratch space (results that count are committed under bench/results/).
-/bench/work/
