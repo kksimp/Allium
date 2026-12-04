@@ -36,6 +36,8 @@ pub struct Shared
     pub cache mw.Cache
     ## LLM token buckets, kept across reloads.
     pub tokens mw.Tokens
+    ## Prometheus counters, kept across reloads.
+    pub metrics Metrics
 
 struct Live
     plan route.Plan
@@ -109,6 +111,7 @@ pub BUILT := {
     "dns",
     "client_ca",
     "proxy_protocol",
+    "metrics",
     "bind",
     "fastcgi",
     "param",
@@ -277,6 +280,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         auth: mw.new_auth(),
         cache: mw.new_cache(),
         tokens: mw.new_tokens(),
+        metrics: new_metrics(),
     )
     mut opened := List[Open]()
     mut waiting := List[int]()
@@ -301,11 +305,25 @@ fn serve(c config.Config, plan route.Plan, path str) int
     with sh.late as mut late
         for s in streams
             late.push(s.l)
+    mut scrape_at := List[net.Listener]()
+    if ms := c.setting("metrics")
+        at := ms.text("at", "off")
+        if at != "off"
+            ml := net.listen(at) else err
+                io.eprint("allium: metrics: can't listen on {at}: {err}")
+                for o in opened
+                    o.l.close()
+                return 1
+            scrape_at.push(ml)
+            with sh.late as mut late
+                late.push(ml)
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
         for _ in 0..ACCEPTORS
             g.add(spawn stream_accept_loop(s, sh))
+    for ml in scrape_at
+        g.add(spawn metrics_loop(ml, sh))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -642,6 +660,9 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
     mut r := req
     r.user = reply.user
+    site := if t.site >= 0
+        and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
+    count(sh.metrics, site, reply.status, ms, bytes)
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
         req: r,
         status: reply.status,

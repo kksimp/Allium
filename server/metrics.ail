@@ -1,0 +1,193 @@
+## Prometheus metrics (spec 3.7): `metrics ADDRESS` in the global block
+## opens a listener of its own that answers `GET /metrics` in the
+## Prometheus text format (0.0.4). Counters are kept per site from every
+## request; gauges are read when scraped.
+##
+## | Metric | Type | Labels |
+## |---|---|---|
+## | `allium_requests_total` | counter | `site`, `code` |
+## | `allium_request_duration_seconds` | histogram | `site` |
+## | `allium_response_bytes_total` | counter | `site` |
+## | `allium_requests_in_flight` | gauge | |
+## | `allium_upstream_active_requests` | gauge | `backend` |
+## | `allium_upstream_up` | gauge | `backend` (0 while marked down or failing health checks) |
+## | `allium_upstream_failures` | gauge | `backend` (failures in a row) |
+## | `allium_reloads_total` | counter | |
+## | `allium_build_info` | gauge | `version`, `ail` |
+## | `allium_start_time_seconds` | gauge | |
+use msg
+use proxy
+use version
+
+## Histogram bounds in seconds (Prometheus client defaults).
+BUCKETS := [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+## Counters shared by every connection, kept across reloads.
+pub struct Metrics
+    ## `site|code` to request count.
+    codes Mutex[Map[str, int]]
+    sites Mutex[Map[str, Hist]]
+    started_ms int
+
+## One site's duration histogram and byte count.
+struct Hist
+    buckets List[Atomic[int]]
+    ## Microseconds, so the sum stays an integer.
+    sum_us Atomic[int]
+    count Atomic[int]
+    bytes Atomic[int]
+
+pub fn new_metrics() Metrics
+    Metrics(
+        codes: Mutex(Map[str, int]()),
+        sites: Mutex(Map[str, Hist]()),
+        started_ms: time.now_ms(),
+    )
+
+fn new_hist() Hist
+    Hist(
+        buckets: [Atomic(0) for _ in BUCKETS],
+        sum_us: Atomic(0),
+        count: Atomic(0),
+        bytes: Atomic(0),
+    )
+
+## Counts one answered request.
+pub fn count(m Metrics, site str, status int, ms float, sent int)
+    key := "{site}|{status}"
+    with m.codes as mut codes
+        codes[key] = (codes.get(key) else 0) + 1
+    mut h := new_hist()
+    with m.sites as mut sites
+        if got := sites.get(site)
+            h = got
+        else
+            sites[site] = h
+    secs := ms / 1000.0
+    for i in 0..BUCKETS.len()
+        if secs <= BUCKETS[i]
+            h.buckets[i].add(1)
+    h.sum_us.add((ms * 1000.0).to_int())
+    h.count.add(1)
+    h.bytes.add(sent)
+
+## The text of a scrape.
+pub fn render(m Metrics, inflight int, reloads int, pool proxy.Pool) str
+    mut out := List[str]()
+    out.push("# HELP allium_requests_total Requests answered, by site and status.")
+    out.push("# TYPE allium_requests_total counter")
+    codes := m.codes.get()
+    for key in codes.keys().sorted()
+        bar := key.rfind("|") else continue
+        n := codes.get(key) else 0
+        out.push("allium_requests_total\{site=\"{esc(key.slice(0, bar))}\",code=\"{key.slice(bar + 1, key.len())}\"} {n}")
+    sites := m.sites.get()
+    names := sites.keys().sorted()
+    out.push("# HELP allium_request_duration_seconds Time from the request head to the reply written.")
+    out.push("# TYPE allium_request_duration_seconds histogram")
+    for name in names
+        h := sites.get(name) else continue
+        l := esc(name)
+        for i in 0..BUCKETS.len()
+            out.push("allium_request_duration_seconds_bucket\{site=\"{l}\",le=\"{BUCKETS[i]}\"} {h.buckets[i].load()}")
+        out.push("allium_request_duration_seconds_bucket\{site=\"{l}\",le=\"+Inf\"} {h.count.load()}")
+        out.push("allium_request_duration_seconds_sum\{site=\"{l}\"} {h.sum_us.load().to_float() / 1000000.0}")
+        out.push("allium_request_duration_seconds_count\{site=\"{l}\"} {h.count.load()}")
+    out.push("# HELP allium_response_bytes_total Bytes sent to clients, by site.")
+    out.push("# TYPE allium_response_bytes_total counter")
+    for name in names
+        h := sites.get(name) else continue
+        out.push("allium_response_bytes_total\{site=\"{esc(name)}\"} {h.bytes.load()}")
+    out.push("# HELP allium_requests_in_flight Requests being answered now.")
+    out.push("# TYPE allium_requests_in_flight gauge")
+    out.push("allium_requests_in_flight {inflight}")
+    stats := pool.stats.get()
+    keys := stats.keys().sorted()
+    now := time.now_ms()
+    out.push("# HELP allium_upstream_up Whether a backend is taking requests (not marked down, passing health checks).")
+    out.push("# TYPE allium_upstream_up gauge")
+    for k in keys
+        s := stats.get(k) else continue
+        up := if s.healthy and s.down_until <= now then 1 else 0
+        out.push("allium_upstream_up\{backend=\"{esc(k)}\"} {up}")
+    out.push("# HELP allium_upstream_active_requests Requests in flight to a backend.")
+    out.push("# TYPE allium_upstream_active_requests gauge")
+    for k in keys
+        s := stats.get(k) else continue
+        out.push("allium_upstream_active_requests\{backend=\"{esc(k)}\"} {s.active}")
+    out.push("# HELP allium_upstream_failures Failures in a row of a backend.")
+    out.push("# TYPE allium_upstream_failures gauge")
+    for k in keys
+        s := stats.get(k) else continue
+        out.push("allium_upstream_failures\{backend=\"{esc(k)}\"} {s.fails}")
+    out.push("# HELP allium_reloads_total Configuration reloads applied.")
+    out.push("# TYPE allium_reloads_total counter")
+    out.push("allium_reloads_total {reloads}")
+    out.push("# HELP allium_build_info The running build.")
+    out.push("# TYPE allium_build_info gauge")
+    out.push("allium_build_info\{version=\"{version.VERSION}\",ail=\"{version.AIL_COMMIT.slice(0, 10)}\"} 1")
+    out.push("# HELP allium_start_time_seconds When this process started, in Unix seconds.")
+    out.push("# TYPE allium_start_time_seconds gauge")
+    out.push("allium_start_time_seconds {m.started_ms / 1000}")
+    "{out.join("\n")}\n"
+
+## A label value escaped (backslash, quote, newline).
+fn esc(v str) str
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+## Answers scrapes on `l` until it closes.
+fn metrics_loop(l net.Listener, sh Shared)
+    g := TaskGroup()
+    while true
+        conn := l.accept() else err
+            if sh.stopping.load() or err.kind == net.NetKind.Closed
+                break
+            continue
+        g.add(spawn scrape(conn, sh))
+    g.wait_all() else return
+
+fn scrape(conn net.Conn, sh Shared)
+    conn.set_timeout(10000)
+    mut buf := List[u8]()
+    while bytes.from_list(buf).find(b"\r\n\r\n") == none and buf.len() < 8192
+        got := conn.read_bytes(8192) else break
+        if got.len() == 0
+            break
+        buf.push_bytes(got)
+    line := bytes.from_list(buf).text().split("\r\n")[0]
+    parts := line.split(" ")
+    path := if parts.len() >= 2 then parts[1] else ""
+    method := parts[0]
+    mut status := "404 Not Found"
+    mut body := "not found\n"
+    mut ctype := "text/plain; charset=utf-8"
+    if (method == "GET" or method == "HEAD")
+        and (path == "/metrics" or path.starts_with("/metrics?"))
+        status = "200 OK"
+        live := sh.live.get()
+        body = render(sh.metrics, sh.inflight.load(), sh.version.load(), live.pool)
+        ctype = "text/plain; version=0.0.4; charset=utf-8"
+    payload := if method == "HEAD" then "" else body
+    conn.write("HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {body.byte_len()}\r\nconnection: close\r\n\r\n{payload}") else
+        conn.close()
+        return
+    conn.close()
+
+@test fn renders_counters()
+    m := new_metrics()
+    count(m, "example.com", 200, 3.0, 100)
+    count(m, "example.com", 200, 40.0, 50)
+    count(m, "example.com", 404, 0.5, 9)
+    pool := proxy.Pool(
+        idle: Mutex(Map[str, List[net.Conn]]()),
+        stats: Mutex(Map[str, proxy.Stat]()),
+        stop: Atomic(false),
+    )
+    text := render(m, 2, 1, pool)
+    assert(text.contains("allium_requests_total\{site=\"example.com\",code=\"200\"} 2\n"))
+    assert(text.contains("allium_requests_total\{site=\"example.com\",code=\"404\"} 1\n"))
+    assert(text.contains("allium_request_duration_seconds_bucket\{site=\"example.com\",le=\"0.005\"} 2\n"))
+    assert(text.contains("allium_request_duration_seconds_bucket\{site=\"example.com\",le=\"0.05\"} 3\n"))
+    assert(text.contains("allium_response_bytes_total\{site=\"example.com\"} 159\n"))
+    assert(text.contains("allium_requests_in_flight 2\n"))
+    assert_eq(esc("a\"b\\c"), "a\\\"b\\\\c")

@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -56,6 +56,7 @@ openssl x509 -req -in "$work/client.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key
 cat > "$work/allium.conf" <<CONF
 global
     bind 127.0.0.1
+    metrics 127.0.0.1:$mport
     log $work/logs/access.log format json
     grace 1s
 
@@ -398,6 +399,14 @@ expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$wor
 expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
 expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+
+# Prometheus metrics.
+curl_ "http://127.0.0.1:$mport/metrics" > "$work/metrics.txt"
+expect "metrics teapot" "$(grep -c "^allium_requests_total{site=\":$http\",code=\"418\"} 1\$" "$work/metrics.txt")" "1"
+expect "metrics histogram" "$(grep -c "^allium_request_duration_seconds_count{site=\":$http\"}" "$work/metrics.txt")" "1"
+expect "metrics backend" "$(grep -c "^allium_upstream_up{backend=\"http://127.0.0.1:$b1\"} 1\$" "$work/metrics.txt")" "1"
+expect "metrics build" "$(grep -c '^allium_build_info{' "$work/metrics.txt")" "1"
+expect "metrics 404" "$(code "http://127.0.0.1:$mport/other")" "404"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"

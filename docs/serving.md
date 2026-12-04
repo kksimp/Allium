@@ -38,14 +38,14 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port) | the admin API, metrics, privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port), Prometheus `metrics` | the admin API, tracing, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
 The settings in the "not built" column, and global settings such as `admin`,
-`metrics`, `workers` and `user`, stop `allium run` with the message above.
+`workers` and `user`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -414,6 +414,34 @@ move on, and it writes in batches. A JSON line looks like this:
 ```json
 {"time":"2026-12-04T08:12:05.721Z","remote_ip":"127.0.0.1","host":"example.com","method":"GET","uri":"/","protocol":"HTTP/2","status":200,"bytes":22,"duration_ms":0.41,"tls":true,"referer":"","user_agent":"curl/8.5.0"}
 ```
+
+## Metrics
+
+```
+global
+    metrics 127.0.0.1:9180
+```
+
+`metrics ADDRESS` opens a listener of its own that answers `GET /metrics` in
+the Prometheus text format. Keep it on a private address: it is not
+authenticated, and it names every site and backend.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `allium_requests_total` | counter | `site`, `code` |
+| `allium_request_duration_seconds` | histogram | `site` |
+| `allium_response_bytes_total` | counter | `site` |
+| `allium_requests_in_flight` | gauge | |
+| `allium_upstream_up` | gauge | `backend`: 0 while it is marked down or failing health checks |
+| `allium_upstream_active_requests` | gauge | `backend` |
+| `allium_upstream_failures` | gauge | `backend`: failures in a row |
+| `allium_reloads_total` | counter | |
+| `allium_build_info` | gauge | `version`, `ail` |
+| `allium_start_time_seconds` | gauge | |
+
+`site` is the site's first address as written, or `-` for requests no site
+answered. The duration runs from the request head to the last byte of the
+reply. Counters are kept across reloads.
 
 ## Limits and timeouts
 
