@@ -108,7 +108,29 @@ and routes in force. It updates every two seconds from `/status`,
 tab. It may run only its own script, reach only the admin listener, and
 can't be framed by another site.
 
+## Configuration from an HTTP endpoint
+
+Sites can also come from a service that knows what should be served, as
+with Traefik's providers:
+
+```
+global
+    provider http https://config.internal/allium every 10s
+```
+
+The endpoint answers with sites, routes, upstreams, chains and stream blocks,
+as `allium.conf` text or as the JSON model `GET /config` gives. They are
+added to the file's own; the file keeps the global block, so an endpoint
+can't change who Allium runs as or where this API listens. Allium reads the
+endpoint once before it opens its ports, then every `every` (10 seconds).
+A changed answer goes in force the way a reload does: checked in full,
+refused and logged when it has a problem, applied without dropping a
+connection. When the endpoint can't be reached, its last good answer stays.
+The history above records the configurations Allium was given; each one is
+served with the providers' current answers added. Adding or removing a
+`provider` line needs a restart.
+
 ## Not built yet
 
 - Patching part of the configuration, and sending it as JSON instead of text.
-- Docker, Kubernetes and key-value configuration providers (spec 3.8).
+- The Docker, Kubernetes and key-value providers (spec 3.8); `run` refuses them by name.

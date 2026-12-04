@@ -420,7 +420,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
 | `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
 | `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
-| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT]` | the global block | A dynamic configuration source. |
+| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: http reads sites from a URL every 10s (or every). |
 | `max_connections` | `max_connections NUMBER` | the global block, a stream block | The most client connections open at once. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |

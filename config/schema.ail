@@ -83,7 +83,7 @@ fn all_specs() List[Spec]
         s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
         s("metrics", "G", ["at:addr|off"], "Where the Prometheus metrics endpoint listens."),
         s("tracing", "G", ["url [sample float]"], "Send OpenTelemetry traces to this OTLP/HTTP endpoint."),
-        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any]"], "A dynamic configuration source."),
+        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [every duration]"], "A dynamic configuration source: http reads sites from a URL every 10s (or every)."),
         s("max_connections", "GT", ["int"], "The most client connections open at once."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),

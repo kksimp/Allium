@@ -27,7 +27,8 @@ mkdir -p .build
 
 base=$((20000 + RANDOM % 20000))
 http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20))
-mkdir -p "$work/www/sub" "$work/logs"
+mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
+printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
@@ -60,6 +61,7 @@ global
     storage $work/data
     admin 127.0.0.1:$aport
     trusted_proxies 127.0.0.1
+    provider http http://127.0.0.1:$http/provided/p.conf every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
@@ -124,6 +126,9 @@ chain tiny_limit
             strip_prefix /pp
     /old
         redirect -> /new 302
+    /provided/*
+        root $work
+        files
     /rolled
         log $work/logs/rolled.log format common roll 300b keep 2
         respond 200 "r"
@@ -366,6 +371,11 @@ expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "12
 for _ in $(seq 12); do curl_ -o /dev/null "$H/rolled"; done
 for _ in $(seq 30); do [ -f "$work/logs/rolled.log.2" ] && break; sleep 0.1; done
 expect "log roll" "$(ls "$work/logs" | grep -c '^rolled\.log')" "3"
+for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "from provider" ] && break; sleep 0.1; done
+expect "provider site" "$(curl_ -H 'Host: provided.test' "$H/")" "from provider"
+printf 'http://provided.test:%s\n    respond 200 "changed"\n' "$http" > "$work/provided/p.conf"
+for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "changed" ] && break; sleep 0.1; done
+expect "provider change" "$(curl_ -H 'Host: provided.test' "$H/")" "changed"
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
 expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "

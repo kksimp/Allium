@@ -1,0 +1,109 @@
+## Dynamic configuration from an HTTP endpoint (spec 3.8):
+## `provider http URL [every DURATION]` in the global block.
+##
+## The endpoint serves sites, routes, upstreams, chains and stream blocks,
+## either as `allium.conf` text or as the JSON model that `GET /config`
+## gives. They are added to the file's own: the file keeps the global block
+## (so an endpoint can't change who Allium runs as or where the admin API
+## listens), and the endpoint is read once before the ports open and then
+## every `every` (10 seconds). A changed answer goes in force the way a
+## reload does: checked in full first, refused (and logged) when it has a
+## problem, and applied without dropping a connection. When the endpoint
+## can't be reached, the last good answer stays.
+use config
+use route
+
+PROVIDER_EVERY_MS := 10000
+
+## The `provider http` lines of a global block: (URL, interval in ms).
+fn http_providers(g List[config.Setting]) List[(str, int)]
+    mut out := List[(str, int)]()
+    for p in config.find_all(g, "provider")
+        if p.text("kind", "") == "http"
+            out.push((p.text("endpoint", ""), p.duration("every", PROVIDER_EVERY_MS)))
+    out
+
+## What the endpoint at `url` serves, as a configuration with no global
+## block.
+pub fn fetch_provided(url str) config.Config ! str
+    mut o := net.options()
+    o.timeout_ms = 10000
+    o.headers["accept"] = "application/json, text/plain"
+    got := net.request("GET", url, o) else err
+        return "can't reach {url}: {err}"
+    if got.status != 200
+        return "{url} answered {got.status}"
+    mut c := provided_from(got.body, url)?
+    c.global = []
+    c
+
+## Reads an endpoint's answer: JSON (the model) or `allium.conf` text.
+fn provided_from(body str, url str) config.Config ! str
+    if body.trim_start().starts_with("\{")
+        doc := parse_json(body) else err
+            return "{url}: the answer is not JSON: {err}"
+        c := config.Config.from_json(doc) else err
+            return "{url}: {err}"
+        return c
+    config.parse(body, url) else err
+        return "{err}"
+
+## `base` with the sites, upstreams, chains and streams of `extra` added.
+fn merged(base config.Config, extra List[config.Config]) config.Config
+    mut c := base
+    for e in extra
+        c.sites.extend(e.sites)
+        c.upstreams.extend(e.upstreams)
+        c.chains.extend(e.chains)
+        c.streams.extend(e.streams)
+    c
+
+## Reads each endpoint once, at start; a failure leaves it empty.
+fn first_provided(g List[config.Setting]) List[config.Config]
+    mut out := List[config.Config]()
+    for p in http_providers(g)
+        got := fetch_provided(p.0) else err
+            io.eprint("allium: provider: {err}; starting without it")
+            out.push(config.Config())
+            continue
+        out.push(got)
+    out
+
+## Polls provider `i` and puts a changed answer in force.
+fn provider_loop(i int, url str, every int, sh Shared, started route.Plan)
+    mut last := (sh.provided.get())[i].to_json().to_text()
+    while not sh.stopping.load()
+        mut waited := 0
+        while waited < every and not sh.stopping.load()
+            time.sleep_ms(100)
+            waited += 100
+        if sh.stopping.load()
+            break
+        got := fetch_provided(url) else err
+            io.eprint("allium: provider: {err}; keeping its last answer")
+            continue
+        now := got.to_json().to_text()
+        if now == last
+            continue
+        mut before := List[config.Config]()
+        with sh.provided as mut ps
+            before = ps
+            ps[i] = got
+        base := sh.base.get()
+        _ := apply(base, sh.base_text.get(), "provider {url}", sh, started) else err
+            io.eprint("allium: provider {url}: refused:\n{err}")
+            sh.provided.set(before)
+            last = now
+            continue
+        io.eprint("allium: provider {url}: applied")
+        last = now
+
+@test fn reads_text_and_json()
+    c := provided_from("api.example.com\n    respond 200 \"hi\"\n", "http://p/") else err
+        unreachable("{err}")
+    assert_eq(c.sites.len(), 1)
+    j := provided_from(c.to_json().to_text(), "http://p/") else err
+        unreachable("{err}")
+    assert_eq(j.sites.len(), 1)
+    m := merged(config.Config(), [c, j])
+    assert_eq(m.sites.len(), 2)
