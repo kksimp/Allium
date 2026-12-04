@@ -38,7 +38,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port), Prometheus `metrics`, the [admin API](admin-api.md) | tracing, privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, the [admin API](admin-api.md) | tracing, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
@@ -62,8 +62,10 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   file again; if it is valid, each connection switches to the new
   configuration at its next request, and nothing is dropped. A file with an
   error is refused and the running configuration stays. Changing which ports
-  are listened on needs a restart. The [admin API](admin-api.md) does the
-  same over HTTP, with dry runs and rollback.
+  are listened on needs a restart. With `watch on` in the global block,
+  saving the file (or a file it includes) reloads it the same way, within
+  about a second. The [admin API](admin-api.md) does the same over HTTP,
+  with dry runs and rollback.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
   default), and exits.

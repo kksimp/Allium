@@ -45,6 +45,8 @@ pub struct Shared
     pub history Mutex[List[Applied]]
     ## The id of the last one.
     pub applied Atomic[int]
+    ## Held while a configuration is being put in force.
+    applying Atomic[bool]
     ## Health checks of reloaded configurations, for `check_runner`.
     checks Channel[CheckJob]
 
@@ -82,6 +84,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "watch",
     "challenge",
     "tls",
     "http2",
@@ -297,6 +300,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         history: Mutex(List[Applied]()),
         applied: Atomic(0),
         checks: Channel[CheckJob](64),
+        applying: Atomic(false),
     )
     _ := remember(sh, "start", fs.read_text(path) else "", c)
     mut opened := List[Open]()
@@ -352,6 +356,9 @@ fn serve(c config.Config, plan route.Plan, path str) int
     for al in admins
         g.add(spawn admin_loop(al, path, plan, sh))
     g.add(spawn check_runner(sh.checks))
+    if w := c.setting("watch")
+        if w.on("bool", false)
+            g.add(spawn watch_loop(path, c.files, sh, plan))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -407,14 +414,51 @@ fn serve(c config.Config, plan route.Plan, path str) int
 ## Loads the configuration file again and puts it in force (SIGHUP).
 ## Connections pick it up at their next request.
 fn reload(path str, sh Shared, started route.Plan)
+    _ := reload_files(path, sh, started)
+
+## As `reload`; the files the configuration was read from (the file and
+## its includes), or none when it could not be read.
+fn reload_files(path str, sh Shared, started route.Plan) List[str]?
     c := config.load(path) else err
         io.eprint("allium: reload refused: {err}")
-        return
+        return none
     text := fs.read_text(path) else ""
     _ := apply(c, text, "reload", sh, started) else err
         io.eprint("allium: reload refused:\n{err}")
-        return
+        return c.files
     io.eprint("allium: reloaded {path}")
+    c.files
+
+## `watch on`: reloads when the configuration file or one it includes
+## changes (checked each second; a change must hold still for 300 ms).
+fn watch_loop(path str, files List[str], sh Shared, started route.Plan)
+    mut watched := files
+    mut seen := stamps(watched)
+    while not sh.stopping.load()
+        mut waited := 0
+        while waited < 1000 and not sh.stopping.load()
+            time.sleep_ms(100)
+            waited += 100
+        now := stamps(watched)
+        if now == seen
+            continue
+        time.sleep_ms(300)
+        if stamps(watched) != now
+            continue
+        if got := reload_files(path, sh, started)
+            watched = got
+        seen = stamps(watched)
+
+## What changes when a file changes: its time and size, or that it is
+## missing.
+fn stamps(files List[str]) List[str]
+    mut out := List[str]()
+    for f in files
+        m := fs.metadata(f) else
+            out.push("{f} missing")
+            continue
+        out.push("{f} {m.modified_ms} {m.size}")
+    out
 
 ## Why `c` can't replace the configuration in force without a restart;
 ## empty when it can.
@@ -440,6 +484,17 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
 ## Puts `c` in force if `check_new` finds nothing, and records it in the
 ## history; its history id, or the problems one per line.
 fn apply(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
+    # One configuration change at a time (a signal, the file watch, the
+    # admin API).
+    while not sh.applying.cas(false, true)
+        time.sleep_ms(5)
+    got := apply_now(c, text, source, sh, started) else err
+        sh.applying.store(false)
+        return err
+    sh.applying.store(false)
+    got
+
+fn apply_now(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
     problems := check_new(c, sh, started)
     if problems.len() > 0
         return problems.join("\n")

@@ -50,7 +50,8 @@ same way as `allium check` and a reload. A change that needs a restart (the
 listening ports, `client_ca`, stream blocks) is refused with 409 and the
 reason. A configuration sent to the API can't use `include`, since nothing is
 read from disk; and it is not written to the configuration file, so a later
-`SIGHUP` or `POST /reload` goes back to the file.
+`SIGHUP`, `POST /reload` or a change seen by `watch on` goes back to the
+file.
 
 ## Checking a change first
 
