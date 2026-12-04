@@ -1,0 +1,130 @@
+## A small FastCGI responder for the end-to-end tests (tests/e2e/run.sh):
+## `fcgi.ail ADDR` answers on ADDR, keeping connections open as asked.
+##
+##     SCRIPT_NAME /redirect.php   302 to /elsewhere
+##     SCRIPT_NAME /missing.php    Status: 404
+##     SCRIPT_NAME /big.php        100,000 bytes of "y", in several records
+##     anything                    text: the CGI variables the tests check,
+##                                 then the request body
+
+fn main() !
+    a := env.args()
+    if a.len() != 1
+        io.eprint("usage: fcgi.ail ADDR")
+        io.exit(2)
+    l := net.listen(a[0])?
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn serve(c))
+    g.wait_all()?
+
+## One record: type and content.
+struct Rec
+    kind int
+    content bytes
+
+struct In
+    conn net.Conn
+    buf bytes = b""
+
+fn In.exact(mut self, n int) bytes?
+    while self.buf.len() < n
+        got := self.conn.read_bytes(65536) else return none
+        if got.len() == 0
+            return none
+        self.buf = self.buf + got
+    out := self.buf[0..n]
+    self.buf = self.buf[n..]
+    out
+
+fn In.record(mut self) Rec?
+    h := self.exact(8)?
+    n := (h[4].to_int() << 8) | h[5].to_int()
+    c := self.exact(n)?
+    _ := self.exact(h[6].to_int())?
+    Rec(kind: h[1].to_int(), content: c)
+
+fn serve(c net.Conn)
+    mut inp := In(conn: c)
+    while true
+        begin := inp.record() else break
+        keep := begin.content.len() >= 3 and (begin.content[2].to_int() & 1) == 1
+        mut raw := List[u8]()
+        mut body := List[u8]()
+        mut ok := true
+        while true
+            r := inp.record() else
+                ok = false
+                break
+            if r.kind == 4
+                raw.push_bytes(r.content)
+            elif r.kind == 5
+                if r.content.len() == 0
+                    break
+                body.push_bytes(r.content)
+        if not ok
+            break
+        p := params(bytes.from_list(raw))
+        out := answer(p, bytes.from_list(body))
+        mut w := List[u8]()
+        mut i := 0
+        while i < out.len()
+            j := if out.len() - i > 30000 then i + 30000 else out.len()
+            rec(mut w, 6, out[i..j])
+            i = j
+        rec(mut w, 6, b"")
+        rec(mut w, 3, bytes.from_list([0, 0, 0, 0, 0, 0, 0, 0]))
+        c.write_bytes(bytes.from_list(w)) else break
+        if not keep
+            break
+    c.close()
+
+fn rec(mut w List[u8], kind int, content bytes)
+    w.push(1)
+    w.push(kind.to_u8())
+    w.push_u16_be(1)
+    w.push_u16_be(content.len())
+    w.push(0)
+    w.push(0)
+    w.push_bytes(content)
+
+fn params(b bytes) Map[str, str]
+    mut out := Map[str, str]()
+    mut i := 0
+    while i < b.len()
+        kn, a := nv(b, i)
+        vn, c := nv(b, a)
+        out[b[c..c + kn].text()] = b[c + kn..c + kn + vn].text()
+        i = c + kn + vn
+    out
+
+fn nv(b bytes, i int)(int, int)
+    if b[i].to_int() < 128
+        return (b[i].to_int(), i + 1)
+    n := ((b[i].to_int() & 127) << 24) | (b[i + 1].to_int() << 16) | (b[i + 2].to_int() << 8) | b[i + 3].to_int()
+    (n, i + 4)
+
+fn answer(p Map[str, str], body bytes) bytes
+    script := p.get("SCRIPT_NAME") else ""
+    if script == "/redirect.php"
+        return "Location: /elsewhere\r\n\r\n".to_bytes()
+    if script == "/missing.php"
+        return "Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nno such page".to_bytes()
+    if script == "/big.php"
+        return "Content-Type: text/plain\r\n\r\n{"y".repeat(100000)}".to_bytes()
+    mut lines := List[str]()
+    for k in [
+        "SCRIPT_NAME",
+        "PATH_INFO",
+        "SCRIPT_FILENAME",
+        "QUERY_STRING",
+        "REQUEST_METHOD",
+        "REQUEST_URI",
+        "HTTP_HOST",
+        "HTTP_PROXY",
+        "APP_ENV",
+    ]
+        lines.push("{k}={p.get(k) else ""}")
+    lines.push("BODY={body.text()}")
+    "Content-Type: text/plain\r\nX-Fcgi: yes\r\n\r\n{lines.join("\n")}\n".to_bytes()

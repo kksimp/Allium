@@ -23,9 +23,10 @@ mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
 "$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
+"$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -34,6 +35,10 @@ echo 'custom not found' > "$work/www/404.html"
 echo "alice:$(echo 'open sesame' | .build/allium hash-password --rounds 1000)" > "$work/users"
 printf 'ci:key-one\nops:sha256:%s\n' "$(printf 'key-two' | openssl dgst -sha256 | sed 's/.*= //')" > "$work/keys"
 printf 'jwt-secret' > "$work/jwt.key"
+mkdir -p "$work/php/blog"
+for f in index info redirect missing big blog/index; do echo '<?php' > "$work/php/$f.php"; done
+echo 'body { }' > "$work/php/style.css"
+echo secret > "$work/php/.env"
 head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
@@ -125,6 +130,13 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1
             websocket off
 
+:$php
+    root $work/php
+    try {path} {path}/ /index.php
+    fastcgi -> 127.0.0.1:$fc
+        split .php
+        param APP_ENV test
+
 localhost:$https, other.test:$https
     tls $work/cert.pem $work/key.pem
     root $work/www
@@ -138,6 +150,7 @@ CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" & pids+=($!)
+"$work/fcgi" "127.0.0.1:$fc" & pids+=($!)
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
@@ -314,6 +327,23 @@ PY
 )"
     expect "websocket over tls" "$got" "HTTP/1.1 101 Switching Protocols | one: t0 | one: t1"
 fi
+
+# FastCGI: scripts, PATH_INFO, a front controller, static files.
+P="http://127.0.0.1:$php"
+fcv() { curl_ "$@" | grep -E "^$FCV=" | cut -d= -f2-; }
+expect "fastcgi index" "$(FCV=SCRIPT_NAME fcv "$P/")" "/index.php"
+expect "fastcgi path info" "$(curl_ "$P/info.php/extra?x=1" | grep -E '^(SCRIPT_NAME|PATH_INFO|QUERY_STRING)=' | tr '\n' ' ')" "SCRIPT_NAME=/info.php PATH_INFO=/extra QUERY_STRING=x=1 "
+expect "fastcgi front controller" "$(curl_ "$P/pretty/url" | grep -E '^(SCRIPT_NAME|REQUEST_URI)=' | tr '\n' ' ')" "SCRIPT_NAME=/index.php REQUEST_URI=/pretty/url "
+expect "fastcgi directory index" "$(FCV=SCRIPT_NAME fcv "$P/blog/")" "/blog/index.php"
+expect "fastcgi post" "$(curl_ -d hello "$P/info.php" | grep -E '^(REQUEST_METHOD|BODY)=' | tr '\n' ' ')" "REQUEST_METHOD=POST BODY=hello "
+expect "fastcgi script file" "$(FCV=SCRIPT_FILENAME fcv "$P/info.php")" "$work/php/info.php"
+expect "fastcgi param" "$(FCV=APP_ENV fcv "$P/")" "test"
+expect "fastcgi httpoxy" "$(FCV=HTTP_PROXY fcv -H 'Proxy: http://evil.test' "$P/")" ""
+expect "fastcgi static" "$(curl_ "$P/style.css")" "body { }"
+expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
+expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
+expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
+expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"

@@ -2,7 +2,8 @@
 
 `proxy` sends a request to one of a group of backends and passes the reply
 back to the client. This page describes what the proxy does today: picking a
-backend, retries, health checks, connection reuse and the headers it sends.
+backend, retries, health checks, connection reuse and the headers it sends,
+then WebSocket, LLM backends, the MCP gateway and FastCGI.
 Settings are listed in [config.md](config.md#settings); serving in general is
 in [serving.md](serving.md).
 
@@ -179,9 +180,52 @@ in a batch one refused call refuses the batch. Every `tools/list` reply has
 those tools taken out, in a JSON body or in each event of a stream, so
 agents are not offered what they can't call.
 
+## FastCGI (PHP-FPM)
+
+```
+blog.example.com
+    root /var/www/blog
+    try {path} {path}/ /index.php
+    fastcgi -> 127.0.0.1:9000
+        split .php
+        param APP_ENV production
+```
+
+`fastcgi` sends requests to a FastCGI server such as PHP-FPM. It balances,
+retries, marks servers down and reuses connections like `proxy` (FastCGI's
+keep-connection flag), and streams the reply back as it arrives.
+
+With `split .php`, the request path names a script under `root`:
+
+| Request | What happens |
+|---|---|
+| `/info.php/extra?x=1` | runs `info.php`, with `PATH_INFO` `/extra` and `QUERY_STRING` `x=1` |
+| `/` or `/blog/` | runs the directory's `index` file (`index.php` unless `index` says otherwise) |
+| `/style.css` | a file that doesn't end in `.php` is served as a static file |
+| `/nope.php` | a script that doesn't exist is answered `404` without asking PHP |
+| `/.env`, `/.git/config` | hidden files are never run or served |
+
+`try` picks the first path that exists, so the line above sends every
+request that names no file to `/index.php`, the front controller of most PHP
+frameworks; `REQUEST_URI` keeps the path the client asked for. Without
+`split`, nothing is checked on disk and every request goes to the server as
+it is, for FastCGI applications that are not script files.
+
+The server gets the CGI/1.1 variables (`SCRIPT_FILENAME`, `SCRIPT_NAME`,
+`PATH_INFO`, `QUERY_STRING`, `REQUEST_METHOD`, `REQUEST_URI`,
+`DOCUMENT_ROOT`, `REMOTE_ADDR`, `REMOTE_USER`, `HTTPS` and the rest) and
+every request header as `HTTP_*`, except `Proxy` (httpoxy) and names with an
+underscore, which could pose as another header. `param NAME VALUE` sets or
+replaces a variable; the value may use placeholders. The script's `Status`
+header sets the status, and a `Location` with no `Status` is a `302`.
+Lines the server writes to its error stream go to Allium's standard error.
+
 ## Not built yet
 
 `allium run` refuses these with the line that uses them: `tls_verify`,
 `proxy_protocol`, and backends with a scheme other than `http` or `https`
-(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). Request bodies are not
+(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
+reached over TCP; Unix sockets wait on the AIL standard library
+([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
+PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not
 yet streamed to the backend.

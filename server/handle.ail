@@ -193,7 +193,28 @@ fn run_handler(
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => proxy.gateway(ctx.ups, req, handler, s, v)
+        "fastcgi" => fastcgi(ctx, req, s, v, handler)
         _ => msg.error_page(501)
+
+## `fastcgi`: a script runs on the FastCGI server; with `split`, any other
+## file under `root` is served as a static file.
+@allow("expr.match.3")
+fn fastcgi(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+) msg.Reply
+    sc := proxy.script_of(req, handler, s, v)
+    match sc
+        proxy.Script.Static(p) =>
+            mut r := req
+            r.path = p
+            mut o := files_options(s, handler)
+            o.try = []
+            files.serve(r, o, v)
+        _ => proxy.fastcgi(ctx.ups, req, handler, s, v, sc)
 
 ## Whether the client may in: `deny` ranges refuse; once any `allow` is
 ## set, only its ranges get in.
