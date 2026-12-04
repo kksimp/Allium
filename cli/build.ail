@@ -159,7 +159,10 @@ fn source_dir(given str) str?
     while dir != "" and dir != "/"
         if is_source(dir)
             return dir
-        dir = path.dir(dir)
+        up := path.dir(dir)
+        if up == dir
+            break
+        dir = up
     cwd := env.cwd()
     if is_source(cwd)
         return cwd
@@ -170,21 +173,38 @@ fn is_source(dir str) bool
     text.contains("package allium ")
 
 ## The AIL compiler: `--ail`, else the one the source pins (through
-## `tools/ail.sh --path`), else `ail` on `PATH`.
+## `tools/ail.sh --path`, which needs bash, so not on Windows), else an AIL
+## checkout in `AIL_ROOT`, beside the source (`../ail`) or in the cache
+## `tools/ail.sh` fills, else `ail` on `PATH`. On Windows a checkout's
+## command is `ail.cmd`, the wrapper of `ail.ps1` that a program can start.
 fn ail_command(given str, src str) str?
     if given != ""
         return absolute(given)
-    if fs.exists("{src}/tools/ail.sh")
-        got := proc.run(
-            "{src}/tools/ail.sh",
-            ["--path"],
-            none,
-            1800000,
-        ) else return proc.which("ail")
-        p := got.out.trim()
-        if got.status == 0 and p != ""
-            return p
+    windows := on_windows()
+    if not windows and fs.exists("{src}/tools/ail.sh")
+        if got := proc.run("{src}/tools/ail.sh", ["--path"], none, 1800000)
+            p := got.out.trim()
+            if got.status == 0 and p != ""
+                return p
+        else err
+            _ := err
+    mut roots := List[str]()
+    if r := env.get("AIL_ROOT")
+        roots.push(r)
+    roots.push("{path.dir(src)}/ail")
+    if h := env.home()
+        roots.push("{h}/.cache/allium/ail")
+    for r in roots
+        if found := checkout_command(r, windows)
+            return found
     proc.which("ail")
+
+## The command of an AIL checkout at `root`, when there is one.
+fn checkout_command(root str, windows bool) str?
+    name := if windows then "ail.cmd" else "ail"
+    if root != "" and fs.exists("{root}/{name}") and fs.exists("{root}/compiler")
+        return absolute("{root}/{name}")
+    none
 
 @test fn names_extensions()
     assert_eq(module_name("./greet") else "", "greet")

@@ -70,8 +70,11 @@ and may be repeated. The command copies the Allium source to a temporary
 directory, adds each extension as a module, lists them in
 `extensions/extensions.ail`, and builds the copy with the AIL compiler the
 source pins. The source is the checkout the running `allium` was built from,
-or `--src DIR`; the compiler can be named with `--ail PATH`. A build that
-fails prints the compiler's errors and exits 1.
+or `--src DIR`. The compiler is `--ail PATH` when given, else the one
+`tools/ail.sh` sets up for the pin (not on Windows, where it needs bash),
+else an AIL checkout in `AIL_ROOT`, beside the source (`../ail`) or in
+`~/.cache/allium/ail` (`ail.cmd` on Windows), else `ail` on `PATH`. A build
+that fails prints the compiler's errors and exits 1.
 
 `allium version` of the new binary is the same as the old one's; the
 extensions compiled in are the ones its configuration can name.
