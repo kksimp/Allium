@@ -16,6 +16,33 @@ joins each row as the milestone that builds its feature lands: static files in
 M2, TLS and HTTP/2 in M3, proxying in M4, caching, compression and the AI
 gateway in M5.
 
+### AI rows, first measurement (2026-12-04)
+
+Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
+server cores 0-3, origin 4-7, load 8-23), 5 runs of 30 s, medians. These are
+a development check, not the gate baseline; the raw output stays on that
+machine.
+
+| Row | Tool | Result | Errors |
+|---|---|---|---:|
+| 16 | no gateway | first token 20.34 ms, p99 gap 20.84 ms | 0 |
+| 16 | Allium | adds 0.41 ms to the first token and 0.58 ms to the p99 gap | 30 |
+| 16 | Envoy AI Gateway | adds 3.91 ms and 0.55 ms (leads) | 0 |
+| 16 | LiteLLM | adds 38.43 ms and 13.16 ms | 0 |
+| 16 | Kong | adds 182.54 ms and 242.84 ms | 0 |
+| 17 | Allium | 17,508 req/s, p99 20.59 ms (leads) | 0 |
+| 17 | LiteLLM | 254 req/s, p99 2,100 ms | 0 |
+| 18 | no gateway | 66,897 calls/s, p99 5.91 ms | 0 |
+| 18 | agentgateway | 15,706 calls/s, p99 7.14 ms (leads) | 0 |
+| 18 | Allium | 15,565 calls/s, p99 19.18 ms | 30 |
+
+Allium adds the least to a token stream and leads the token-limit row by a
+wide margin, but it can't lead rows 16 and 18 yet: six connections in each
+run waited without an answer, and its runs spread 22 to 33%. Both come from
+the thread-per-connection limit described under
+[Allium and concurrency](#what-is-measured). Kong was not measured in row 17
+(its token limit needs an Enterprise licence).
+
 ## Running the benchmarks
 
 On Linux (or WSL2) with Docker running, from the repository root:
