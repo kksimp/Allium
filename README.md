@@ -30,7 +30,7 @@ and none of them is a release.
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | in review |
 | M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket and FastCGI (PHP-FPM); h2c and gRPC backends to come |
 | M6 Automatic HTTPS | ACME with HTTP-01, renewal | in review; DNS-01 and wildcards to come |
-| M5 Middleware | rate limits, CORS, error pages, compression | in progress |
+| M5 Middleware | rate limits, auth, CORS, error pages, compression, caching, and the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) | in progress |
 | M7 to M9 | dynamic config, HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
@@ -67,7 +67,8 @@ printf ':8080\n    files .\n' > allium.conf
 - [docs/README.md](docs/README.md) is the index.
 - [docs/config.md](docs/config.md): the configuration format and every setting.
 - [docs/serving.md](docs/serving.md): running Allium: sites, static files, HTTPS, logs and reloads.
-- [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway and FastCGI.
+- [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket and FastCGI.
+- [docs/ai.md](docs/ai.md): the AI gateway: model backends, token quotas per key, the semantic cache, the MCP gateway and AI crawler controls.
 - [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
 - [docs/development.md](docs/development.md): building, testing and the layout of the code.

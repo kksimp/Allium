@@ -31,7 +31,7 @@ takes about a minute. It prints each step and every failure, and ends with
 | shell | `bash -n` on every script |
 | build | `ail build` writes `.build/allium` |
 | cli tests | each `tests/cli/*.test` against `.build/allium` |
-| e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`) |
+| e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`), then the AI gateway against a mock model server (`tests/e2e/ai.sh`) |
 
 `tools/test.sh cli` rebuilds and runs only the command-line tests;
 `tools/test.sh e2e` only the end-to-end ones.
@@ -68,7 +68,8 @@ msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
 files/                static files: path safety, validators, ranges, listings, media types
-mw/                   middleware: rate limits, CORS, error pages
+mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
+ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool
 server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS, reload
 config/               configuration (docs/config.md): read in this order
@@ -85,7 +86,8 @@ fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
-tests/e2e/            end-to-end tests: run.sh drives curl against `allium run` and backend.ail
+tests/e2e/            end-to-end tests: run.sh drives curl against `allium run` and backend.ail; ai.sh tests
+                      the AI gateway against model.ail, a mock model and MCP server
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
 tools/
   ail.sh              sets up the pinned AIL toolchain

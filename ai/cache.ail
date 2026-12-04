@@ -56,7 +56,8 @@ pub fn new_cache() Cache
         tick: Atomic(0),
     )
 
-## Sets the byte budget: the largest `size` of any cache block in `c`.
+## Sets the byte budget: the largest `size` of the semantic cache blocks in
+## `c`.
 pub fn Cache.configure(self, c config.Config)
     mut size := 0
     for s in c.sites
@@ -73,6 +74,8 @@ fn largest_route(r config.Route, size int) int
 
 fn largest(ss List[config.Setting], size int) int
     c := config.find(ss, "cache") else return size
+    if config.find(c.children, "semantic") == none
+        return size
     st := config.find(c.children, "size") else return size
     n := st.size("size", 0)
     if n > size then n else size

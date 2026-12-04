@@ -119,66 +119,26 @@ side uses TLS, one task takes turns reading both sides, waiting from 1 to
 after a quiet spell. A tunnel is logged once it closes, with every byte sent
 to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
 
-## LLM backends
+## LLM backends and the MCP gateway
 
 ```
 /v1/*
     tokens 200000/hour per key
     proxy -> gpu1:8000, gpu2:8000
         balance queue-depth
-        load_header X-Queue-Depth
         generation_timeout 10m
-        stream on
+
+/mcp
+    mcp -> 10.0.0.5:3000
+        deny_tools delete_*
 ```
 
-- **Streams pass straight through.** A reply of type `text/event-stream`,
-  or any reply on a route with `stream on`, goes to the client piece by
-  piece as it arrives, never read whole first, whatever its length.
-- **`generation_timeout`** is how long a model may take: for its reply head
-  (a non-streamed answer arrives only when it is done) and for the whole
-  reply. `read_timeout` still bounds each gap in a stream, so a stalled
-  stream is caught early while a long one runs on.
-- **`balance queue-depth`** sends each request to the backend with the
-  shortest queue, by the number each backend reports in `load_header` on
-  its replies.
-- **`tokens RATE per key|ip|header NAME`** limits tokens rather than
-  requests. Each key has a bucket of `RATE` tokens that refills over the
-  period. A request is let in while its bucket is above zero, and the
-  tokens its reply reports are then taken out, so one large answer can hold
-  the next requests back (`429` with `Retry-After`). Usage is read from the
-  reply whatever the provider: OpenAI-style `usage` (`prompt_tokens`,
-  `completion_tokens`, `total_tokens`, or the Responses API's
-  `input_tokens` and `output_tokens`), Anthropic-style `usage` (`input_tokens`,
-  `output_tokens`), at the top of the reply or under `message` or
-  `response`, and in streamed events (Anthropic's `message_start` and
-  `message_delta`, OpenAI's final usage chunk and `response.completed`).
-  `per key` counts by `X-API-Key` or the bearer token, else the client's
-  address. The buckets live in memory and are kept across reloads.
-
-## MCP gateway
-
-```
-mcp.example.com
-    auth keys /etc/allium/agent-keys
-    limit 60/min per key
-    mcp /tools -> 10.0.0.5:3000
-        allow_tools search, read_file
-        deny_tools delete_file
-```
-
-`mcp` proxies Model Context Protocol servers over Streamable HTTP, the
-JSON-RPC transport where each message is a `POST` and replies come as JSON
-or Server-Sent Events. It is a `proxy` in every other way (balancing, health
-checks, retries, headers, streaming), and the middleware of its route
-applies, so agents are authenticated, rate-limited and logged like any
-client.
-
-`allow_tools` and `deny_tools` limit the tools agents may use. A
-`tools/call` for a tool not allowed never reaches the server: it is answered
-with a JSON-RPC error (`-32602`, the code MCP uses for an unknown tool), and
-in a batch one refused call refuses the batch. Every `tools/list` reply has
-those tools taken out, in a JSON body or in each event of a stream, so
-agents are not offered what they can't call.
+Model replies stream through unbuffered, `generation_timeout` bounds a whole
+generation apart from `read_timeout`, and `balance queue-depth` picks the
+backend with the shortest reported queue. `tokens` limits each API key by
+the tokens its replies report, in every common provider's format. `mcp`
+proxies Model Context Protocol servers, with tool allow and deny lists and
+sessions kept on their server. All of it is described in [ai.md](ai.md).
 
 ## FastCGI (PHP-FPM)
 
