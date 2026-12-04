@@ -74,3 +74,10 @@ fn reference(name str) str
     assert_eq(r.unmapped.len(), 0)
     _ := parse_with(r.text, "t.conf", {}) else err
         unreachable("not valid: {err}\n{r.text}")
+
+@test fn sub_filter_and_limit_except_convert() !
+    text := "http \{ server \{ listen 80; location / \{ sub_filter http://old https://new; sub_filter_once off; limit_except GET POST \{ deny all; } return 204; } } }\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert(r.text.contains("replace http://old https://new"))
+    assert(r.text.contains("methods GET, POST"))
+    assert_eq(r.unmapped.len(), 0)

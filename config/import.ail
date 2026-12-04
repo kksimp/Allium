@@ -854,7 +854,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     self.drop(d, "TLS follows from the listen line")
             "http2" => out.push(self.mapped(d, ["http2", a[0]]))
             "http3" => out.push(self.mapped(d, ["http3", a[0]]))
-            "add_trailer" | "if" | "set" | "map" | "sub_filter" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
+            "sub_filter" =>
+                if a.len() == 2
+                    out.push(self.mapped(d, ["replace", a[0], a[1]]))
+                else
+                    self.skip(d, "sub_filter takes two arguments")
+            "sub_filter_once" => self.drop(d, "Allium's replace changes every match")
+            "sub_filter_types" => self.drop(d, "Allium's replace applies to every text type")
+            "limit_except" if d.block.len() == 1
+                and d.block[0].name == "deny"
+                and d.block[0].args == ["all"] =>
+                out.push(self.mapped(d, ["methods"].concat(commas(a))))
+            "add_trailer" | "if" | "set" | "map" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
                 self.skip(d, "no Allium equivalent")
                 out.push(unmapped_node(d, "no Allium equivalent"))
             "include" =>

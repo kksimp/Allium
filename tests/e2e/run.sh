@@ -124,6 +124,19 @@ chain tiny_limit
             strip_prefix /pp
     /old
         redirect -> /new 302
+    /readonly
+        methods GET
+        respond 200 "read"
+    /down
+        maintenance on retry 2m
+        respond 200 "up"
+    /swapped
+        replace stout strong
+        respond 200 "short and stout"
+    /swap/*
+        replace one uno
+        proxy -> 127.0.0.1:$b1
+            strip_prefix /swap
     /whoami
         respond 200 "{remote_ip}"
     /teapot
@@ -347,6 +360,11 @@ expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"
 # The proxy.
 expect "proxy path" "$(curl_ "$H/api/x?q=1" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/x?q=1"
 expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "127.0.0.1"
+expect "methods allowed" "$(curl_ "$H/readonly")" "read"
+expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
+expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "
+expect "replace" "$(curl_ "$H/swapped")" "short and strong"
+expect "replace proxied" "$(curl_ "$H/swap/x" | grep -o '"name":"[a-z]*"')" '"name":"uno"'
 expect "trusted proxy client" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4, 203.0.113.9' "$H/whoami")" "203.0.113.9"
 expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
 expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"

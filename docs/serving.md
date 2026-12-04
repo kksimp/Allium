@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
-| Middleware | `allow`, `deny`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
+| Middleware | `allow`, `deny`, `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
 | Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `allium reload` and `allium stop`, `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -331,6 +331,35 @@ example.com
 When a reply has a listed status, `PAGE` is served from `root` in its
 place, keeping the status, with `Cache-Control: no-store`. A page that
 can't be served leaves the original reply. A URL gets a `302` to it.
+
+## Methods, maintenance and text replacement
+
+```
+example.com
+    /api/*
+        methods GET, POST
+        proxy -> 10.0.0.5:8080
+    /shop/*
+        maintenance on retry 30m
+        errors 503 -> /maintenance.html
+        proxy -> 10.0.0.6:8080
+    /legacy/*
+        replace "http://old.example.com" "https://example.com"
+        proxy -> 10.0.0.7:8080
+```
+
+- **`methods`** answers any other method `405 Method Not Allowed`, with an
+  `Allow` header. `HEAD` goes with `GET`.
+- **`maintenance on`** answers `503` instead of running the handler, with
+  `Retry-After` when `retry` is set. Pair it with an error page for the
+  message, and with a `when ip` route if staff should still get through.
+  Turning it on or off is a reload, the admin API or a saved file with
+  `watch on`; nothing is dropped.
+- **`replace FROM TO`** changes text in the reply body, as nginx's
+  `sub_filter` does. It applies to HTML, CSS, JavaScript, JSON, XML and
+  plain text replies with status `200`, before compression. Bodies over
+  4 MB, replies the backend already compressed, and partial replies (`206`)
+  pass unchanged.
 
 ## Static files
 

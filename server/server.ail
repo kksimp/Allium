@@ -155,6 +155,8 @@ pub BUILT := {
     "breaker",
     "retry_budget",
     "trusted_proxies",
+    "maintenance",
+    "replace",
     "client_ip_header",
     "param",
     "split",

@@ -116,6 +116,8 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `health_check` (nginx Plus) | `health PATH every DURATION` |
 | `fastcgi_pass`, `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info` | `fastcgi ->` with `param`, `index`, `split` |
 | `scgi_pass`, `uwsgi_pass` and their `_param` lines | `scgi ->`, `uwsgi ->` with `param` |
+| `sub_filter A B` | `replace A B` (every match, in every text type) |
+| `limit_except GET { deny all; }` | `methods GET` |
 | `set_real_ip_from`, `real_ip_header` | `trusted_proxies`, `client_ip_header` in `global` |
 | `return 301 URL`, `return 200 "text"` | `redirect -> URL 301`, `respond 200 text` |
 | `rewrite re to permanent`, `redirect`, `last`, `break` | `redirect ~ re -> to 301`, `302`, or `rewrite ~ re -> to` |
@@ -148,5 +150,5 @@ the work without being told: `sendfile`, `tcp_nopush`, `worker_connections`,
 These are reported as not converted, because Allium has no equivalent yet or
 they change behaviour in ways a converter shouldn't guess: `if`, `set`, `map`
 (except the usual WebSocket `$connection_upgrade` map), `geo`, named locations
-(`@name`), `limit_conn`, `sub_filter`, `ssi`, `return 444`, regular-expression
+(`@name`), `limit_conn`, `limit_except` blocks other than `deny all`, `ssi`, `return 444`, regular-expression
 server names, variables in `proxy_pass`, and TLS versions older than 1.2.

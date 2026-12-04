@@ -451,6 +451,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `mcp` | `mcp [MATCH] -> TARGET...` | a site, a route | Gateway to Model Context Protocol servers. |
 | `respond` | `respond STATUS [BODY]` | a site, a route | Answer with this status and body. |
 | `redirect` | `redirect [FROM] -> TO [STATUS]` | a site, a route, a chain block | Redirect (from a host or path) to a URL; 301 by default. |
+| `maintenance` | `maintenance on\|off [retry DURATION]` | a site, a route, a chain block | Answer 503 instead of running the handler, with Retry-After when retry is set. |
+| `replace` | `replace FROM TO` | a site, a route, a chain block | Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML). |
 | `rewrite` | `rewrite MATCH -> TO` | a site, a route, a chain block | Change the request path before routing goes on. |
 | `errors` | `errors STATUS... -> PAGE` | a site, a route | Serve this page for these error statuses. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
@@ -465,6 +467,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `cors` | `cors off\|VALUE...` | a site, a route, a chain block | Answer CORS requests from these origins (* for any). |
 | `crawlers` | `crawlers allow\|block\|pay` | a site, a route, a chain block | What AI crawlers get: allowed, blocked, or HTTP 402. |
 | `use` | `use CHAINS...` | a site, a route, a chain block | Apply these middleware chains. |
+| `methods` | `methods NAMES...` | a site, a route, a chain block, a cache block, a cors block | The methods allowed (others get 405), cached (cache) or allowed across origins (cors). |
 
 ### Proxy blocks
 
@@ -542,7 +545,6 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `semantic` | `semantic exact\|similar` | a cache block | Cache LLM responses by normalised request (exact) or by similarity. |
 | `embeddings` | `embeddings URL` | a cache block | The embeddings endpoint used by semantic similar. |
 | `threshold` | `threshold DECIMAL` | a cache block | How similar two requests must be (0 to 1) for semantic similar. |
-| `methods` | `methods NAMES...` | a cache block, a cors block | The methods cached (cache) or allowed (cors). |
 
 ### fastcgi, scgi and uwsgi blocks
 

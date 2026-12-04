@@ -1,0 +1,145 @@
+## Request method limits, maintenance mode and response body substitution
+## (spec 3.5).
+##
+## - `methods GET, POST` in a site, route or chain answers any other method
+##   `405` with an `Allow` header. `HEAD` goes with `GET`.
+## - `maintenance on [retry DURATION]` answers `503` (with `Retry-After`)
+##   instead of running the handler; `errors 503 -> /maintenance.html` gives
+##   the page, and a `when ip` route can let staff through.
+## - `replace "FROM" "TO"` rewrites text in replies: HTML, CSS, JavaScript,
+##   JSON, XML and plain text, up to `REPLACE_MAX` bytes, before they are
+##   compressed. Replies already encoded by the backend, partial replies and
+##   larger bodies pass unchanged.
+use config
+use msg
+
+## The largest body `replace` reads into memory.
+REPLACE_MAX := 4194304
+
+## The `405` for a method `methods` doesn't list, or none.
+fn method_refusal(s List[config.Setting], req msg.Request) msg.Reply?
+    st := config.find(s, "methods") else return none
+    allowed := [m.to_upper() for m in st.texts("names")]
+    if allowed.contains(req.method) or (req.method == "HEAD" and allowed.contains("GET"))
+        return none
+    mut r := msg.error_page(405)
+    mut names := allowed
+    if allowed.contains("GET") and not allowed.contains("HEAD")
+        names.push("HEAD")
+    r.set("allow", names.join(", "))
+    r
+
+## The `503` of `maintenance on`, or none.
+fn maintenance_reply(s List[config.Setting]) msg.Reply?
+    st := config.find(s, "maintenance") else return none
+    if not st.on("bool", false)
+        return none
+    mut r := msg.error_page(503)
+    retry := st.duration("retry", 0)
+    if retry > 0
+        r.set("retry-after", "{(retry + 999) / 1000}")
+    r
+
+## Applies the `replace` lines of `s` to `r`'s body.
+@allow("expr.match.3") fn replace_body(req msg.Request, s List[config.Setting], mut r msg.Reply)
+    rules := config.find_all(s, "replace")
+    if rules.len() == 0 or req.method == "HEAD" or r.status != 200
+        return
+    if r.header("content-encoding") != none or not replaceable(r.header("content-type") else "")
+        return
+    data := match r.body
+        msg.Body.Data(b) => b
+        msg.Body.File(fd, p, off, n) =>
+            if n > REPLACE_MAX
+                return
+            got := fs.fd_read(fd, p, off, n) else return
+            fs.fd_close(fd)
+            got
+        msg.Body.Stream(src) =>
+            got := read_up_to(src, REPLACE_MAX) else
+                # The backend failed partway: the reply can't be sent whole.
+                r = msg.error_page(502)
+                return
+            if not got.whole
+                # Too big to change: sent on as it is, what was read first.
+                r.body = msg.Body.Stream(prefixed(got.data, src))
+                return
+            got.data
+        _ => return
+    mut text := data.to_str() else return
+    for rule in rules
+        from := rule.text("from", "")
+        if from != ""
+            text = text.replace(from, rule.text("to", ""))
+    out := text.to_bytes()
+    r.body = msg.Body.Data(out)
+    r.length = out.len()
+    r.remove("etag")
+    r.remove("accept-ranges")
+
+fn replaceable(ctype str) bool
+    t := ctype.split(";")[0].trim().to_lower()
+    t.starts_with("text/")
+        or t == "application/json"
+        or t == "application/javascript"
+        or t == "application/xml"
+        or t.ends_with("+xml")
+        or t.ends_with("+json")
+
+## What was read of a streamed body: all of it, or its first bytes when it
+## is longer than the limit.
+struct Read
+    data bytes
+    whole bool
+
+## Reads a streamed body up to just over `max` bytes; none when it fails.
+fn read_up_to(src msg.Source, max int) Read?
+    next := src.next
+    done := src.done
+    mut out := List[u8]()
+    while true
+        piece := next() else
+            done(false)
+            return none
+        if piece.len() == 0
+            break
+        out.push_bytes(piece)
+        if out.len() > max
+            return Read(data: bytes.from_list(out), whole: false)
+    done(true)
+    Read(data: bytes.from_list(out), whole: true)
+
+## `src` with `head` (already read from it) given first.
+struct Prefixed
+    head bytes
+    src msg.Source
+
+fn prefixed(head bytes, src msg.Source) msg.Source
+    st := ref Prefixed(head: head, src: src)
+    msg.Source(next: || prefixed_next(st), done: |ok| prefixed_done(st, ok))
+
+fn prefixed_next(st ref Prefixed) bytes ! str
+    if st.head.len() > 0
+        h := st.head
+        st.head = b""
+        return h
+    next := st.src.next
+    next()?
+
+fn prefixed_done(st ref Prefixed, ok bool)
+    done := st.src.done
+    done(ok)
+
+@test fn limits_methods()
+    st := config.parse(":80\n    methods GET, POST\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    s := st.sites[0].settings
+    mut req := msg.Request(method: "DELETE", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    r := method_refusal(s, req) else unreachable("DELETE is refused")
+    assert_eq(r.status, 405)
+    assert_eq(r.header("allow") else "", "GET, POST, HEAD")
+    req.method = "HEAD"
+    assert_eq((method_refusal(s, req) else msg.Reply(status: 0)).status, 0)
+    assert(replaceable("text/html; charset=utf-8"))
+    assert(replaceable("application/ld+json"))
+    assert(not replaceable("image/png"))

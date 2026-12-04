@@ -112,6 +112,8 @@ fn all_specs() List[Spec]
         blk("mcp", "SR", "M", ["[match] -> to:target..."], "Gateway to Model Context Protocol servers."),
         s("respond", "SR", ["status [body:str]"], "Answer with this status and body."),
         many("redirect", "SRC", ["[from:any] -> to:any [status]"], "Redirect (from a host or path) to a URL; 301 by default."),
+        s("maintenance", "SRC", ["bool [retry duration]"], "Answer 503 instead of running the handler, with Retry-After when retry is set."),
+        many("replace", "SRC", ["from:any to:any"], "Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML)."),
         many("rewrite", "SRC", ["match -> to:any"], "Change the request path before routing goes on."),
         many("errors", "SR", ["status:status... -> page:any"], "Serve this page for these error statuses."),
         blk("cache", "SR", "K", ["[bool]"], "Cache responses in memory (and on disk)."),
@@ -195,7 +197,7 @@ fn all_specs() List[Spec]
         s("semantic", "K", ["mode:exact|similar"], "Cache LLM responses by normalised request (exact) or by similarity."),
         s("embeddings", "K", ["url"], "The embeddings endpoint used by semantic similar."),
         s("threshold", "K", ["float"], "How similar two requests must be (0 to 1) for semantic similar."),
-        s("methods", "KO", ["names:word..."], "The methods cached (cache) or allowed (cors)."),
+        s("methods", "SRCKO", ["names:word..."], "The methods allowed (others get 405), cached (cache) or allowed across origins (cors)."),
         # fastcgi blocks.
         many("param", "A", ["name:any value:any"], "Set a CGI variable sent to the server."),
         s("split", "A", ["suffix:any"], "Split PATH_INFO after this suffix, such as .php."),

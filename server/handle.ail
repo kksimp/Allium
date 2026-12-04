@@ -77,6 +77,7 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
     if c := config.find(s, "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
+    replace_body(req, s, mut r)
     finish(req, s, mut r)
     r
 
@@ -92,6 +93,10 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
     s := ch.settings
     if not allowed(s, first)
         return msg.error_page(403)
+    if r := method_refusal(s, first)
+        return r
+    if r := maintenance_reply(s)
+        return r
     if c := config.find(s, "crawlers")
         if r := mw.screen(c, first)
             return r
