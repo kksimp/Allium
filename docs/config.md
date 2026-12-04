@@ -421,7 +421,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
 | `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
 | `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: http reads sites from a URL every 10s (or every). |
-| `max_connections` | `max_connections NUMBER` | the global block, a stream block | The most client connections open at once. |
+| `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
@@ -458,7 +458,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
 | `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, or remove it with -Name. |
-| `limit` | `limit RATE per ip\|key\|host [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host or header value. |
+| `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value. |
 | `tokens` | `tokens RATE per key\|ip`<br>`tokens RATE per header NAME` | a site, a route, a chain block | Limit LLM tokens per API key, counted from responses. |
 | `auth` | `auth basic\|keys FILE [realm VALUE] [header VALUE]`<br>`auth jwt KEY [issuer VALUE]`<br>`auth forward URL` | a site, a route, a chain block | Require authentication: basic users, API keys, JWT, or a forward-auth service. |
 | `allow` | `allow FROM...` | a site, a route, a chain block, a stream block | Allow these client addresses; once any allow is set, others get 403. |

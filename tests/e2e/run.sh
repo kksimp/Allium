@@ -162,6 +162,10 @@ chain tiny_limit
         respond 200 "data"
     /pages/*
         errors 404 -> /404.html
+    /peruser
+        auth basic $work/users realm Test
+        limit 1/min per user nodelay
+        respond 200 "hi {remote_user}"
     /basic
         auth basic $work/users realm Test
         respond 200 "hi {remote_user}"
@@ -324,6 +328,7 @@ expect "rewrite" "$(curl_ "$H/legacy/")" "sub"
 expect "basic none" "$(code "$H/basic")" "401"
 expect "basic challenge" "$(curl_ -I "$H/basic" | tr -d '\r' | grep -i '^www-authenticate:' | cut -d' ' -f2-)" 'Basic realm="Test", charset="UTF-8"'
 expect "basic wrong" "$(code -u 'alice:nope' "$H/basic")" "401"
+expect "limit per user" "$(code -u 'alice:open sesame' "$H/peruser") $(code -u 'alice:open sesame' "$H/peruser")" "200 429"
 expect "basic right" "$(curl_ -u 'alice:open sesame' "$H/basic")" "hi alice"
 expect "keys header" "$(curl_ -H 'X-API-Key: key-one' "$H/keys")" "hi ci"
 expect "keys hashed bearer" "$(curl_ -H 'Authorization: Bearer key-two' "$H/keys")" "hi ops"
@@ -558,17 +563,18 @@ expect "watch reloads" "$(curl_ "$H/teapot")" "saved and seen"
 expect "watch history" "$(curl_ "$A/history" | grep -o '"source":"reload"' | head -n 1)" '"source":"reload"'
 expect "allium reload" "$(.build/allium reload "$work/allium.conf")" "allium: reloaded $work/allium.conf"
 
-# max_connections: one connection held open fills a limit of one.
+# max_connections per_ip: one connection held open fills a limit of one per
+# address (the overall limit shares the same code).
 mport2=$((base + 15))
-printf 'global\n    bind 127.0.0.1\n    max_connections 1\n\n:%s\n    respond 200 "m"\n' "$mport2" > "$work/max.conf"
+printf 'global\n    bind 127.0.0.1\n    max_connections 100 per_ip 1\n\n:%s\n    respond 200 "m"\n' "$mport2" > "$work/max.conf"
 .build/allium run "$work/max.conf" 2>/dev/null & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$mport2/" && break; sleep 0.1; done
 exec 7<>"/dev/tcp/127.0.0.1/$mport2"
 sleep 0.2
-expect "max_connections full" "$(code "http://127.0.0.1:$mport2/")" "000"
+expect "max_connections per ip full" "$(code "http://127.0.0.1:$mport2/")" "000"
 exec 7>&-
 sleep 0.3
-expect "max_connections freed" "$(curl_ "http://127.0.0.1:$mport2/")" "m"
+expect "max_connections per ip freed" "$(curl_ "http://127.0.0.1:$mport2/")" "m"
 
 # SNI passthrough: TLS goes through undecrypted to the HTTPS site.
 expect "sni passthrough" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st6:127.0.0.1" "https://localhost:$st6/")" "<h1>home</h1>"

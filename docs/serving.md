@@ -238,8 +238,10 @@ api.example.com
 
 Each `limit` line counts requests per key: the client's address (`ip`), the
 `host`, a header's value, or the API key (`key`: `X-API-Key`, or a
-`Bearer` token, else the client's address). A request without the header a
-line counts by is not limited by that line.
+`Bearer` token, else the client's address), or the signed-in `user` (the
+name `auth` let in: a basic user, an API key's name, a JWT's `sub` or forward
+auth's `Remote-User`; the client's address for anyone not signed in). A
+request without the header a line counts by is not limited by that line.
 
 A line allows `RATE`, plus `burst` more at once (none by default). Requests
 are spaced out at the rate: one that comes early, but within the burst,
@@ -560,6 +562,7 @@ global
 | `idle_timeout` | 75 s between requests on a keep-alive connection | the connection closes |
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
 | `max_connections` (global) | no limit | new client connections are closed at once until one ends |
+| `max_connections N per_ip M` (global) | no limit | the same for one client address with `M` open (the connection's own address, so not behind a load balancer) |
 
 Request bodies are read in full (up to `max_body`) before the handler runs.
 

@@ -53,6 +53,10 @@ pub struct Shared
     ## (`max_connections`, 0 for no limit).
     conns Atomic[int]
     max_conns Atomic[int]
+    ## `max_connections ... per_ip M` (0 for no limit), and the counts per
+    ## address (server/perip.ail).
+    max_per_ip Atomic[int]
+    per_ip List[Mutex[Map[str, int]]]
     ## How many configurations the history keeps (`history`).
     keep Atomic[int]
     ## Held while a configuration is being put in force.
@@ -359,6 +363,8 @@ fn serve(
         spans_dropped: Atomic(0),
         conns: Atomic(0),
         max_conns: Atomic(0),
+        max_per_ip: Atomic(0),
+        per_ip: new_per_ip(),
         keep: Atomic(HISTORY),
         control: Channel[str](4),
         base: Mutex(base),
@@ -620,6 +626,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
 fn limits_of(c config.Config, sh Shared)
     mc := if m := c.setting("max_connections") then m.int("int", 0) else 0
     sh.max_conns.store(mc)
+    sh.max_per_ip.store(if m := c.setting("max_connections") then m.int("per_ip", 0) else 0)
     keep := if h := c.setting("history") then h.int("int", HISTORY) else HISTORY
     sh.keep.store(if keep < 1 then 1 else keep)
 
@@ -755,13 +762,24 @@ fn accept_loop(l net.Listener, index int, sh Shared)
         if limit > 0 and sh.conns.load() >= limit
             conn.close()
             continue
+        per_ip := sh.max_per_ip.load()
+        mut ip := ""
+        if per_ip > 0
+            ip = msg.ip_of(conn.peer())
+            if not per_ip_enter(sh, ip, per_ip)
+                conn.close()
+                continue
         sh.conns.add(1)
-        g.add(spawn serve_counted(conn, index, sh))
+        g.add(spawn serve_counted(conn, index, sh, ip))
     g.wait_all() else return
 
-fn serve_counted(conn net.Conn, index int, sh Shared)
+## Serves `conn`, then counts it out (and out of its address's count, when
+## `ip` was counted).
+fn serve_counted(conn net.Conn, index int, sh Shared, ip str)
     serve_conn(conn, index, sh)
     sh.conns.add(-1)
+    if ip != ""
+        per_ip_leave(sh, ip)
 
 ## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
 fn serve_conn(conn net.Conn, index int, sh Shared)

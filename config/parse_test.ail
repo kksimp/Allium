@@ -78,7 +78,7 @@ SPEC_EXAMPLE := """
     want := """
         allium.conf:2:5: unknown setting "rot"; did you mean "root"?
         allium.conf:4:11: "fortnight" is not a rate period; use s, min, hour or day
-            hint: limit RATE per ip|key|host [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
+            hint: limit RATE per ip|key|host|user [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
         """
     assert_eq(problems(text), want)
 
