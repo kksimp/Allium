@@ -9,6 +9,8 @@ A web server, reverse proxy and load balancer written in AIL.
   check                 check the configuration and exit
   fmt                   rewrite configuration files in the canonical layout
   import                convert an nginx configuration to allium.conf
+  reload                ask the running server to load its configuration again
+  stop                  ask the running server to finish its requests and stop
   version               print the Allium version and its AIL commit
   hash-password         read a password on standard input and print its hash for an auth basic file
   -h, --help            show this help

@@ -65,7 +65,8 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   are listened on needs a restart. With `watch on` in the global block,
   saving the file (or a file it includes) reloads it the same way, within
   about a second. The [admin API](admin-api.md) does the same over HTTP,
-  with dry runs and rollback.
+  with dry runs and rollback, and `allium reload` asks for it from the
+  command line on any platform.
 - **Running as root:** `user NAME [group GROUP]` in the global block lets
   Allium start as root, open its ports (80 and 443 need root on most Unix
   systems), and then run on as `NAME`. Everything after that runs as that
@@ -75,7 +76,7 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   could not be opened later. Not available on Windows.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
-  default), and exits.
+  default), and exits. `allium stop` does the same through the admin API.
 
 ## How a request finds its site
 

@@ -102,6 +102,43 @@ fn open_admin(c config.Config) List[AdminListen] ! str
         return "admin: can't listen on {a.at}: {err}"
     [AdminListen(l: l, a: a)]
 
+## `allium reload` and `allium stop`: asks the server running the
+## configuration at `path` to reload it or to stop, through its admin API
+## (`POST /reload`, `POST /stop`). Returns the exit code: 0 when it was
+## done, 1 when it was refused or no server answered.
+pub fn ask_running(path str, what str) int
+    c := config.load(path) else err
+        io.eprint("{err}")
+        return 1
+    mut a := admin_of(c) else
+        io.eprint("allium {what}: {path} has no admin API; add `admin 127.0.0.1:2019` to its global block, or send the process {if what == "stop" then "SIGTERM" else "SIGHUP"}")
+        return 1
+    mut o := net.options()
+    o.timeout_ms = 30000
+    if a.token_file != ""
+        t := fs.read_text(a.token_file) else err
+            io.eprint("allium {what}: can't read the token file {a.token_file}: {err.kind}")
+            return 1
+        o.headers["authorization"] = "Bearer {t.trim()}"
+    url := "http://{a.at}/{what}"
+    got := net.request("POST", url, o) else err
+        io.eprint("allium {what}: no server answered at {a.at}: {err}")
+        return 1
+    if got.status >= 300
+        mut msgs := List[str]()
+        doc := parse_json(got.body) else Json.Null
+        errs := doc.arr("errors") else List[Json]()
+        for e in errs
+            if t := e.as_str()
+                msgs.push(t)
+        if msgs.len() == 0
+            msgs.push("the server answered {got.status}")
+        for m in msgs
+            io.eprint("allium {what}: {m}")
+        return 1
+    print(if what == "stop" then "allium: stopping" else "allium: reloaded {path}")
+    0
+
 ## Answers admin requests until the listener closes.
 fn admin_loop(al AdminListen, path str, started route.Plan, sh Shared)
     g := TaskGroup()
@@ -246,6 +283,13 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
             return AdminReply(status: 400, body: json_error(["{err}"]))
         text := fs.read_text(path) else ""
         return apply_reply(c, text, "reload", false, started, sh)
+    if r.path == "/stop" and post
+        select
+            sh.control.send("TERM") => return AdminReply(
+                status: 202,
+                body: "\{\"ok\":true,\"stopping\":true}",
+            )
+            after 0 => return AdminReply(status: 202, body: "\{\"ok\":true,\"stopping\":true}")
     if r.path == "/history" and get
         mut items := List[Json]()
         for e in sh.history.get()
@@ -299,6 +343,7 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
         "/config",
         "/config/text",
         "/reload",
+        "/stop",
         "/history",
         "/status",
         "/cache/purge",

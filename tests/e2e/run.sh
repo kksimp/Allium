@@ -224,7 +224,7 @@ CONF
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
-.build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
+.build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
 pass=0; fail=0
@@ -516,6 +516,7 @@ sed -i.bak 's/short and stout/saved and seen/' "$work/allium.conf"
 for _ in $(seq 50); do [ "$(curl_ "$H/teapot")" = "saved and seen" ] && break; sleep 0.1; done
 expect "watch reloads" "$(curl_ "$H/teapot")" "saved and seen"
 expect "watch history" "$(curl_ "$A/history" | grep -o '"source":"reload"' | head -n 1)" '"source":"reload"'
+expect "allium reload" "$(.build/allium reload "$work/allium.conf")" "allium: reloaded $work/allium.conf"
 
 # max_connections: one connection held open fills a limit of one.
 mport2=$((base + 15))
@@ -549,6 +550,13 @@ if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
     for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$uport/" && break; sleep 0.1; done
     expect "user drops root" "$(curl_ "http://127.0.0.1:$uport/") $(ps -o user= -p "$upid" | tr -d ' ')" "u nobody"
 fi
+
+# allium stop: the server finishes and exits.
+expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
+alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
+for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; done
+expect "stopped" "$(alive "$apid")" "stopped"
+expect "stop with no server" "$(.build/allium stop "$work/allium.conf" 2>&1 >/dev/null | grep -c 'no server answered')" "1"
 
 echo "e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

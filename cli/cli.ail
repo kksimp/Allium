@@ -1,4 +1,4 @@
-## The `allium` command line: `run`, `check` and `version`.
+## The `allium` command line.
 ##
 ## Exit codes are part of the interface, so scripts and agents can rely on
 ## them:
@@ -37,6 +37,8 @@ pub fn run(words List[str]) int
         "check" => check(config_path(p.opts), p.opts.flag("quiet"))
         "fmt" => fmt(p.opts)
         "import" => import(p.opts)
+        "reload" => server.ask_running(config_path(p.opts), "reload")
+        "stop" => server.ask_running(config_path(p.opts), "stop")
         "version" => show_version()
         "hash-password" => hash_password(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
@@ -62,6 +64,14 @@ pub fn commands() List[args.Command]
             args.opt("output", "o", "write the result here instead of standard output", ""),
             args.flag("all", "a", "also list the directives Allium needs no setting for"),
             args.rest("file", "the nginx configuration (such as /etc/nginx/nginx.conf)"),
+        ]),
+        args.command("reload", "ask the running server to load its configuration again", [
+            file,
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
+        args.command("stop", "ask the running server to finish its requests and stop", [
+            file,
+            args.rest("file", "configuration file (same as --config)"),
         ]),
         args.command("version", "print the Allium version and its AIL commit", []),
         args.command(

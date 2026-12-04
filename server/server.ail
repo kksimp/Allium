@@ -59,6 +59,9 @@ pub struct Shared
     applying Atomic[bool]
     ## Health checks of reloaded configurations, for `check_runner`.
     checks Channel[CheckJob]
+    ## Signals sent through the admin API (`POST /stop`), read beside the
+    ## operating system's.
+    control Channel[str]
 
 struct Live
     plan route.Plan
@@ -335,6 +338,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         conns: Atomic(0),
         max_conns: Atomic(0),
         keep: Atomic(HISTORY),
+        control: Channel[str](4),
     )
     limits_of(c, sh)
     _ := remember(sh, "start", fs.read_text(path) else "", c)
@@ -434,7 +438,14 @@ fn serve(c config.Config, plan route.Plan, path str) int
     else
         io.eprint("allium: serving {path} on {ports}")
     while true
-        sig := signals.recv() else break
+        mut sig := ""
+        select
+            got := signals.recv() => sig = got
+            asked := sh.control.recv() =>
+                sig = asked
+                # Let the admin API's answer reach its client first.
+                time.sleep_ms(100)
+            closed => break
         if sig == "HUP"
             reload(path, sh, plan)
             continue

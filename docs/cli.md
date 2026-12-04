@@ -10,12 +10,19 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: 2 sites, 5 routes, 1 upstream`, or every problem in the file. |
 | `allium fmt [FILE...]` | Rewrites configuration files in the standard layout. `--check` changes nothing and prints the files that need it. |
 | `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
+| `allium reload [FILE]` | Asks the server running `FILE` to load it again, through its admin API (`POST /reload`). The new configuration is checked first; on a problem the server keeps the old one and the command prints why (exit 1). |
+| `allium stop [FILE]` | Asks the server running `FILE` to finish the requests in flight (up to `grace`) and stop, through its admin API (`POST /stop`). |
 | `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
 
 `FILE` is the configuration file, `allium.conf` in the current directory by
 default. `-c FILE` (or `--config FILE`) names it the way nginx's `-c` does; a
 file named directly wins over `-c`.
+
+`reload` and `stop` reach the server through the `admin` address in the
+file's global block, with its `token_file` when there is one, so they work
+the same on every platform. Without an admin API, send the process `SIGHUP`
+or `SIGTERM` instead.
 
 Options:
 
