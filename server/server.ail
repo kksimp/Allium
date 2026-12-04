@@ -94,6 +94,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "sni",
     "disk",
     "slow_start",
     "mirror",
@@ -207,8 +208,10 @@ pub fn not_built(c config.Config) List[str]
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
         if stream_has_tls(st) and reads_proxy_header(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
-        if config.find(st.settings, "proxy") == none
+        if config.find(st.settings, "proxy") == none and not routes_by_sni(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream needs a `proxy -> TARGET` line")
+        if routes_by_sni(st) and stream_has_tls(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: `sni` passes TLS through to the backends, so the stream can't also have `tls`")
     out
 
 ## A wildcard site with an automatic certificate needs a DNS provider:

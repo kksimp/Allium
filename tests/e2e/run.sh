@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -173,6 +173,9 @@ stream :$st3
 stream :$st5
     proxy -> 127.0.0.1:$b1, 127.0.0.1:$dead
         health tcp every 1s
+
+stream :$st6
+    sni localhost, *.example.test -> 127.0.0.1:$https
 
 stream :$st4
     deny 127.0.0.0/8
@@ -506,6 +509,10 @@ expect "max_connections full" "$(code "http://127.0.0.1:$mport2/")" "000"
 exec 7>&-
 sleep 0.3
 expect "max_connections freed" "$(curl_ "http://127.0.0.1:$mport2/")" "m"
+
+# SNI passthrough: TLS goes through undecrypted to the HTTPS site.
+expect "sni passthrough" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st6:127.0.0.1" "https://localhost:$st6/")" "<h1>home</h1>"
+expect "sni no match" "$(curl_ -k -o /dev/null -w '%{http_code}' --resolve "nomatch.test:$st6:127.0.0.1" "https://nomatch.test:$st6/")" "000"
 
 # health tcp on a stream: the backend nobody listens on is marked down.
 for _ in $(seq 30); do curl_ "http://127.0.0.1:$mport/metrics" | grep -q "allium_upstream_up{backend=\"http://127.0.0.1:$dead\"} 0" && break; sleep 0.1; done

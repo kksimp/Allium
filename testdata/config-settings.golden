@@ -91,6 +91,7 @@
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
+| `sni` | `sni HOSTS... -> TARGET...` | a stream block | Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted. |
 | `proxy_protocol` | `proxy_protocol on\|off` | a stream block, a proxy block, an upstream block | Read (stream) or send (proxy) the PROXY protocol header. |
 
 ### tls blocks

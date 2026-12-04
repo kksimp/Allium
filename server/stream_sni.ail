@@ -1,0 +1,137 @@
+## SNI passthrough for stream blocks (spec 3.1): `sni HOSTS -> TARGETS`
+## lines send a TLS connection to backends chosen by the server name in its
+## ClientHello, without decrypting it; the backend does the TLS handshake.
+## A connection whose name matches no `sni` line (or that sends no name)
+## goes to the block's `proxy` line, or is closed when there is none.
+##
+##     stream :443
+##         sni app.example.com, www.example.com -> 10.0.0.1:443
+##         sni *.internal.example.com -> 10.0.0.2:443, 10.0.0.3:443
+##             balance least-conn
+##         proxy -> 10.0.0.9:443
+use config
+
+## How long a client has to send its ClientHello.
+HELLO_MS := 10000
+
+## The largest ClientHello record read (TLS records are at most 16 KiB).
+HELLO_MAX := 16389
+
+## Whether a stream routes by SNI.
+fn routes_by_sni(st config.Stream) bool
+    config.find(st.settings, "sni") != none
+
+## Reads the first TLS record of a new connection; the bytes read (to be
+## sent on to the backend) and the server name in them ("" when none).
+fn read_hello(conn net.Conn, first bytes)(bytes, str) ! str
+    conn.set_timeout(HELLO_MS)
+    mut buf := List[u8]()
+    buf.push_bytes(first)
+    while true
+        have := bytes.from_list(buf)
+        if have.len() >= 5
+            if have[0].to_int() != 22
+                return (have, "")
+            need := 5 + ((have[3].to_int() << 8) | have[4].to_int())
+            if have.len() >= need
+                conn.set_timeout(30000)
+                return (have, server_name(have[5..need]))
+        if buf.len() >= HELLO_MAX
+            return "the ClientHello is too long"
+        got := conn.read_bytes(HELLO_MAX - buf.len()) else err
+            return "reading the ClientHello: {err}"
+        if got.len() == 0
+            return "closed before the ClientHello"
+        buf.push_bytes(got)
+    return "unreachable"
+
+## The host name of the server_name extension (RFC 6066 section 3) of a
+## ClientHello handshake message, lower case, or "".
+fn server_name(h bytes) str
+    if h.len() < 4 or h[0].to_int() != 1
+        return ""
+    mut at := 4 + 2 + 32
+    if at >= h.len()
+        return ""
+    at += 1 + h[at].to_int()
+    if at + 2 > h.len()
+        return ""
+    at += 2 + u16(h, at)
+    if at >= h.len()
+        return ""
+    at += 1 + h[at].to_int()
+    if at + 2 > h.len()
+        return ""
+    end := (at + 2 + u16(h, at)).min(h.len())
+    at += 2
+    while at + 4 <= end
+        kind := u16(h, at)
+        n := u16(h, at + 2)
+        at += 4
+        if at + n > end
+            return ""
+        if kind == 0 and n >= 5
+            # server_name_list: length, then (type, length, name) entries.
+            mut p := at + 2
+            while p + 3 <= at + n
+                t := h[p].to_int()
+                l := u16(h, p + 1)
+                if p + 3 + l > at + n
+                    return ""
+                if t == 0
+                    return h[p + 3..p + 3 + l].text().to_lower()
+                p += 3 + l
+            return ""
+        at += n
+    ""
+
+fn u16(b bytes, at int) int
+    (b[at].to_int() << 8) | b[at + 1].to_int()
+
+## The `sni` line whose hosts match `name`: an exact host first, then the
+## longest `*.` suffix; else the block's `proxy` line.
+fn sni_route(st config.Stream, name str) config.Setting?
+    mut best := List[config.Setting]()
+    mut best_len := -1
+    for s in config.find_all(st.settings, "sni")
+        for h in s.texts("hosts")
+            host := h.to_lower()
+            if host == name and name != ""
+                return s
+            if suffix := host.strip_prefix("*")
+                if name.ends_with(suffix) and name.len() > suffix.len() and suffix.len() > best_len
+                    best = [s]
+                    best_len = suffix.len()
+    if best.len() > 0
+        return best[0]
+    config.find(st.settings, "proxy")
+
+@test fn reads_server_names()
+    # A ClientHello for "app.example.com" (the handshake message only).
+    name := "app.example.com".to_bytes()
+    mut ext := List[u8]()
+    ext.push_bytes(b"\x00\x00")
+    ext.push_bytes(be16(name.len() + 5))
+    ext.push_bytes(be16(name.len() + 3))
+    ext.push_bytes(b"\x00")
+    ext.push_bytes(be16(name.len()))
+    ext.push_bytes(name)
+    mut body := List[u8]()
+    body.push_bytes(b"\x03\x03")
+    for _ in 0..32
+        body.push(0.to_u8())
+    body.push_bytes(b"\x00")
+    body.push_bytes(b"\x00\x02\x13\x01")
+    body.push_bytes(b"\x01\x00")
+    body.push_bytes(be16(ext.len()))
+    body.push_bytes(bytes.from_list(ext))
+    mut hs := List[u8]()
+    hs.push_bytes(b"\x01\x00")
+    hs.push_bytes(be16(body.len()))
+    hs.push_bytes(bytes.from_list(body))
+    assert_eq(server_name(bytes.from_list(hs)), "app.example.com")
+    assert_eq(server_name(b"\x01\x00\x00\x02\x03\x03"), "")
+    assert_eq(server_name(b""), "")
+
+fn be16(n int) bytes
+    bytes.from_list([((n >> 8) & 255).to_u8(), (n & 255).to_u8()])

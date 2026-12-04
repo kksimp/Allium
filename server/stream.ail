@@ -142,7 +142,16 @@ fn stream_conn(conn net.Conn, s StreamListen, sh Shared)
         s.active.add(-1)
         conn.close()
         return
-    h := config.find(settings, "proxy") else
+    mut route := config.find(settings, "proxy")
+    if routes_by_sni(s.st)
+        hello := read_hello(conn, early) else err
+            io.eprint("allium: stream :{s.port}: {req.peer}: {err}")
+            s.active.add(-1)
+            conn.close()
+            return
+        early = hello.0
+        route = sni_route(s.st, hello.1)
+    h := route else
         s.active.add(-1)
         conn.close()
         return

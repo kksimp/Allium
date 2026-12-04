@@ -270,6 +270,27 @@ handshake happens first. A stream listens on all addresses (or the `bind`
 address) unless its address names a host. Changing stream blocks needs a
 restart; a reload that changes them is refused.
 
+### SNI passthrough
+
+`sni HOSTS -> TARGETS` lines send TLS connections to backends by the server
+name in the client's ClientHello, without decrypting them: the backend does
+the TLS handshake with its own certificate, and Allium only reads the first
+record to find the name.
+
+```
+stream :443
+    sni app.example.com, www.example.com -> 10.0.0.1:443
+    sni *.internal.example.com -> 10.0.0.2:443, 10.0.0.3:443
+        balance least-conn
+    proxy -> 10.0.0.9:443
+```
+
+An exact host wins over a wildcard, and a longer wildcard over a shorter one.
+A connection whose name matches no `sni` line, or that sends no name, goes to
+the block's `proxy` line, or is closed when there is none. Each `sni` line
+takes the same options as `proxy` (balancing, health checks, PROXY protocol).
+A stream with `sni` can't also terminate TLS with `tls`.
+
 ## FastCGI (PHP-FPM)
 
 ```
