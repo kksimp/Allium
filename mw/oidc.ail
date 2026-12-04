@@ -1,0 +1,304 @@
+## OpenID Connect login (spec 3.5): `auth oidc ISSUER client ID secret
+## FILE`. A visitor without a session is sent to the identity provider
+## (Google, Microsoft Entra, Okta, Keycloak, Authentik and the rest) with
+## the authorization code flow and PKCE; the provider sends them back to
+## the callback path, Allium trades the code for an ID token, and the
+## visitor gets a session cookie. Later requests pass as the token's
+## `email` claim (or the claim named by `claim`).
+##
+## The provider's endpoints come from ISSUER's discovery document, read
+## once an hour. The ID token arrives straight from the token endpoint
+## over TLS, so the server's certificate vouches for it (OpenID Connect
+## Core 3.1.3.7, step 6); its issuer, audience, expiry and nonce are still
+## checked. The session and login cookies are sealed (encrypted and
+## authenticated) with a key derived from the client secret, so any
+## Allium with the same secret accepts them and none can be forged.
+use config
+use msg
+use std.oauth2
+use std.url
+
+## How long the discovery document is kept.
+DISCOVERY_MS := 3600000
+
+## How long a login may take, from the redirect to the callback.
+LOGIN_MS := 600000
+
+## The session cookie and the cookie of a login in progress.
+SESSION_COOKIE := "allium_session"
+LOGIN_COOKIE := "allium_login"
+
+## What the discovery document says.
+struct Provider
+    issuer str
+    auth_url str
+    token_url str
+    at int
+
+## The parts of an `auth oidc` line, with the secret read.
+struct Oidc
+    issuer str
+    client str
+    secret str
+    scope str
+    claim str
+    session int
+    callback str
+    logout str
+
+## The `auth oidc` setting `st`, applied to `req`.
+fn oidc(a Auth, st config.Setting, req msg.Request) Outcome
+    secret := load(a, st.text("secret", "")) else return Outcome.Refuse(msg.error_page(500))
+    issuer_text := st.text("issuer", "")
+    o := Oidc(
+        issuer: issuer_text.strip_suffix("/") else issuer_text,
+        client: st.text("client", ""),
+        secret: secret.trim(),
+        scope: st.text("scope", "openid email"),
+        claim: st.text("claim", "email"),
+        session: st.duration("session", 43200000),
+        callback: st.text("callback", "/.allium/oidc/callback"),
+        logout: st.text("logout", "/.allium/oidc/logout"),
+    )
+    if req.path == o.logout
+        mut r := msg.redirect(302, "/")
+        r.add("set-cookie", "{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        return Outcome.Refuse(r)
+    if req.path == o.callback
+        return callback(a, o, req)
+    if user := session_user(o, req)
+        return Outcome.Pass(user)
+    if req.method != "GET" and req.method != "HEAD"
+        return Outcome.Refuse(msg.error_page(401))
+    start_login(a, o, req)
+
+## The user of a valid session cookie.
+fn session_user(o Oidc, req msg.Request) str?
+    raw := cookie(req, SESSION_COOKIE) else return none
+    text := unseal(o, raw, "session") else return none
+    parts := text.split("\n")
+    if parts.len() != 2
+        return none
+    until := parts[1].to_int() else return none
+    if until <= time.now_ms()
+        return none
+    parts[0]
+
+## A `302` to the provider, with the login cookie that the callback checks.
+fn start_login(a Auth, o Oidc, req msg.Request) Outcome
+    p := provider(a, o.issuer) else err
+        io.eprint("allium: oidc {o.issuer}: {err}")
+        return Outcome.Refuse(msg.error_page(502))
+    pk := oauth2.pkce()
+    state := oauth2.random_state()
+    nonce := oauth2.random_state()
+    c := client(o, p, req)
+    link := c.authorize_url(
+        state,
+        challenge: pk.challenge,
+    ) else return Outcome.Refuse(msg.error_page(500))
+    back := if req.target.starts_with("/")
+        and not req.target.starts_with("//") then req.target else "/"
+    until := time.now_ms() + LOGIN_MS
+    sealed := seal(o, [state, pk.verifier, nonce, back, "{until}"].join("\n"), "login")
+    mut r := msg.redirect(302, "{link}&nonce={url.encode_form(nonce)}")
+    r.add(
+        "set-cookie",
+        "{LOGIN_COOKIE}={sealed}; Path={o.callback}; Max-Age={LOGIN_MS / 1000}{flags(req)}",
+    )
+    Outcome.Refuse(r)
+
+## The provider's answer: the code becomes an ID token and a session.
+fn callback(a Auth, o Oidc, req msg.Request) Outcome
+    q := url.query_map(req.query)
+    if why := q.get("error")
+        io.eprint("allium: oidc {o.issuer}: login refused: {why}")
+        return Outcome.Refuse(msg.error_page(403))
+    raw := cookie(req, LOGIN_COOKIE) else return Outcome.Refuse(msg.error_page(400))
+    text := unseal(o, raw, "login") else return Outcome.Refuse(msg.error_page(400))
+    login := text.split("\n")
+    if login.len() != 5
+        return Outcome.Refuse(msg.error_page(400))
+    until := login[4].to_int() else 0
+    given := q.get("state") else ""
+    if until <= time.now_ms() or not crypto.ct_eq(given.to_bytes(), login[0].to_bytes())
+        return Outcome.Refuse(msg.error_page(400))
+    code := q.get("code") else return Outcome.Refuse(msg.error_page(400))
+    p := provider(a, o.issuer) else err
+        io.eprint("allium: oidc {o.issuer}: {err}")
+        return Outcome.Refuse(msg.error_page(502))
+    c := client(o, p, req)
+    tok := c.exchange_code(code, verifier: login[1]) else err
+        io.eprint("allium: oidc {o.issuer}: the code exchange failed: {err}")
+        return Outcome.Refuse(msg.error_page(502))
+    user := id_user(tok.id_token, o, p.issuer, login[2], time.now_ms() / 1000) else err
+        io.eprint("allium: oidc {o.issuer}: the ID token is refused: {err}")
+        return Outcome.Refuse(msg.error_page(403))
+    session := seal(o, "{user}\n{time.now_ms() + o.session}", "session")
+    mut r := msg.redirect(302, login[3])
+    r.add(
+        "set-cookie",
+        "{SESSION_COOKIE}={session}; Path=/; Max-Age={o.session / 1000}{flags(req)}",
+    )
+    r.add("set-cookie", "{LOGIN_COOKIE}=; Path={o.callback}; Max-Age=0{flags(req)}")
+    Outcome.Refuse(r)
+
+## The user named by ID token `tok`, once its claims check out: `iss` is
+## `issuer`, `aud` holds `client` (and `azp` is `client` when there are
+## several), `exp` is ahead (30 s leeway) and `nonce` is the login's.
+fn id_user(tok str, o Oidc, issuer str, nonce str, now_s int) str ! Fail
+    parts := tok.split(".")
+    if parts.len() != 3
+        return Fail(msg: "it is not a JWT")
+    payload := b64url_decode(parts[1]) else return Fail(msg: "its payload is not base64url")
+    claims := parse_json(payload.text()) else return Fail(msg: "its payload is not JSON")
+    if (claims.str("iss") else "") != issuer
+        return Fail(msg: "it was issued by {claims.str("iss") else "nobody"}, not {issuer}")
+    mut audience := List[str]()
+    if one := claims.str("aud")
+        audience.push(one)
+    if many := claims.arr("aud")
+        for x in many
+            audience.push(x.as_str() else "")
+    if not audience.contains(o.client)
+        return Fail(msg: "it is not for client {o.client}")
+    if audience.len() > 1 and (claims.str("azp") else "") != o.client
+        return Fail(msg: "it names several audiences and its azp is not {o.client}")
+    exp := claims.int("exp") else return Fail(msg: "it has no exp")
+    if exp + 30 < now_s
+        return Fail(msg: "it expired")
+    if (claims.str("nonce") else "") != nonce
+        return Fail(msg: "its nonce is not the login's")
+    if o.claim == "email"
+        if verified := claims.get("email_verified")
+            if verified.as_bool() == false
+                return Fail(msg: "its email is not verified")
+    claims.str(o.claim) else claims.str("sub") else return Fail(msg: "it has no {o.claim} or sub")
+
+## The discovery document of `issuer`, from the cache when it is fresh.
+fn provider(a Auth, issuer str) Provider ! str
+    now := time.mono_ns() / 1000000
+    with a.providers as mut ps
+        if got := ps.get(issuer)
+            if now - got.at < DISCOVERY_MS
+                return got
+    if not issuer.starts_with("https://") and not loopback(issuer)
+        return "the issuer must be an https:// URL"
+    mut opts := net.options()
+    opts.timeout_ms = 10000
+    got := net.request("GET", "{issuer}/.well-known/openid-configuration", opts) else err
+        return "can't read the discovery document: {err}"
+    if got.status != 200
+        return "the discovery document answered {got.status}"
+    doc := parse_json(got.body) else return "the discovery document is not JSON"
+    p := Provider(
+        issuer: doc.str("issuer") else "",
+        auth_url: doc.str("authorization_endpoint") else "",
+        token_url: doc.str("token_endpoint") else "",
+        at: now,
+    )
+    if (p.issuer.strip_suffix("/") else p.issuer) != issuer
+        return "the discovery document names issuer {p.issuer}"
+    if p.auth_url == "" or p.token_url == ""
+        return "the discovery document has no authorization or token endpoint"
+    if not p.token_url.starts_with("https://") and not loopback(p.token_url)
+        return "the token endpoint must be an https:// URL"
+    with a.providers as mut ps
+        ps[issuer] = p
+    p
+
+## Whether `link` is on this machine (`http://` is allowed there, for tests
+## and a provider on the same host).
+fn loopback(link str) bool
+    for h in ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        if link == h or link.starts_with("{h}:") or link.starts_with("{h}/")
+            return true
+    false
+
+fn client(o Oidc, p Provider, req msg.Request) oauth2.Client
+    host := req.header("host") else req.host
+    oauth2.Client(
+        client_id: o.client,
+        client_secret: o.secret,
+        token_url: p.token_url,
+        auth_url: p.auth_url,
+        redirect_uri: "{req.scheme()}://{host}{o.callback}",
+        scope: o.scope,
+        timeout_ms: 10000,
+    )
+
+## The cookie attributes every login cookie has.
+fn flags(req msg.Request) str
+    secure := if req.scheme() == "https" then "; Secure" else ""
+    "; HttpOnly; SameSite=Lax{secure}"
+
+## The 32-byte key the cookies are sealed with.
+fn cookie_key(o Oidc) bytes
+    hash.hmac_sha256_bytes(o.secret, "allium oidc cookies\n{o.issuer}\n{o.client}")
+
+fn seal(o Oidc, text str, purpose str) str
+    sealed := crypto.seal(cookie_key(o), text.to_bytes(), purpose.to_bytes())
+    sealed.base64().replace("+", "-").replace("/", "_").replace("=", "")
+
+fn unseal(o Oidc, raw str, purpose str) str?
+    data := b64url_decode(raw) else return none
+    plain := crypto.open(cookie_key(o), data, purpose.to_bytes()) else return none
+    plain.to_str()
+
+fn b64url_decode(s str) bytes?
+    plain := s.replace("-", "+").replace("_", "/")
+    r := plain.len() % 4
+    padded := if r == 2 then "{plain}==" elif r == 3 then "{plain}=" else plain
+    bytes.from_base64(padded)
+
+## The value of cookie `name` in `req`.
+fn cookie(req msg.Request, name str) str?
+    for h in req.header_all("cookie")
+        for pair in h.split(";")
+            kv := pair.trim()
+            if v := kv.strip_prefix("{name}=")
+                return v
+    none
+
+@test fn id_tokens_are_checked()
+    o := Oidc(
+        issuer: "https://idp.test",
+        client: "app",
+        secret: "s",
+        scope: "openid email",
+        claim: "email",
+        session: 1000,
+        callback: "/cb",
+        logout: "/out",
+    )
+    good := fake_token("\{\"iss\":\"https://idp.test\",\"aud\":\"app\",\"exp\":2000,\"nonce\":\"n1\",\"email\":\"a@b.test\",\"sub\":\"7\"}")
+    assert_eq(id_user(good, o, "https://idp.test", "n1", 1000) else "", "a@b.test")
+    assert((id_user(good, o, "https://idp.test", "n2", 1000) else "refused") == "refused")
+    assert((id_user(good, o, "https://other.test", "n1", 1000) else "refused") == "refused")
+    assert((id_user(good, o, "https://idp.test", "n1", 3000) else "refused") == "refused")
+    several := "\{\"iss\":\"https://idp.test\",\"aud\":[\"x\",\"app\"],\"exp\":2000,\"nonce\":\"n1\",\"sub\":\"7\"}"
+    assert((id_user(fake_token(several), o, "https://idp.test", "n1", 1000) else "refused") == "refused")
+    with_azp := several.replace("\"sub\"", "\"azp\":\"app\",\"sub\"")
+    assert_eq(id_user(fake_token(with_azp), o, "https://idp.test", "n1", 1000) else "", "7")
+
+fn fake_token(claims str) str
+    body := claims.to_bytes().base64().replace("+", "-").replace("/", "_").replace("=", "")
+    "e30.{body}.sig"
+
+@test fn cookies_are_sealed()
+    o := Oidc(
+        issuer: "i",
+        client: "c",
+        secret: "s",
+        scope: "",
+        claim: "",
+        session: 0,
+        callback: "/cb",
+        logout: "/out",
+    )
+    sealed := seal(o, "alice\n99", "session")
+    assert_eq(unseal(o, sealed, "session") else "", "alice\n99")
+    assert(unseal(o, sealed, "login") == none)
+    mut other := o
+    other.secret = "t"
+    assert(unseal(other, sealed, "session") == none)

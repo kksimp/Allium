@@ -158,6 +158,9 @@ without failing the request. A reload keeps the pool.
 - `Host` as the client sent it, or the backend's own with `pass_host off`.
 - `X-Forwarded-For` (the client's address appended to any it sent),
   `X-Forwarded-Proto` and `X-Forwarded-Host`.
+- With `forwarded on`, the standard `Forwarded` header (RFC 7239) as well:
+  `for=203.0.113.9;proto=https;host="example.com"` appended to any the
+  client sent. An IPv6 address is written `for="[2001:db8::1]"`.
 - The `header_up` edits: `header_up X-Real-IP {remote_ip}` sets a header,
   `header_up -Cookie` removes one.
 

@@ -195,6 +195,7 @@ pub BUILT := {
     "max_age",
     "websocket",
     "pass_host",
+    "forwarded",
     "fail_after",
     "fail_timeout",
     "strip_prefix",

@@ -127,7 +127,8 @@ global
 
 A request from one of those ranges takes its client address from
 `client_ip_header` (`X-Forwarded-For` unless set; `CF-Connecting-IP` or
-`X-Real-IP` for proxies that send those). The addresses are read from the
+`X-Real-IP` for proxies that send those, or `Forwarded`, whose `for=`
+values are read). The addresses are read from the
 right, passing over trusted ones, so a client can't slip in an address of
 its own choosing at the left. That address is then the one that `allow`,
 `deny`, `limit`, `when ip`, `{remote_ip}`, access logs and backends see. A
@@ -220,6 +221,8 @@ still to come.
     auth jwt /etc/allium/jwt-public.pem issuer https://login.example.com
 /internal/*
     auth forward http://127.0.0.1:9091/verify
+/team/*
+    auth oidc https://accounts.google.com client 1234.apps.googleusercontent.com secret /etc/allium/google.secret callback /team/.callback
 ```
 
 A request that passes goes on as its user: `{remote_user}` in placeholders,
@@ -246,6 +249,43 @@ they change, so editing one needs no reload.
   its `Remote-User` header, when it sends one); anything else, such as a
   `302` to a login page, goes to the client as the service wrote it, with
   its `Location`, `WWW-Authenticate` and `Set-Cookie`.
+- **`oidc ISSUER client ID secret FILE`** signs visitors in with an
+  OpenID Connect provider (Google, Microsoft Entra ID, Okta, Keycloak,
+  Authentik and the rest). See below.
+
+### OpenID Connect login
+
+A visitor with no session is sent to the provider with the authorization
+code flow and PKCE. The provider sends them back to the callback path,
+Allium trades the code for an ID token, and the visitor gets a session
+cookie and returns to the page they asked for. Later requests pass as the
+token's `email` claim.
+
+| Option | Default | What it does |
+|---|---|---|
+| `scope S` | `"openid email"` | The scopes asked for. |
+| `claim NAME` | `email` | The claim that names the user (`sub` when it is missing). |
+| `session D` | `12h` | How long a session lasts. |
+| `callback PATH` | `/.allium/oidc/callback` | Where the provider sends visitors back. Register `https://HOST` + this path with the provider. It must be inside the area the `auth` line covers. |
+| `logout PATH` | `/.allium/oidc/logout` | Ends the session and redirects to `/`. |
+
+- The provider's endpoints come from `ISSUER/.well-known/openid-configuration`,
+  read once an hour. The issuer must be `https://`; plain `http://` is
+  allowed only on this machine (`127.0.0.1`, `localhost`, `[::1]`).
+- The ID token comes straight from the token endpoint over TLS, so the
+  provider's certificate vouches for it, as OpenID Connect Core 3.1.3.7
+  allows; its signature is not checked. Its issuer, audience, expiry and
+  nonce are. A token whose `email_verified` is `false` is refused when the
+  user is the `email` claim.
+- The session cookie, `allium_session`, is `HttpOnly`, `SameSite=Lax` and
+  (over HTTPS) `Secure`. It is sealed with ChaCha20-Poly1305 under a key derived
+  from the client secret, so it can't be read or forged, and every Allium
+  with the same secret accepts it.
+- A request other than `GET` or `HEAD` without a session gets `401`, not a
+  redirect.
+- Anyone the provider signs in gets in. To admit only your organization,
+  restrict the application at the provider (an internal Google Workspace
+  app, a single Entra ID tenant, a Keycloak realm).
 
 Password hashes use PBKDF2-SHA256 with 20,000 rounds by default. That is
 fewer than OWASP's advice of 600,000, because AIL's PBKDF2 is not yet fast
@@ -359,6 +399,25 @@ example.com
 When a reply has a listed status, `PAGE` is served from `root` in its
 place, keeping the status, with `Cache-Control: no-store`. A page that
 can't be served leaves the original reply. A URL gets a `302` to it.
+
+With `template`, the page's placeholders are filled in before it is sent:
+`{status}`, `{status_text}` and any request placeholder (`{path}`,
+`{host}`, `{request_id}`, `{country}` and the rest). Each value is
+HTML-escaped. Other braces, as in CSS or scripts, are left as written. A
+template is at most 1 MiB.
+
+```
+example.com
+    root /srv/site
+    errors 404 410 -> /error.html template
+```
+
+with `/srv/site/error.html`:
+
+```html
+<h1>{status} {status_text}</h1>
+<p>Nothing at {path}. Quote {request_id} if you write to us.</p>
+```
 
 ## Methods, maintenance and text replacement
 

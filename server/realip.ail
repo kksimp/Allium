@@ -22,7 +22,9 @@ fn real_client(mut req msg.Request, g List[config.Setting])
     if not route.in_any(ranges, direct)
         req.headers = [h for h in req.headers if h.name != name]
         return
-    client := client_from(req.header_all(name), ranges)
+    values := if name
+        == "forwarded" then forwarded_fors(req.header_all(name)) else req.header_all(name)
+    client := client_from(values, ranges)
     if client == ""
         return
     req.direct = req.peer
@@ -50,6 +52,23 @@ pub fn client_from(values List[str], ranges List[route.Cidr]) str
         i -= 1
     found
 
+## The `for=` value of each element of `Forwarded` headers (RFC 7239),
+## unquoted: `for="[2001:db8::1]:443"` gives `[2001:db8::1]:443`. An element
+## with none gives `unknown`, which ends the walk like any non-address.
+pub fn forwarded_fors(values List[str]) List[str]
+    mut out := List[str]()
+    for v in values
+        for element in v.split(",")
+            if element.trim() == ""
+                continue
+            mut got := "unknown"
+            for pair in element.split(";")
+                kv := pair.trim()
+                if kv.to_lower().starts_with("for=")
+                    got = kv.slice(4).replace("\"", "")
+            out.push(got)
+    out
+
 ## An address without a port or brackets: `[2001:db8::1]:443` or
 ## `203.0.113.9:5000` or `203.0.113.9`.
 fn bare_ip(s str) str
@@ -69,3 +88,7 @@ fn bare_ip(s str) str
     assert_eq(client_from(["203.0.113.9, junk"], lb), "")
     assert_eq(client_from(["[2001:db8::7]:443"], lb), "2001:db8::7")
     assert_eq(client_from(List[str](), lb), "")
+
+@test fn reads_forwarded_for()
+    got := forwarded_fors(["for=192.0.2.60;proto=http, For=\"[2001:db8::1]:443\"", "proto=https"])
+    assert_eq(got, ["192.0.2.60", "[2001:db8::1]:443", "unknown"])

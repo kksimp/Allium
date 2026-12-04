@@ -33,6 +33,8 @@ echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
 echo 'custom not found' > "$work/www/404.html"
+echo 's3cret' > "$work/oidc.secret"
+echo '<style>p { margin: 0 }</style><p>{status} {status_text} at {path}</p>' > "$work/www/tpl.html"
 echo "alice:$(echo 'open sesame' | .build/allium hash-password --rounds 1000)" > "$work/users"
 printf 'ci:key-one\nops:sha256:%s\n' "$(printf 'key-two' | openssl dgst -sha256 | sed 's/.*= //')" > "$work/keys"
 printf 'jwt-secret' > "$work/jwt.key"
@@ -166,6 +168,15 @@ chain tiny_limit
         respond 200 "data"
     /pages/*
         errors 404 -> /404.html
+    /sso/*
+        auth oidc http://127.0.0.1:$b1 client allium secret $work/oidc.secret callback /sso/.callback
+        respond 200 "hi {remote_user}"
+    /tpl/*
+        errors 404 -> /tpl.html template
+    /rfc7239/*
+        proxy -> 127.0.0.1:$b1
+            forwarded on
+            strip_prefix /rfc7239
     /peruser
         auth basic $work/users realm Test
         limit 1/min per user nodelay
@@ -393,6 +404,13 @@ expect "replace proxied" "$(curl_ "$H/swap/x" | grep -o '"name":"[a-z]*"')" '"na
 expect "geoip allowed" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4' "$H/geo")" "from YY"
 expect "geoip denied" "$(code -H 'X-Forwarded-For: 203.0.113.9' "$H/geo")" "403"
 expect "trusted proxy client" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4, 203.0.113.9' "$H/whoami")" "203.0.113.9"
+expect "forwarded header" "$(curl_ "$H/rfc7239/x" | python3 -c 'import json,sys; print(json.load(sys.stdin)["fwd"])')" "for=127.0.0.1;proto=http;host=\"127.0.0.1:$http\""
+expect "oidc redirects to the provider" "$(curl_ -o /dev/null -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
+expect "oidc login" "$(curl_ -L -c "$work/jar" -b "$work/jar" "$H/sso/page")" "hi alice@test"
+expect "oidc session" "$(curl_ -b "$work/jar" "$H/sso/other")" "hi alice@test"
+expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/other")" "302"
+expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")" "400"
+expect "templated error page" "$(curl_ "$H/tpl/a%3Cb%3E")" '<style>p { margin: 0 }</style><p>404 Not Found at /tpl/a&lt;b&gt;</p>'
 expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
 expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
 expect "post body" "$(curl_ -d 'hello' "$H/api/p" | sed 's/.*"got":\([0-9]*\).*/\1/')" "5"

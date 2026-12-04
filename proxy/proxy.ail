@@ -393,6 +393,7 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
             or h.name == "x-forwarded-proto"
             or h.name == "x-forwarded-host"
             or h.name == "content-length"
+            or h.name == "forwarded"
             continue
         out.push(h)
     prior := req.header_all("x-forwarded-for").join(", ")
@@ -404,12 +405,34 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
     out.push(msg.Header(name: "x-forwarded-proto", value: req.scheme()))
     if req.host != ""
         out.push(msg.Header(name: "x-forwarded-host", value: host_header(req)))
+    prior_fwd := req.header_all("forwarded").join(", ")
+    if bool_opt(g.opts, "forwarded", false)
+        hop_fwd := forwarded_element(
+            hop,
+            req.scheme(),
+            if req.host != "" then host_header(req) else "",
+        )
+        fwd := if prior_fwd == "" then hop_fwd else "{prior_fwd}, {hop_fwd}"
+        out.push(msg.Header(name: "forwarded", value: fwd))
+    elif prior_fwd != ""
+        out.push(msg.Header(name: "forwarded", value: prior_fwd))
     if req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
         out.push(msg.Header(name: "content-length", value: "{req.body.len()}"))
     if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
         out.push(msg.Header(name: "connection", value: "upgrade"))
         out.push(msg.Header(name: "upgrade", value: "websocket"))
     edit_headers(mut out, g.opts, "header_up", v)
+    out
+
+## One `Forwarded` element (RFC 7239 4): `for`, `proto` and `host`. An
+## IPv6 address is bracketed and quoted (section 6); a host with a port is
+## quoted, since `:` is not a token character.
+pub fn forwarded_element(ip str, proto str, host str) str
+    who := if ip.contains(":") then "\"[{ip}]\"" else ip
+    mut out := "for={who};proto={proto}"
+    if host != ""
+        clean := host.replace("\\", "").replace("\"", "")
+        out = "{out};host=\"{clean}\""
     out
 
 ## The client's Host header as sent (with its port), or the parsed host.
@@ -627,6 +650,13 @@ pub fn dur_opt(opts List[config.Setting], name str, fallback int) int
 pub fn bool_opt(opts List[config.Setting], name str, fallback bool) bool
     st := config.find(opts, name) else return fallback
     st.on("bool", fallback)
+
+@test fn forwarded_elements()
+    assert_eq(
+        forwarded_element("192.0.2.43", "https", "ex.com"),
+        "for=192.0.2.43;proto=https;host=\"ex.com\"",
+    )
+    assert_eq(forwarded_element("2001:db8::1", "http", ""), "for=\"[2001:db8::1]\";proto=http")
 
 @test fn proxy_protocol_lines()
     mut r := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
