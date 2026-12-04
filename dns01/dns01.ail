@@ -1,0 +1,175 @@
+## ACME DNS-01 challenges (spec 3.4): puts the `_acme-challenge` TXT record
+## in place through the site's DNS provider, waits until the zone's name
+## servers answer it, and takes it away afterwards. DNS-01 is the challenge
+## that proves control of a whole domain, so it is how wildcard certificates
+## (`*.example.com`) are obtained.
+##
+## | Provider | Written as | How |
+## |---|---|---|
+## | Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API (an API token with Zone.DNS edit) |
+## | RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates to the primary server, signed with TSIG (BIND, Knot, PowerDNS, Windows DNS) |
+use route
+use std.net.dns
+
+## Cloudflare's API.
+pub CLOUDFLARE_API := "https://api.cloudflare.com/client/v4"
+
+STEP_MS := 2000
+DNS_MS := 5000
+
+## What the providers need besides the record.
+pub struct Env
+    ## Where name servers are found for the propagation check: a recursive
+    ## resolver (`host:port`).
+    pub resolver str
+    pub cloudflare_api str = "https://api.cloudflare.com/client/v4"
+    pub propagation_ms int = 300000
+
+## The resolver of /etc/resolv.conf, else 1.1.1.1.
+pub fn default_env() Env
+    mut r := "1.1.1.1:53"
+    if text := fs.read_text("/etc/resolv.conf")
+        for line in text.lines()
+            parts := line.trim().replace("\t", " ").split(" ").filter(|x| x != "")
+            if parts.len() >= 2 and parts[0] == "nameserver" and not parts[1].contains(":")
+                r = "{parts[1]}:53"
+                break
+    else err
+        _ := err
+    Env(resolver: r)
+
+## Puts TXT `name` = `value` in place and waits until the zone's servers
+## answer it.
+pub fn present(d route.Dns, e Env, name str, value str) bool ! str
+    if d.provider == "rfc2136"
+        server := with_port(d.server)
+        zone := dns.zone_of(server, name, DNS_MS) else err
+            return "{err}"
+        rec := dns.Record(name: name, kind: dns.TXT, ttl: 60, data: dns.txt_data(value))
+        dns.update(server, zone, [dns.Change.Add(rec)], tsig_of(d)?, DNS_MS) else err
+            return "{err}"
+        dns.wait_txt([server], name, value, e.propagation_ms, STEP_MS) else err
+            return "{err}"
+        return true
+    if d.provider == "cloudflare"
+        zone_id, zone := cf_zone(d, e, name)?
+        _ := cf_call(d, e, "POST", "/zones/{zone_id}/dns_records", cf_record(name, value))?
+        servers := zone_servers(e, zone)
+        if servers.len() > 0
+            dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
+                return "{err}"
+        return true
+    return "unknown DNS provider {d.provider}"
+
+## Takes the record away again. Failures are only reported: a stale
+## challenge record does no harm.
+pub fn cleanup(d route.Dns, e Env, name str, value str)
+    gone := remove(d, e, name, value) else err
+        io.eprint("allium: removing the TXT record {name}: {err}")
+        return
+    _ := gone
+
+fn remove(d route.Dns, e Env, name str, value str) bool ! str
+    if d.provider == "rfc2136"
+        server := with_port(d.server)
+        zone := dns.zone_of(server, name, DNS_MS) else err
+            return "{err}"
+        rec := dns.Record(name: name, kind: dns.TXT, data: dns.txt_data(value))
+        dns.update(server, zone, [dns.Change.Delete(rec)], tsig_of(d)?, DNS_MS) else err
+            return "{err}"
+        return true
+    if d.provider == "cloudflare"
+        zone_id, _ := cf_zone(d, e, name)?
+        got := cf_call(d, e, "GET", "/zones/{zone_id}/dns_records?type=TXT&name={name}", "")?
+        for r in result_list(got)
+            if (r.str("content") else "").replace("\"", "") == value
+                id := r.str("id") else continue
+                _ := cf_call(d, e, "DELETE", "/zones/{zone_id}/dns_records/{id}", "")?
+        return true
+    return "unknown DNS provider {d.provider}"
+
+fn with_port(server str) str
+    if server.contains(":")
+        return server
+    "{server}:53"
+
+fn tsig_of(d route.Dns) dns.Tsig ! str
+    if d.key == ""
+        return dns.Tsig(name: "", secret: b"")
+    secret := bytes.from_base64(d.secret) else return "the TSIG secret of key {d.key} is not base64"
+    dns.Tsig(name: d.key, algorithm: d.algorithm, secret: secret)
+
+## The addresses of the name servers of `zone`, for the propagation check;
+## empty when they can't be found (the check is skipped then).
+fn zone_servers(e Env, zone str) List[str]
+    servers := dns.name_servers(e.resolver, zone, DNS_MS) else return []
+    [with_port(s) for s in servers]
+
+# ---- Cloudflare ----
+
+## The id and name of the Cloudflare zone that holds `name`: the longest
+## suffix of it that is a zone of the account.
+fn cf_zone(d route.Dns, e Env, name str)(str, str) ! str
+    mut at := name
+    while at.contains(".")
+        got := cf_call(d, e, "GET", "/zones?name={at}", "")?
+        for z in result_list(got)
+            if id := z.str("id")
+                return (id, at)
+        dot := at.find(".") else break
+        at = at.slice(dot + 1, at.len())
+    return "no Cloudflare zone of this token holds {name}"
+
+fn cf_record(name str, value str) str
+    mut o := Json.Obj([])
+    o.set("type", Json.Str("TXT"))
+    o.set("name", Json.Str(name))
+    o.set("content", Json.Str(value))
+    o.set("ttl", Json.Num(60.0))
+    o.to_text()
+
+## One API call; fails unless the answer says `success`.
+fn cf_call(d route.Dns, e Env, method str, path str, body str) Json ! str
+    mut o := net.options()
+    o.timeout_ms = 30000
+    o.headers["authorization"] = "Bearer {d.token}"
+    if body != ""
+        o.headers["content-type"] = "application/json"
+        o.body = body
+    got := net.request(method, "{e.cloudflare_api}{path}", o) else err
+        return "Cloudflare: {err}"
+    doc := parse_json(got.body) else return "Cloudflare answered {got.status} with no JSON"
+    ok := doc.get("success") else Json.Null
+    if ok != Json.Bool(true)
+        return "Cloudflare answered {got.status}: {errors_of(doc)}"
+    doc
+
+@allow("expr.match.3") fn result_list(doc Json) List[Json]
+    r := doc.get("result") else return []
+    match r
+        Json.Arr(items) => items
+        _ => []
+
+@allow("expr.match.3") fn errors_of(doc Json) str
+    es := doc.get("errors") else return "no details"
+    match es
+        Json.Arr(items) => [x.str("message") else "?" for x in items].join("; ")
+        _ => "no details"
+
+@test fn cloudflare_record_json()
+    j := cf_record("_acme-challenge.example.com", "abc")
+    assert(j.contains("\"type\":\"TXT\""))
+    assert(j.contains("\"content\":\"abc\""))
+    doc := parse_json("\{\"success\":false,\"errors\":[\{\"code\":9109,\"message\":\"Invalid access token\"}]}") else Json.Null
+    assert_eq(errors_of(doc), "Invalid access token")
+
+@test fn tsig_keys()
+    k := tsig_of(route.Dns(provider: "rfc2136", key: "acme", secret: "c2VjcmV0")) else err
+        unreachable(err)
+    assert_eq(k.secret.text(), "secret")
+    none_key := tsig_of(route.Dns(provider: "rfc2136")) else err
+        unreachable(err)
+    assert_eq(none_key.name, "")
+    bad := tsig_of(route.Dns(provider: "rfc2136", key: "acme", secret: "!!")) else err
+        dns.Tsig(name: err, secret: b"")
+    assert(bad.name.contains("not base64"))

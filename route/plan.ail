@@ -21,6 +21,13 @@ pub struct Port
     pub wild List[Wild] = []
     ## The site for hosts no other site names, or -1.
     pub any int = -1
+    ## The client certificate authority file every site on this TLS port
+    ## asks for (`client_ca`), or "", and whether a certificate is optional.
+    ## A TLS listener asks every client the same, so the sites of one port
+    ## must agree.
+    pub client_ca str = ""
+    pub client_optional bool = false
+    seen_ca bool = false
     ## The certificates of the TLS sites on this port.
     pub certs List[Cert] = []
 
@@ -36,6 +43,21 @@ pub struct Cert
     pub mode str
     pub cert str = ""
     pub key str = ""
+    ## How ACME DNS-01 challenges are answered (`dns` in the tls block);
+    ## `provider` is "" for HTTP-01.
+    pub dns Dns
+
+## A DNS provider for DNS-01 challenges.
+pub struct Dns
+    pub provider str = ""
+    ## Cloudflare: the API token.
+    pub token str = ""
+    ## RFC 2136: the primary server, the TSIG key name, its base64 secret and
+    ## algorithm.
+    pub server str = ""
+    pub key str = ""
+    pub secret str = ""
+    pub algorithm str = "hmac-sha256"
 
 ## The site index that means "redirect this host to HTTPS".
 pub REDIRECT := -2
@@ -73,6 +95,7 @@ pub fn build_plan(c config.Config) Plan ! str
                 p.ports[pi].exact[a.host] = si
             if a.https
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
+                _ := p.ports[pi].set_client_ca(tls_set)?
             if a.redirect_http
                 ri := p.port_index(80, false)?
                 if a.host != "" and not p.ports[ri].exact.contains(a.host)
@@ -100,7 +123,7 @@ fn Plan.port_index(mut self, port int, tls bool) int ! str
 ## Records that `host` is served on this port with certificates from `c`.
 fn Port.add_cert(mut self, host str, c Cert)
     for mut have in self.certs
-        if have.mode == c.mode and have.cert == c.cert and have.key == c.key
+        if have.mode == c.mode and have.cert == c.cert and have.key == c.key and have.dns == c.dns
             if not have.names.contains(host)
                 have.names.push(host)
             return
@@ -108,11 +131,33 @@ fn Port.add_cert(mut self, host str, c Cert)
     nc.names = [host]
     self.certs.push(nc)
 
+## Records the `client_ca` of a site on this port; every site of the port
+## must ask the same.
+fn Port.set_client_ca(mut self, t config.Setting?) bool ! str
+    mut ca := ""
+    mut optional := false
+    if tt := t
+        if st := config.find(tt.children, "client_ca")
+            ca = st.text("path", "")
+            optional = st.has("optional")
+    if self.seen_ca and (ca != self.client_ca or optional != self.client_optional)
+        return "the sites on port {self.port} ask for client certificates differently; client_ca applies to the whole port"
+    self.client_ca = ca
+    self.client_optional = optional
+    self.seen_ca = true
+    true
+
 ## The certificate source a site's `tls` setting names.
 fn cert_of(t config.Setting?) Cert
-    s := t else return Cert(names: [], mode: "auto")
+    s := t else return Cert(names: [], mode: "auto", dns: Dns())
     if s.has("cert")
-        return Cert(names: [], mode: "files", cert: s.text("cert", ""), key: s.text("key", ""))
+        return Cert(
+            names: [],
+            mode: "files",
+            cert: s.text("cert", ""),
+            key: s.text("key", ""),
+            dns: Dns(),
+        )
     if c := config.find(s.children, "cert")
         k := config.find(s.children, "key")
         return Cert(
@@ -120,10 +165,19 @@ fn cert_of(t config.Setting?) Cert
             mode: "files",
             cert: c.text("path", ""),
             key: if k == none then "" else (k else c).text("path", ""),
+            dns: Dns(),
         )
     if s.text("mode", "") == "internal"
-        return Cert(names: [], mode: "internal")
-    Cert(names: [], mode: "auto")
+        return Cert(names: [], mode: "internal", dns: Dns())
+    d := config.find(s.children, "dns") else return Cert(names: [], mode: "auto", dns: Dns())
+    Cert(names: [], mode: "auto", dns: Dns(
+        provider: d.text("provider", ""),
+        token: d.text("token", ""),
+        server: d.text("server", ""),
+        key: d.text("key", ""),
+        secret: d.text("secret", ""),
+        algorithm: d.text("algorithm", "hmac-sha256"),
+    ))
 
 ## The site that answers `host` on this port: an exact name, then the
 ## longest wildcard, then the site for any host; -1 when none does.

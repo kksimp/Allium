@@ -168,7 +168,10 @@ fn attempt_one(
     s List[config.Setting],
     v route.Vars,
 ) msg.Reply ! Failed
-    conn := connect(pool, b, g.opts)?
+    # With `proxy_protocol on` every connection starts with the client's
+    # addresses (PROXY protocol v1), so it serves that client only.
+    pp := bool_opt(g.opts, "proxy_protocol", false)
+    conn := if pp then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
     # A model may think for minutes before its reply head: on a route with
@@ -184,7 +187,9 @@ fn attempt_one(
         upstream_target(req, g.opts, b),
         up_headers(req, g, b, v),
     )
-    out := if req.body.len() > 0 then head + req.body else head
+    mut out := if req.body.len() > 0 then head + req.body else head
+    if pp
+        out = proxy_header(req).to_bytes() + out
     conn.write_bytes(out) else err
         end(pool, b)
         conn.close()
@@ -210,7 +215,7 @@ fn attempt_one(
             continue
         r.headers.push(hd)
     edit_headers(mut r.headers, g.opts, "header_down", v)
-    reuse := rh.keep_alive
+    reuse := rh.keep_alive and not pp
     match rh.framing
         http1.Framing.NoBody =>
             r.length = 0
@@ -290,6 +295,27 @@ pub fn load_number(v str) int?
     if x < 0.0
         return 0
     (x * 1000.0).to_int()
+
+## The PROXY protocol v1 line for `req`'s connection: the client's
+## address and Allium's, as HAProxy's spec (section 2.1) writes them.
+pub fn proxy_header(req msg.Request) str
+    src := split_addr(req.peer)
+    dst := split_addr(req.local)
+    if src.0 == "" or dst.0 == ""
+        return "PROXY UNKNOWN\r\n"
+    fam := if src.0.contains(":") then "TCP6" else "TCP4"
+    if (dst.0.contains(":")) != (fam == "TCP6")
+        return "PROXY UNKNOWN\r\n"
+    "PROXY {fam} {src.0} {dst.0} {src.1} {dst.1}\r\n"
+
+## `host:port` or `[v6]:port` as (host, port); ("", "") when it is neither.
+fn split_addr(a str)(str, str)
+    i := a.rfind(":") else return ("", "")
+    host := a.slice(0, i).replace("[", "").replace("]", "")
+    port := a.slice(i + 1, a.len())
+    if host == "" or port.to_int() == none
+        return ("", "")
+    (host, port)
 
 ## Reads the backend's reply head, passing over interim `1xx` replies
 ## other than `101` (RFC 9110 15.2). A `101` is an error unless the client
@@ -454,6 +480,10 @@ fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
                 got.push(c)
     if got.len() > 0
         return got[0]
+    dial_backend(b, opts)
+
+## A new connection to `b`, never one from the pool.
+fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
     t := b.target
     if t.scheme == "unix"
         return failed(502, "unix sockets are not supported yet", true)
@@ -606,3 +636,14 @@ pub fn dur_opt(opts List[config.Setting], name str, fallback int) int
 pub fn bool_opt(opts List[config.Setting], name str, fallback bool) bool
     st := config.find(opts, name) else return fallback
     st.on("bool", fallback)
+
+@test fn proxy_protocol_lines()
+    mut r := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    r.peer = "203.0.113.9:51000"
+    r.local = "10.0.0.1:443"
+    assert_eq(proxy_header(r), "PROXY TCP4 203.0.113.9 10.0.0.1 51000 443\r\n")
+    r.peer = "[2001:db8::1]:51000"
+    r.local = "[2001:db8::2]:443"
+    assert_eq(proxy_header(r), "PROXY TCP6 2001:db8::1 2001:db8::2 51000 443\r\n")
+    r.local = "10.0.0.1:443"
+    assert_eq(proxy_header(r), "PROXY UNKNOWN\r\n")

@@ -3,7 +3,8 @@
 `proxy` sends a request to one of a group of backends and passes the reply
 back to the client. This page describes what the proxy does today: picking a
 backend, retries, health checks, connection reuse and the headers it sends,
-then WebSocket, LLM backends, the MCP gateway and FastCGI.
+then WebSocket, LLM backends, the MCP gateway, the PROXY protocol, stream
+blocks and FastCGI.
 Settings are listed in [config.md](config.md#settings); serving in general is
 in [serving.md](serving.md).
 
@@ -140,6 +141,47 @@ the tokens its replies report, in every common provider's format. `mcp`
 proxies Model Context Protocol servers, with tool allow and deny lists and
 sessions kept on their server. All of it is described in [ai.md](ai.md).
 
+## PROXY protocol
+
+`proxy_protocol on` in a `proxy` block (or its upstream) starts every
+backend connection with a PROXY protocol v1 line (`PROXY TCP4 CLIENT ALLIUM
+CLIENT_PORT ALLIUM_PORT`), so a backend that reads it, such as HAProxy, a
+mail server or another proxy, sees the client's address without trusting a
+header. Such a connection carries that one client's requests, so it is
+never put back in the pool. Allium's own address is the `bind` address and
+the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
+local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
+Stream blocks can also read it from their clients (below).
+
+## Stream blocks (TCP)
+
+```
+stream :6432
+    tls /etc/ssl/db.pem /etc/ssl/db.key
+    allow 10.0.0.0/8
+    max_connections 500
+    idle_timeout 10m
+    proxy -> db1:5432, db2:5432
+        balance least-conn
+```
+
+A `stream` block proxies TCP connections, the way nginx's `stream` module
+does: each connection is joined, byte for byte, to a connection to one
+backend of its `proxy` line, picked by the balancing policy, with the next
+backend tried when a connect fails. `tls CERT KEY` terminates TLS on the
+way in (with `client_ca` in a `tls` block, clients must present
+certificates). `allow` and `deny` close connections from other addresses,
+`max_connections` closes connections over the limit, and `idle_timeout`
+(10 minutes by default) closes a connection with no traffic either way.
+
+`proxy_protocol on` in the stream block reads a PROXY protocol header (v1
+or v2) from each client, as sent by a load balancer in front, and uses its
+address for `allow`, `deny` and balancing; in the `proxy` block it sends one
+to the backend. A stream with `tls` can't read one yet, since the TLS
+handshake happens first. A stream listens on all addresses (or the `bind`
+address) unless its address names a host. Changing stream blocks needs a
+restart; a reload that changes them is refused.
+
 ## FastCGI (PHP-FPM)
 
 ```
@@ -182,8 +224,9 @@ Lines the server writes to its error stream go to Allium's standard error.
 
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `tls_verify`,
-`proxy_protocol`, and backends with a scheme other than `http` or `https`
+`allium run` refuses these with the line that uses them: `tls_verify` (it
+waits on TLS client options in AIL,
+[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http` or `https`
 (`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set

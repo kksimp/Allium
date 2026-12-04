@@ -66,6 +66,7 @@ pub fn value_of(name str, v Vars) str?
         "request_id" => v.request_id
         "root" => v.root
         "tls_version" => r.tls_version
+        "tls_client_name" => r.client_name
         _ =>
             if n := name.to_int()
                 if n >= 1 and n <= 9

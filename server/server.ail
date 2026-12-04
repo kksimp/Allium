@@ -48,6 +48,10 @@ struct Live
     ## knowledge) is answered beside HTTP/1.1.
     h2c List[bool]
     header_ms int
+    ## The address listeners open on (`bind`).
+    bind str
+    ## The stream blocks, as JSON: a reload may not change them.
+    streams str
 
 ## How many tasks wait in `accept` on each listener, so a slow TLS
 ## handshake (which runs inside `accept`) does not hold up the others.
@@ -104,6 +108,9 @@ pub BUILT := {
     "mcp",
     "allow_tools",
     "deny_tools",
+    "dns",
+    "client_ca",
+    "proxy_protocol",
     "bind",
     "fastcgi",
     "param",
@@ -152,6 +159,7 @@ pub fn not_built(c config.Config) List[str]
     for s in c.sites
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
+        wild_needs_dns(s, mut out)
     for u in c.upstreams
         unbuilt(u.settings, mut out)
         for sv in u.servers
@@ -161,8 +169,29 @@ pub fn not_built(c config.Config) List[str]
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
-        out.push("{st.at.file}:{st.at.line}:{st.at.col}: stream blocks are not built yet (milestone M4)")
+        # `max_connections` is built for streams only, not yet globally.
+        unbuilt(st.settings.filter(|x| x.name != "max_connections"), mut out)
+        if not stream_tls_ok(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
+        if stream_has_tls(st) and reads_proxy_header(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
+        if config.find(st.settings, "proxy") == none
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream needs a `proxy -> TARGET` line")
     out
+
+## A wildcard site with an automatic certificate needs a DNS provider:
+## only DNS-01 can prove a wildcard name.
+fn wild_needs_dns(s config.Site, mut out List[str])
+    t := s.setting("tls")
+    if tt := t
+        if tt.has("cert") or tt.text("mode", "") == "internal" or tt.text("mode", "") == "off"
+            return
+        if config.find(tt.children, "cert") != none or config.find(tt.children, "dns") != none
+            return
+    for a in s.addresses
+        if a.https and a.host.starts_with("*.")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: {a.host} needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`")
+            return
 
 fn unbuilt_routes(rs List[config.Route], mut out List[str])
     for r in rs
@@ -220,7 +249,14 @@ fn live_of(c config.Config, plan route.Plan) Live
         idle_ms: ms_of(g, "idle_timeout", 75000),
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
+        bind: bind_host(c),
+        streams: [st.to_json().to_text() for st in c.streams].join("\n"),
     )
+
+## The `bind` address, or every IPv4 address.
+fn bind_host(c config.Config) str
+    b := c.setting("bind") else return "0.0.0.0"
+    b.text("host", "0.0.0.0")
 
 fn ms_of(g List[config.Setting], name str, fallback int) int
     st := config.find(g, name) else return fallback
@@ -264,8 +300,19 @@ fn serve(c config.Config, plan route.Plan, path str) int
                 o.l.close()
             return 1
         opened.push(Open(l: l, index: i))
+    streams := open_streams(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
+    with sh.late as mut late
+        for s in streams
+            late.push(s.l)
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
+    for s in streams
+        for _ in 0..ACCEPTORS
+            g.add(spawn stream_accept_loop(s, sh))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -284,8 +331,13 @@ fn serve(c config.Config, plan route.Plan, path str) int
             waiting,
             sh,
         ))
-    ports := [o.l.addr() for o in opened].join(", ")
-    io.eprint("allium: serving {path} on {ports}")
+    mut addrs := [o.l.addr() for o in opened]
+    addrs.extend([s.l.addr() for s in streams])
+    ports := addrs.join(", ")
+    if ports == ""
+        io.eprint("allium: serving {path}; no port is open until its certificate arrives")
+    else
+        io.eprint("allium: serving {path} on {ports}")
     while true
         sig := signals.recv() else break
         if sig == "HUP"
@@ -332,8 +384,16 @@ fn reload(path str, sh Shared, started route.Plan)
     if want != have
         io.eprint("allium: reload refused: the listening ports changed; restart Allium to change them")
         return
+    want_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in plan.ports].sorted()
+    have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
+    if want_ca != have_ca
+        io.eprint("allium: reload refused: client_ca changed; restart Allium to change it")
+        return
     old := sh.live.get()
     mut nl := live_of(c, plan)
+    if nl.streams != old.streams
+        io.eprint("allium: reload refused: stream blocks changed; restart Allium to change them")
+        return
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         stats: old.pool.stats,
@@ -356,8 +416,7 @@ fn spawn_check(pool proxy.Pool, chk proxy.Check)
 ## Opens the listener for one port: plain, or TLS with every certificate
 ## its sites have.
 fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener ! str
-    host := if b := c.setting("bind") then b.text("host", "0.0.0.0") else "0.0.0.0"
-    addr := "{host}:{port.port}"
+    addr := "{bind_host(c)}:{port.port}"
     if not port.tls
         l := net.listen(addr) else err
             return "can't listen on {addr}: {err}"
@@ -371,6 +430,11 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
     if wants_tls12(c)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
+    if port.client_ca != ""
+        roots := fs.read_text(port.client_ca) else err
+            return "can't read the client CA {port.client_ca}: {err.kind}"
+        l.verify_clients(roots, not port.client_optional) else err
+            return "port {port.port}: client_ca {port.client_ca}: {err}"
     l
 
 ## Whether TLS port `port` has only automatic certificates and none of
@@ -428,7 +492,7 @@ fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
             out.push(net.TlsCert(cert: cert, key: key))
         else
             for a in auto
-                if a.names == c.names
+                if a.names == auto_names(c)
                     if got := a.load()
                         out.push(got)
     out
@@ -482,6 +546,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     rd.read_ms = live.header_ms
     peer := conn.peer()
     tls_ver := conn.tls_version()
+    client := if tls_ver == "" then "" else conn.client_name()
     while not sh.stopping.load()
         got := rd.next_head(live.limits) else err
             refuse(conn, err, sh, live, peer, index)
@@ -505,6 +570,8 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.tls = port.tls
         req.port = port.port
         req.tls_version = tls_ver
+        req.client_name = client
+        req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
@@ -597,10 +664,18 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
 fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     peer := conn.peer()
     tls_ver := conn.tls_version()
-    http2.serve_streams_after(conn, early, |s| h2_stream(s, index, sh, peer, tls_ver)) else err
+    client := if tls_ver == "" then "" else conn.client_name()
+    http2.serve_streams_after(conn, early, |s| h2_stream(
+        s,
+        index,
+        sh,
+        peer,
+        tls_ver,
+        client,
+    )) else err
         return
 
-fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
+fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str)
     live := sh.live.get()
     port := live.plan.ports[index]
     ctx := Ctx(
@@ -647,6 +722,8 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
         tls: port.tls,
         port: port.port,
         tls_version: tls_ver,
+        client_name: client,
+        local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
     t := target_of(ctx, req)

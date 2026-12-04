@@ -150,7 +150,12 @@ fn all_specs() List[Spec]
         s("client_ca", "X", ["path [optional]"], "Require (or with optional, request) client certificates signed by this CA."),
         s("ocsp", "X", ["bool"], "Staple OCSP responses (on by default)."),
         s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
-        s("dns", "X", ["provider:any [token:any]"], "Solve ACME DNS-01 challenges through this DNS provider."),
+        s(
+            "dns",
+            "X",
+            ["provider:cloudflare token:any", "provider:rfc2136 server:any [key str] [secret str] [algorithm str]"],
+            "Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider.",
+        ),
         # files blocks.
         s("browse", "F", ["bool"], "List directories that have no index file."),
         s("hide", "F", ["patterns:any..."], "Never serve files matching these patterns."),

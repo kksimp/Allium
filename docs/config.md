@@ -238,6 +238,7 @@ header_up X-Real-IP {remote_ip}
 | `{scheme}`, `{method}`, `{protocol}` | `http` or `https`; the method; `HTTP/1.1`, `HTTP/2` or `HTTP/3` |
 | `{remote_ip}`, `{remote_port}`, `{remote_user}` | the client's address, port and authenticated user |
 | `{server_port}` | the port the request arrived on |
+| `{tls_client_name}` | the common name of the client's certificate, on a port with `client_ca` |
 | `{forwarded_for}` | the client's `X-Forwarded-For` with its address added |
 | `{request_id}` | a unique ID for the request |
 | `{header.NAME}`, `{cookie.NAME}`, `{arg.NAME}` | a request header, cookie or query parameter |
@@ -502,7 +503,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
 | `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
-| `dns` | `dns PROVIDER [TOKEN]` | a tls block | Solve ACME DNS-01 challenges through this DNS provider. |
+| `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 
 ### files blocks
 

@@ -29,12 +29,17 @@ pub struct Request
     pub body bytes = b""
     ## The client's address and port, `ip:port`.
     pub peer str = ""
+    ## Allium's own address on the connection, `ip:port`.
+    pub local str = ""
     ## Whether the connection is TLS.
     pub tls bool = false
     ## The port the request arrived on.
     pub port int = 0
     ## The TLS version (`1.3`, `1.2`) or "".
     pub tls_version str = ""
+    ## The common name of the client certificate, when the port asks for
+    ## one (`client_ca`) and the client sent one.
+    pub client_name str = ""
     ## When the request's head was complete, from `time.mono_ns()`.
     pub start_ns int = 0
     ## The user `auth` let in, or "".

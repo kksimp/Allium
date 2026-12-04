@@ -34,10 +34,10 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Area | Built | Not built yet |
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`) | `tls internal`, on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi` | `stream` blocks, unix socket backends |
-| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
+| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk |
 | Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port) | the admin API, metrics, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -327,6 +327,17 @@ certificate for the name the client asks for (SNI); ECDSA and RSA
 certificates for the same names serve clients of both kinds. TLS 1.3 is
 always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
 `protocols tls1.2, tls1.3` in a `tls` block. Sessions resume from tickets.
+
+`client_ca FILE` in a `tls` block asks clients for a certificate signed by
+one of the CAs in `FILE` (PEM), and refuses the handshake without one;
+`client_ca FILE optional` lets clients without a certificate in, but still
+refuses a bad one. `{tls_client_name}` is the common name of the
+certificate, for headers sent to a backend or for logs. The certificate is
+asked for when the connection opens, before the name of the site is known,
+so `client_ca` applies to a whole port: every site on that port must ask the
+same, and `allium run` refuses a file where they differ. Such a port gives
+no session tickets, so each connection presents its certificate. Changing
+`client_ca` needs a restart.
 
 HTTP/2 is offered over TLS through ALPN, and clients that don't ask for it get
 HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.

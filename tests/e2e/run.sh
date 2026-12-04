@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -43,6 +43,15 @@ head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost,DNS:other.test 2>/dev/null
+
+# A client CA and one client certificate it signed, for client_ca.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -subj /CN=test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/client.key" -out "$work/client.csr" -subj /CN=tester 2>/dev/null
+printf 'extendedKeyUsage=clientAuth\n' > "$work/client.ext"
+openssl x509 -req -in "$work/client.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
+    -out "$work/client.pem" -days 2 -extfile "$work/client.ext" 2>/dev/null
 
 cat > "$work/allium.conf" <<CONF
 global
@@ -94,6 +103,10 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1
             strip_prefix /one
             header_up X-From allium
+    /pp/*
+        proxy -> 127.0.0.1:$b1
+            proxy_protocol on
+            strip_prefix /pp
     /old
         redirect -> /new 302
     /teapot
@@ -130,6 +143,29 @@ chain tiny_limit
     /nows
         proxy -> 127.0.0.1:$b1
             websocket off
+
+stream :$st1
+    proxy -> 127.0.0.1:$b1
+
+stream :$st2
+    proxy_protocol on
+    proxy -> 127.0.0.1:$b1
+        proxy_protocol on
+
+stream :$st3
+    tls $work/cert.pem $work/key.pem
+    proxy -> 127.0.0.1:$b1
+
+stream :$st4
+    deny 127.0.0.0/8
+    proxy -> 127.0.0.1:$b1
+
+localhost:$mtls
+    tls
+        cert $work/cert.pem
+        key $work/key.pem
+        client_ca $work/ca.pem
+    respond 200 "hi {tls_client_name}"
 
 :$php
     root $work/php
@@ -347,6 +383,23 @@ expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
 expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
+
+# PROXY protocol to the backend: the client's address and Allium's.
+expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
+
+# Stream blocks: TCP proxying, TLS termination, PROXY protocol both ways.
+expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; timeout 5 cat <&3 | tail -n 1)"
+expect "stream proxy protocol" "$(echo "$got" | cut -d' ' -f1-3,5)" "PROXY TCP4 198.51.100.7 40000"
+expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
+
+# Client certificates (client_ca).
+M="https://localhost:$mtls/"
+expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$work/client.pem" --key "$work/client.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "hi tester"
+expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
+expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"

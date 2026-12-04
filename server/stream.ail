@@ -1,0 +1,200 @@
+## Stream blocks (spec 3.3): TCP proxying, the way nginx's `stream` module
+## does it. Each connection to a stream address is joined, byte for byte, to
+## a connection to one backend of the block's `proxy` line, optionally
+## terminating TLS on the way in, reading the client's address from a PROXY
+## protocol header, and sending one to the backend.
+##
+##     stream :6432
+##         tls /etc/ssl/db.pem /etc/ssl/db.key
+##         proxy_protocol on
+##         allow 10.0.0.0/8
+##         max_connections 500
+##         idle_timeout 10m
+##         proxy -> db1:5432, db2:5432
+##             balance least-conn
+##             proxy_protocol on
+use config
+use msg
+use proxy
+
+## A connection idle this long either way is closed (nginx's
+## `proxy_timeout` default).
+STREAM_IDLE_MS := 600000
+
+## How long a client has to send its PROXY protocol header.
+PROXY_HEADER_MS := 5000
+
+## A PROXY header is at most this long (v1: 107 bytes; v2 with addresses
+## and some TLVs).
+PROXY_HEADER_MAX := 1024
+
+## One open stream listener.
+struct StreamListen
+    l net.Listener
+    st config.Stream
+    port int
+    active Atomic[int]
+
+## Opens every address of every stream block.
+fn open_streams(c config.Config) List[StreamListen] ! str
+    mut out := List[StreamListen]()
+    for st in c.streams
+        for a in st.addresses
+            host := if a.host != "" then a.host else bind_host(c)
+            addr := "{host}:{a.port}"
+            l := stream_listener(st, addr) else err
+                for o in out
+                    o.l.close()
+                return err
+            out.push(StreamListen(l: l, st: st, port: a.port, active: Atomic(0)))
+    out
+
+fn stream_listener(st config.Stream, addr str) net.Listener ! str
+    t := config.find(st.settings, "tls") else return plain_listener(addr)
+    if t.text("mode", "") == "off"
+        return plain_listener(addr)
+    cert, key := stream_cert_files(t)
+    cpem := fs.read_text(cert) else err
+        return "can't read the certificate {cert}: {err.kind}"
+    kpem := fs.read_text(key) else err
+        return "can't read the key {key}: {err.kind}"
+    l := net.listen_tls_certs(addr, [net.TlsCert(cert: cpem, key: kpem)], []) else err
+        return "can't listen with TLS on {addr}: {err}"
+    if ca := config.find(t.children, "client_ca")
+        roots := fs.read_text(ca.text("path", "")) else err
+            return "can't read the client CA {ca.text("path", "")}: {err.kind}"
+        l.verify_clients(roots, not ca.has("optional")) else err
+            return "{addr}: client_ca: {err}"
+    l
+
+fn plain_listener(addr str) net.Listener ! str
+    l := net.listen(addr) else err
+        return "can't listen on {addr}: {err}"
+    l
+
+## The certificate and key files of a stream's `tls` setting.
+fn stream_cert_files(t config.Setting)(str, str)
+    if t.has("cert")
+        return (t.text("cert", ""), t.text("key", ""))
+    c := config.find(t.children, "cert") else return ("", "")
+    k := config.find(t.children, "key") else return (c.text("path", ""), "")
+    (c.text("path", ""), k.text("path", ""))
+
+## Whether a stream's `tls` setting is one this build serves: off, or
+## certificate files.
+fn stream_tls_ok(st config.Stream) bool
+    t := config.find(st.settings, "tls") else return true
+    if t.text("mode", "") == "off"
+        return true
+    cert, key := stream_cert_files(t)
+    cert != "" and key != ""
+
+## Whether a stream terminates TLS.
+fn stream_has_tls(st config.Stream) bool
+    t := config.find(st.settings, "tls") else return false
+    t.text("mode", "") != "off"
+
+## Whether a stream reads a PROXY protocol header from its clients.
+fn reads_proxy_header(st config.Stream) bool
+    pp := config.find(st.settings, "proxy_protocol") else return false
+    pp.on("bool", false)
+
+## Accepts stream connections until the listener closes.
+fn stream_accept_loop(s StreamListen, sh Shared)
+    g := TaskGroup()
+    while true
+        conn := s.l.accept() else err
+            if sh.stopping.load() or err.kind == net.NetKind.Closed
+                break
+            continue
+        g.add(spawn stream_conn(conn, s, sh))
+    g.wait_all() else return
+
+## Joins one client connection to a backend.
+fn stream_conn(conn net.Conn, s StreamListen, sh Shared)
+    live := sh.live.get()
+    settings := s.st.settings
+    mut req := msg.Request(
+        method: "",
+        target: "",
+        path: "",
+        query: "",
+        version: "",
+        peer: conn.peer(),
+        local: "{live.bind}:{s.port}",
+        port: s.port,
+    )
+    mut early := b""
+    if reads_proxy_header(s.st)
+        got := client_proxy_header(conn) else err
+            io.eprint("allium: stream :{s.port}: {req.peer}: {err}")
+            conn.close()
+            return
+        if got.0 != ""
+            req.peer = got.0
+        early = got.1
+    if not allowed(settings, req)
+        conn.close()
+        return
+    limit := if m := config.find(settings, "max_connections") then m.int("int", 0) else 0
+    n := s.active.add(1) + 1
+    if limit > 0 and n > limit
+        s.active.add(-1)
+        conn.close()
+        return
+    h := config.find(settings, "proxy") else
+        s.active.add(-1)
+        conn.close()
+        return
+    got := proxy.stream_connect(live.pool, h, req) else err
+        io.eprint("allium: stream :{s.port}: {req.peer}: {err}")
+        s.active.add(-1)
+        conn.close()
+        return
+    backend, b := got
+    idle := if it := config.find(settings, "idle_timeout") then it.duration(
+        "duration",
+        STREAM_IDLE_MS,
+    ) else STREAM_IDLE_MS
+    pool := live.pool
+    sh.inflight.add(1)
+    _ := run_tunnel(conn, early, msg.Tunnel(
+        conn: backend,
+        early: b"",
+        idle_ms: idle,
+        done: || proxy.stream_done(pool, b),
+    ))
+    sh.inflight.add(-1)
+    s.active.add(-1)
+    conn.close()
+
+## Reads a PROXY protocol header from a new client connection: the address
+## it names and the bytes that followed it.
+fn client_proxy_header(conn net.Conn)(str, bytes) ! str
+    conn.set_timeout(PROXY_HEADER_MS)
+    mut buf := List[u8]()
+    while true
+        got := conn.read_bytes(PROXY_HEADER_MAX) else err
+            return "reading the PROXY header: {err}"
+        if got.len() == 0
+            return "closed before the PROXY header"
+        buf.push_bytes(got)
+        have := bytes.from_list(buf)
+        if header_complete(have)
+            r := proxy.read_proxy_header(have)?
+            conn.set_timeout(30000)
+            return r
+        if buf.len() >= PROXY_HEADER_MAX
+            return "PROXY header too long"
+    return "unreachable"
+
+## Whether `b` holds a whole PROXY header (or enough to tell it is not one).
+fn header_complete(b bytes) bool
+    sig := b"\r\n\r\n\0\r\nQUIT\n"
+    if b.len() >= 12 and b[0..12] == sig
+        if b.len() < 16
+            return false
+        return b.len() >= 16 + ((b[14].to_int() << 8) | b[15].to_int())
+    if b.len() < 12 and sig.starts_with(b)
+        return false
+    b.find(b"\r\n") != none or b.len() >= 108
