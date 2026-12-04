@@ -70,8 +70,8 @@
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
-| `balance` | `balance round-robin\|least-conn\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
-| `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend, or with tcp only connect. |
+| `balance` | `balance round-robin\|least-conn\|least-time\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
+| `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS] [service VALUE]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend, with tcp only connect, or with grpc ask the gRPC health service. |
 | `mirror` | `mirror -> TARGET [percent NUMBER]` | a proxy block | Also send a copy of each request (or this percent of them) to this backend; its reply is ignored. |
 | `breaker` | `breaker PERCENT [window DURATION] [min NUMBER] [open DURATION]` | a proxy block, an upstream block, a fastcgi, scgi or uwsgi block | Answer 503 for a while, without asking a backend, once this percent of recent requests failed. |
 | `retry_budget` | `retry_budget PERCENT [min NUMBER]` | a proxy block, an upstream block, a fastcgi, scgi or uwsgi block | Let retries add at most this percent to recent requests, plus min a second. |

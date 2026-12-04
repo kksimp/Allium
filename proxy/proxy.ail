@@ -61,6 +61,9 @@ pub struct Stat
     ## When the backend came back up (Unix ms; 0 if never down), for
     ## `slow_start`.
     pub up_since int = 0
+    ## The moving average of its time to a reply head, in microseconds
+    ## (0 before its first answer), for `least-time`.
+    pub time_us int = 0
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -151,17 +154,19 @@ pub fn forward(
 ) msg.Reply
     g := group_of(pool, h)
     if g.backends.len() == 0
-        return msg.error_page(502)
+        return proxy_error(req, 502)
     left := circuit_open(pool, g)
     if left > 0
-        return circuit_reply(left)
+        mut r := proxy_error(req, 503)
+        r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
+        return r
     mirror_out(pool, g.opts, req)
     # HTTP/2 backends take a streamed body whole: read it once, here, so
     # any backend of the group may be tried with it.
     mut sent := req
     if has_upload(req) and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc")
         sent = whole_body(req) else err
-            return msg.error_page(err.status)
+            return proxy_error(req, err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
@@ -170,6 +175,7 @@ pub fn forward(
             break
         b := choose(pool, g, sent, tried) else break
         tried.push(b.key)
+        began := time.mono_ns()
         r := attempt_one(pool, g, b, sent, s, v) else err
             # A streamed body the client broke off, or sent over the limit,
             # is the client's failure, not the backend's.
@@ -182,10 +188,11 @@ pub fn forward(
                 break
             continue
         note_success(pool, b)
+        note_time(pool, b, (time.mono_ns() - began) / 1000)
         note_outcome(pool, g, r.status >= 500)
         return sticky_reply(g.opts, b, sent, r)
     note_outcome(pool, g, true)
-    msg.error_page(last)
+    proxy_error(req, last)
 
 ## Why a backend attempt failed, and whether another backend may be tried
 ## (only when nothing of the request reached this one).

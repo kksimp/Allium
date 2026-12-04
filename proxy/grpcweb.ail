@@ -145,6 +145,30 @@ fn web_done(st ref WebBody, ok bool)
     done := st.src.done
     done(ok)
 
+## The reply for a proxy failure (`status` 502, 503, 504, ...): the usual
+## error page, or for a gRPC or gRPC-Web call a Trailers-Only gRPC answer
+## that its client can read, with the code gRPC maps the status to
+## (UNAVAILABLE for 502, 503 and 504).
+fn proxy_error(req msg.Request, status int) msg.Reply
+    ct := (req.header("content-type") else "").to_lower()
+    if not ct.starts_with("application/grpc")
+        return msg.error_page(status)
+    code := match status
+        400 => 13
+        401 => 16
+        403 => 7
+        404 => 12
+        413 => 8
+        429 | 502 | 503 | 504 => 14
+        _ => 2
+    mut r := msg.data(200, ct.split(";")[0].trim(), b"")
+    r.headers.push(msg.Header(name: "grpc-status", value: "{code}"))
+    r.headers.push(msg.Header(
+        name: "grpc-message",
+        value: "{status} {msg.status_text(status)}".replace(" ", "%20"),
+    ))
+    r
+
 @test fn grpc_web_frames()
     w := web_call(msg.Request(
         method: "POST",
@@ -159,3 +183,21 @@ fn web_done(st ref WebBody, ok bool)
     f := trailer_frame([msg.Header(name: "grpc-status", value: "0")])
     assert_eq(f, b"\x80\x00\x00\x00\x10grpc-status: 0\r\n")
     assert_eq(web_unbase64("AAAAAA==AA==") else b"x", b"\x00\x00\x00\x00\x00")
+
+@test fn grpc_errors()
+    req := msg.Request(
+        method: "POST",
+        target: "/a.B/C",
+        path: "/a.B/C",
+        query: "",
+        version: "HTTP/2",
+        headers: [msg.Header(name: "content-type", value: "application/grpc")],
+    )
+    r := proxy_error(req, 502)
+    assert_eq(r.status, 200)
+    assert_eq(r.header("grpc-status") else "", "14")
+    plain := proxy_error(
+        msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1"),
+        502,
+    )
+    assert_eq(plain.status, 502)

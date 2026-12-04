@@ -45,7 +45,7 @@ A `use NAME` line is replaced, where it stands, by the settings of chain
 if it were written in place.
 
 The settings in the "not built" column, and global settings such as
-`workers`, stop `allium run` with the message above.
+`http3` and `error_log`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -688,3 +688,9 @@ lets tasks wait on the network without holding a thread is
 [kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224); until it lands,
 Allium is not suitable for many concurrent clients, and the benchmark rows
 that need them cannot pass.
+
+`workers` in the global block sets the size of that pool: a number from 1
+to 64, or `auto` for every core the machine has (slower efficiency cores
+included). Without it the pool is the cores the process may use (the fast
+ones, on a Mac). A reload applies a new value. While tasks still hold a
+thread when they wait, a larger pool serves more connections at once.

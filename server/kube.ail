@@ -33,13 +33,22 @@ fn kube_value(base str) str ! Fail
         return Fail(msg: "kubernetes at {base} answered {got.status}")
     doc := parse_json(got.body) else return Fail(msg: "kubernetes at {base} did not answer JSON")
     items := doc.arr("items") else return Fail(msg: "kubernetes at {base} did not answer an IngressList")
-    kube_config(items)
+    gw := gateway_routes(base)?
+    kube_text(ingress_list(items).concat(gw.paths), gw.upstreams)
 
 ## The configuration text for Ingress `items`.
 fn kube_config(items List[Json]) str
+    kube_text(ingress_list(items), [])
+
+## The paths of every Ingress in `items` that Allium serves.
+fn ingress_list(items List[Json]) List[KubePath]
     mut paths := List[KubePath]()
     for ing in items
         paths.extend(ingress_paths(ing))
+    paths
+
+## The configuration text for `paths`, after the `upstreams` blocks.
+fn kube_text(paths List[KubePath], upstreams List[str]) str
     mut hosts := List[str]()
     mut routes := Map[str, Map[str, List[str]]]()
     for p in paths
@@ -52,7 +61,7 @@ fn kube_config(items List[Json]) str
             ts.push(p.target)
         by[p.path] = ts
         routes[p.host] = by
-    mut out := List[str]()
+    mut out := upstreams
     for h in hosts
         out.push(h)
         by := routes[h]

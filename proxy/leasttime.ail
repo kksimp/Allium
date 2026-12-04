@@ -1,0 +1,57 @@
+## `balance least-time` (spec 3.3): the backend that answers fastest for
+## the work it already has. Each backend keeps a moving average of how long
+## it takes to send its reply head; a pick weighs that by the requests in
+## flight to it and its weight. A backend with no answers yet is tried
+## first, so a new or recovered one gets measured.
+use config
+
+## How much a new time counts in the average, out of 8 (an exponentially
+## weighted moving average with alpha 1/8, as TCP's smoothed RTT).
+EWMA_NEW := 1
+
+## The live backend whose expected wait is shortest.
+fn least_time(g Group, live List[int], stats Map[str, Stat], now int) int
+    mut best := live[0]
+    mut best_cost := -1.0
+    ramp := ramp_of(g.opts)
+    for i in live
+        b := g.backends[i]
+        s := stats.get(b.key) else Stat()
+        if s.time_us == 0
+            return i
+        cost := s.time_us.to_float() * (s.active + 1).to_float() / weight_now(
+            b,
+            s,
+            now,
+            ramp,
+        ).to_float()
+        if best_cost < 0.0 or cost < best_cost
+            best_cost = cost
+            best = i
+    best
+
+## Records that `b` sent its reply head `us` microseconds after the request.
+fn note_time(pool Pool, b Backend, us int)
+    t := if us < 1 then 1 else us
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        s.time_us = if s.time_us == 0 then t else (s.time_us * (8 - EWMA_NEW) + t * EWMA_NEW) / 8
+        m[b.key] = s
+
+@test fn least_time_prefers_the_faster()
+    g := Group(
+        name: "",
+        backends: [
+            Backend(target: config.Target(host: "a", port: 1), key: "a"),
+            Backend(target: config.Target(host: "b", port: 1), key: "b"),
+        ],
+        opts: [],
+    )
+    mut stats := Map[str, Stat]()
+    stats["a"] = Stat(time_us: 40000, active: 0)
+    stats["b"] = Stat(time_us: 10000, active: 4)
+    assert_eq(least_time(g, [0, 1], stats, 0), 0)
+    stats["b"] = Stat(time_us: 10000, active: 1)
+    assert_eq(least_time(g, [0, 1], stats, 0), 1)
+    stats["a"] = Stat(time_us: 0)
+    assert_eq(least_time(g, [0, 1], stats, 0), 0)

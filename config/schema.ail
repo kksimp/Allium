@@ -133,8 +133,8 @@ fn all_specs() List[Spec]
         blk("crawlers", "SRC", "W", ["default:allow|block|pay"], "What AI crawlers get: allowed, blocked, or HTTP 402."),
         many("use", "SRC", ["chains:name..."], "Apply these middleware chains."),
         # Proxy blocks (and upstreams, which share them).
-        s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
-        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend, or with tcp only connect."),
+        s("balance", "PUM", ["policy:round-robin|least-conn|least-time|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
+        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status] [service str]"], "Active health checks: request this path on each backend, with tcp only connect, or with grpc ask the gRPC health service."),
         many("mirror", "P", ["-> to:target [percent int]"], "Also send a copy of each request (or this percent of them) to this backend; its reply is ignored."),
         s("breaker", "PUA", ["percent:int [window duration] [min int] [open duration]"], "Answer 503 for a while, without asking a backend, once this percent of recent requests failed."),
         s("retry_budget", "PUA", ["percent:int [min int]"], "Let retries add at most this percent to recent requests, plus min a second."),

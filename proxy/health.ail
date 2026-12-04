@@ -17,6 +17,8 @@ pub struct Check
     pub expect int
     ## `health tcp`: a connection that opens is enough.
     pub tcp bool = false
+    ## `health grpc service NAME`: the service asked about ("" for all).
+    pub service str = ""
 
 ## Every check the plan asks for, once per backend.
 pub fn checks_of(plan route.Plan, pool Pool) List[Check]
@@ -59,6 +61,7 @@ fn check_for(b Backend, h config.Setting) Check
         timeout_ms: h.duration("timeout", 5000),
         expect: h.status("expect", 0),
         tcp: h.text("path", "/") == "tcp",
+        service: h.text("service", ""),
     )
 
 ## Runs `c` until the pool is stopped.
@@ -85,6 +88,10 @@ fn probe(c Check) bool
     defer conn.close()
     if c.tcp
         return true
+    if t.scheme == "h2c" or t.scheme == "grpc"
+        return probe_h2(c, conn)
+    if c.path == "grpc"
+        return false
     conn.set_timeout(c.timeout_ms)
     head := http1.request_head("GET", c.path, [
         msg.Header(name: "host", value: t.host),

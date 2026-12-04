@@ -1,0 +1,89 @@
+## Health checks for HTTP/2 backends (spec 3.3: active health checks over
+## HTTP, TCP and gRPC). For an `h2c://` or `grpc://` backend, `health PATH`
+## sends `GET PATH` over HTTP/2, and `health grpc [service NAME]` calls the
+## standard gRPC health service (`grpc.health.v1.Health/Check`), which is
+## good when it answers SERVING.
+use std.net.http2
+
+## The method of the gRPC health service.
+GRPC_HEALTH := "/grpc.health.v1.Health/Check"
+
+## Whether one HTTP/2 health request to the backend of `c` succeeds.
+fn probe_h2(c Check, conn net.Conn) bool
+    conn.set_timeout(c.timeout_ms)
+    t := c.target
+    authority := if t.port > 0 then "{t.host}:{t.port}" else t.host
+    mut up := h2_open(conn) else return false
+    grpc := c.path == "grpc"
+    mut fields := [
+        http2.Field(name: ":method", value: if grpc then "POST" else "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":authority", value: authority),
+        http2.Field(name: ":path", value: if grpc then GRPC_HEALTH else c.path),
+        http2.Field(name: "user-agent", value: "allium-health"),
+    ]
+    mut body := b""
+    if grpc
+        fields.push(http2.Field(name: "content-type", value: "application/grpc"))
+        fields.push(http2.Field(name: "te", value: "trailers"))
+        body = health_request(c.service)
+    up.send(fields, body) else return false
+    status := up.read_head() else return false
+    if not grpc
+        return if c.expect > 0 then status == c.expect else status >= 200 and status < 400
+    if status != 200
+        return false
+    mut reply := List[u8]()
+    while true
+        p := up.next_data() else return false
+        if p.len() == 0
+            break
+        reply.push_bytes(p)
+        if reply.len() > 4096
+            return false
+    # A Trailers-Only answer has its grpc-status among the headers.
+    mut grpc_status := ""
+    for f in up.head.concat(up.trailers)
+        if f.name == "grpc-status"
+            grpc_status = f.value
+    grpc_status == "0" and serving(bytes.from_list(reply))
+
+## A HealthCheckRequest for `service` ("" for the server as a whole), as a
+## gRPC message: no compression, its length, then field 1 as a string.
+fn health_request(service str) bytes
+    name := service.to_bytes()
+    mut msg := List[u8]()
+    if name.len() > 0
+        msg.push(10)
+        msg.push(name.len().to_u8())
+        msg.push_bytes(name)
+    n := msg.len()
+    mut out := [0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), n.to_u8()]
+    out.extend(msg)
+    bytes.from_list(out)
+
+## Whether a HealthCheckResponse message says SERVING (field 1 = 1).
+fn serving(frame bytes) bool
+    if frame.len() < 5 or frame[0].to_int() != 0
+        return false
+    m := frame[5..frame.len()]
+    mut i := 0
+    while i + 1 < m.len()
+        tag := m[i].to_int()
+        if tag == 8
+            return m[i + 1].to_int() == 1
+        # Any other field: a varint (wire type 0) or length-delimited (2).
+        if (tag & 7) == 0
+            i += 2
+        elif (tag & 7) == 2
+            i += 2 + m[i + 1].to_int()
+        else
+            return false
+    false
+
+@test fn grpc_health_messages()
+    assert_eq(health_request(""), b"\x00\x00\x00\x00\x00")
+    assert_eq(health_request("a.B"), b"\x00\x00\x00\x00\x05\x0a\x03a.B")
+    assert(serving(b"\x00\x00\x00\x00\x02\x08\x01"))
+    assert(not serving(b"\x00\x00\x00\x00\x02\x08\x02"))
+    assert(not serving(b"\x00\x00\x00\x00\x00"))

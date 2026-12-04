@@ -57,6 +57,9 @@ pub struct Shared
     ## address (server/perip.ail).
     max_per_ip Atomic[int]
     per_ip List[Mutex[Map[str, int]]]
+    ## The task pool's size when Allium started, for a configuration
+    ## without `workers`.
+    threads0 int
     ## How many configurations the history keeps (`history`).
     keep Atomic[int]
     ## Held while a configuration is being put in force.
@@ -160,6 +163,7 @@ pub BUILT := {
     "client_ca",
     "proxy_protocol",
     "protocol",
+    "workers",
     "stream_requests",
     "metrics",
     "bind",
@@ -398,6 +402,7 @@ fn serve(
         max_conns: Atomic(0),
         max_per_ip: Atomic(0),
         per_ip: new_per_ip(),
+        threads0: task.threads(),
         keep: Atomic(HISTORY),
         control: Channel[str](4),
         base: Mutex(base),
@@ -680,6 +685,16 @@ fn limits_of(c config.Config, sh Shared)
     sh.max_per_ip.store(if m := c.setting("max_connections") then m.int("per_ip", 0) else 0)
     keep := if h := c.setting("history") then h.int("int", HISTORY) else HISTORY
     sh.keep.store(if keep < 1 then 1 else keep)
+    task.set_threads(workers_of(c, sh.threads0))
+
+## The task pool size `workers` asks for: a number, every core (`auto`),
+## or `fallback` without the setting.
+fn workers_of(c config.Config, fallback int) int
+    w := c.setting("workers") else return fallback
+    if w.text("count", "") == "auto"
+        return task.cores_logical()
+    n := w.int("count", fallback)
+    if n < 1 then 1 elif n > 64 then 64 else n
 
 ## A health check for the check runner to start.
 struct CheckJob
@@ -1184,3 +1199,17 @@ fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
         sent += piece.len()
     done(true)
     sent
+
+@test fn workers_setting()
+    four := config.parse("global\n    workers 4\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(four, 8), 4)
+    many := config.parse("global\n    workers 500\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(many, 8), 64)
+    auto := config.parse("global\n    workers auto\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(auto, 8), task.cores_logical())
+    none_set := config.parse(":80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(none_set, 8), 8)

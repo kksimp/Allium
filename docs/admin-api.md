@@ -128,7 +128,7 @@ global
 | `etcd` | etcd's HTTP gateway (v3) | the value at `key` (`POST /v3/kv/range`) |
 | `redis` | `HOST:PORT` or `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]` | the string at `key` (`GET`) |
 | `docker` | the Docker Engine API over HTTP | the labels of the running containers (below) |
-| `kubernetes` | the Kubernetes API over HTTP | the Ingress resources (below) |
+| `kubernetes` | the Kubernetes API over HTTP | the Ingress resources and Gateway API HTTPRoutes (below) |
 
 `key` is `allium/config` unless set. A key that is not set is an empty
 configuration.
@@ -188,6 +188,16 @@ the API server's HTTPS port waits on TLS client options in AIL
 ([kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)). Service
 ports must be numbers, and TLS secrets are not read yet: certificates come
 from ACME.
+
+Gateway API resources (`gateway.networking.k8s.io/v1`) are read too. An
+HTTPRoute attached to a Gateway whose `gatewayClassName` is `allium` is
+served: its `hostnames` (or, without them, its Gateway listeners'
+hostnames) become sites, each rule's `PathPrefix` or `Exact` path match a
+route, and the rule's `backendRefs` an upstream block whose servers carry
+the refs' weights, so a 90/10 canary split works as written. Rules with
+filters, or matches on headers, query parameters or methods, are passed over
+with a message for now. A cluster without the Gateway API installed serves
+its Ingress resources alone.
 
 ### Ports and certificates
 

@@ -754,6 +754,16 @@ PY
     expect "udp refuses tls" "$(printf 'stream :%s\n    protocol udp\n    tls a.pem a.key\n    proxy -> 127.0.0.1:1\n' "$ud" > "$work/udp2.conf"; .build/allium run "$work/udp2.conf" 2>&1 | grep -c 'is for TCP streams')" "1"
 fi
 
+# gRPC health checks, in a second server (its checks run in tasks of their
+# own): a backend whose health service answers SERVING takes calls, and one
+# asked about a service it doesn't serve is marked down.
+gh1=$((base + 27)); gh2=$((base + 28))
+printf 'upstream sick\n    server grpc://127.0.0.1:%s\n    health grpc service no.Such every 1s\n\n:%s\n    http2 on\n    proxy -> grpc://127.0.0.1:%s\n        health grpc service echo.Echo every 1s\n\n:%s\n    http2 on\n    proxy -> sick\n' "$gr" "$gh1" "$gr" "$gh2" > "$work/ghealth.conf"
+.build/allium run "$work/ghealth.conf" 2>>"$work/allium.err" & pids+=($!)
+sleep 2.5
+expect "grpc health serving" "$("$work/grpc" call "127.0.0.1:$gh1" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
+expect "grpc health not serving" "$("$work/grpc" call "127.0.0.1:$gh2" /echo.Echo/Say hi)" "status UNAVAILABLE: 502 Bad Gateway"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

@@ -31,6 +31,7 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
         return g.backends[si]
     i := match policy.0
         "least-conn" => least(g, live, stats, now)
+        "least-time" => least_time(g, live, stats, now)
         "queue-depth" => shortest_queue(g, live, stats)
         "first" => live[0]
         "random" => two_choices(g, live, stats)

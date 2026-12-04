@@ -5,6 +5,7 @@
 ##                            with trailer x-note: said
 ##         /echo.Echo/Count   three messages: "1", "2", "3"
 ##         /echo.Echo/Fail    status NotFound, "no such thing"
+##         /grpc.health.v1.Health/Check   SERVING for "" and echo.Echo
 ##     grpc.ail call ADDR PATH TEXT   calls PATH with TEXT over h2c and
 ##                                    prints each message, then the status
 
@@ -26,6 +27,7 @@ fn serve(addr str) !
     s.handle("/echo.Echo/Say", say)
     s.handle("/echo.Echo/Count", count)
     s.handle("/echo.Echo/Fail", fail_call)
+    s.handle("/grpc.health.v1.Health/Check", health)
     s.serve(addr)?
 
 fn say(c grpc.Call) ! grpc.GrpcError
@@ -37,6 +39,13 @@ fn count(c grpc.Call) ! grpc.GrpcError
     _ := c.recv()?
     for i in 1..4
         c.send("{i}".to_bytes())?
+
+## The standard health service: SERVING for the server ("") and for
+## echo.Echo, NOT_SERVING for anything else.
+fn health(c grpc.Call) ! grpc.GrpcError
+    m := c.recv()? else return grpc.status_error(grpc.Code.InvalidArgument, "no message")
+    name := if m.len() > 2 then m[2..m.len()].text() else ""
+    c.send(if name == "" or name == "echo.Echo" then b"\x08\x01" else b"\x08\x02")?
 
 fn fail_call(c grpc.Call) ! grpc.GrpcError
     _ := c.recv()?

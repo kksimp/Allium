@@ -43,6 +43,7 @@ when every other backend is down.
 |---|---|
 | `round-robin` (default) | Smooth weighted round-robin: with weights 3 and 1, four requests go A, A, B, A |
 | `least-conn` | The backend with the fewest requests in flight, relative to its weight |
+| `least-time` | The backend that should answer soonest: its moving average time to a reply head, times the requests in flight to it plus one, relative to its weight. A backend with no answers yet is tried first |
 | `random` | Two backends at random, then the one with fewer requests in flight |
 | `first` | The first backend that is up, in the order written |
 | `ip-hash` | Chosen by the client's address, so a client keeps its backend |
@@ -111,6 +112,8 @@ backend is down while its replies are not `2xx` or `3xx` (or not `expect`,
 when given), and up again at its first good reply. `health tcp` only opens
 a connection (and closes it): the backend is up while connections succeed.
 This is the check for stream blocks, and for backends with no health path.
+`health grpc` asks a `grpc://` or `h2c://` backend's gRPC health service
+(see [HTTP/2 and gRPC backends](#http2-and-grpc-backends)).
 
 **Slow start:** with `slow_start DURATION`, a backend that comes back up
 (after `fail_timeout`, or at its first good health check) starts with almost
@@ -452,13 +455,21 @@ clients that can't send binary) works the same way. No setting turns it on;
 the content type decides. Pair it with `cors` when the page is on another
 origin, with `expose grpc-status, grpc-message` so the page can read the status.
 
+When Allium itself can't complete a gRPC or gRPC-Web call (no backend is up,
+a connect fails, a breaker is open), it answers the way gRPC clients
+understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
+`grpc-message`, instead of an HTML error page.
+
 - Each request opens its own backend connection; connections are not yet
   pooled or multiplexed.
 - The request body is read whole before it is sent, so a bidirectional
   call whose client waits for a reply before it finishes sending does not
   work yet; unary, server-streaming and client-streaming calls do.
 - `grpcs://` (gRPC over TLS) waits on ALPN in AIL's TLS client.
-- Health checks speak HTTP/1.1; use `health tcp` for these backends.
+- Health checks to these backends speak HTTP/2: `health PATH` sends `GET
+  PATH`, and `health grpc` calls the standard gRPC health service
+  (`grpc.health.v1.Health/Check`), which must answer SERVING;
+  `health grpc service NAME` asks about one service.
 
 ## Not built yet
 
