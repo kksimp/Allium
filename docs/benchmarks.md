@@ -12,7 +12,8 @@ worse.
 The first baseline of the compared tools, measured 2026-12-04 on Evas-PC (Ryzen
 9 5900X, Windows 11, WSL2 Ubuntu 24.04): server on cores 0-3, origin on 4-7,
 load on 8-23, 5 runs of 30 s after a 5 s warm-up, no errors. Medians, best
-first. Allium joins each row as the milestone that builds its feature lands:
+first; the [full summary](../bench/results/2026-12-04-evas-gate-baseline/summary.md)
+has the spread and p99 of each, and the raw output is beside it. Allium joins each row as the milestone that builds its feature lands:
 static files in M2, TLS and HTTP/2 in M3, proxying in M4, caching and
 compression in M5.
 
