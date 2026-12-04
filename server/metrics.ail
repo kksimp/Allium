@@ -179,7 +179,7 @@ fn scrape(conn net.Conn, sh Shared)
     count(m, "example.com", 200, 40.0, 50)
     count(m, "example.com", 404, 0.5, 9)
     pool := proxy.Pool(
-        idle: Mutex(Map[str, List[net.Conn]]()),
+        idle: proxy.new_idle(),
         stats: Mutex(Map[str, proxy.Stat]()),
         stop: Atomic(false),
     )
