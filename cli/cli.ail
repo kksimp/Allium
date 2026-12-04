@@ -40,6 +40,7 @@ pub fn run(words List[str]) int
         "reload" => server.ask_running(config_path(p.opts), "reload")
         "stop" => server.ask_running(config_path(p.opts), "stop")
         "version" => show_version()
+        "service" => service(p.opts)
         "hash-password" => hash_password(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
 
@@ -74,6 +75,14 @@ pub fn commands() List[args.Command]
             args.rest("file", "configuration file (same as --config)"),
         ]),
         args.command("version", "print the Allium version and its AIL commit", []),
+        args.command(
+            "service",
+            "print a systemd unit or launchd property list that runs this Allium",
+            [
+                args.opt("bin", "", "the Allium binary to run (default: this one)", ""),
+                args.rest("kind", "systemd or launchd, then the configuration file"),
+            ],
+        ),
         args.command(
             "hash-password",
             "read a password on standard input and print its hash for an auth basic file",
