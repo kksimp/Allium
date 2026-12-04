@@ -396,7 +396,10 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
             continue
         out.push(h)
     prior := req.header_all("x-forwarded-for").join(", ")
-    xff := if prior == "" then req.remote_ip() else "{prior}, {req.remote_ip()}"
+    # The address this connection came from: the trusted proxy's, when the
+    # client's came from its header (server/realip.ail).
+    hop := if req.direct != "" then msg.ip_of(req.direct) else req.remote_ip()
+    xff := if prior == "" then hop else "{prior}, {hop}"
     out.push(msg.Header(name: "x-forwarded-for", value: xff))
     out.push(msg.Header(name: "x-forwarded-proto", value: req.scheme()))
     if req.host != ""

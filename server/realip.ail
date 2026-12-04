@@ -1,0 +1,71 @@
+## The client's real address behind a load balancer or CDN (spec 3.3; what
+## nginx's realip module does): `trusted_proxies RANGES...` in the global
+## block names the proxies whose word about the client is believed.
+##
+## A request from a trusted proxy gets its client address from
+## `client_ip_header` (`X-Forwarded-For` by default): its addresses are read
+## from the right, passing over trusted ones, and the first that is not
+## trusted is the client. That address is then the one `allow`, `deny`,
+## `limit`, logs and backends see. A request from anyone else keeps its
+## connection's address, and its own forwarding header is dropped, so a
+## client can't claim another address.
+use config
+use msg
+use route
+
+fn real_client(mut req msg.Request, g List[config.Setting])
+    st := config.find(g, "trusted_proxies") else return
+    words := [config.text_of(v) for v in config.many_of(st.get("from"))]
+    ranges := route.ranges_of(words)
+    name := (config.find(g, "client_ip_header") else st).text("name", "x-forwarded-for").to_lower()
+    direct := route.parse_ip(req.remote_ip()) else return
+    if not route.in_any(ranges, direct)
+        req.headers = [h for h in req.headers if h.name != name]
+        return
+    client := client_from(req.header_all(name), ranges)
+    if client == ""
+        return
+    req.direct = req.peer
+    port := req.remote_port()
+    req.peer = if client.contains(":") then "[{client}]:{port}" else "{client}:{port}"
+
+## The client in a forwarding header's addresses, read from the right past
+## the trusted ranges; "" when there is none. An entry that is not an
+## address ends the walk (the address after it, if any, is the client).
+pub fn client_from(values List[str], ranges List[route.Cidr]) str
+    mut items := List[str]()
+    for v in values
+        for part in v.split(",")
+            t := part.trim()
+            if t != ""
+                items.push(t)
+    mut found := ""
+    mut i := items.len() - 1
+    while i >= 0
+        a := bare_ip(items[i])
+        ip := route.parse_ip(a) else break
+        found = a
+        if not route.in_any(ranges, ip)
+            break
+        i -= 1
+    found
+
+## An address without a port or brackets: `[2001:db8::1]:443` or
+## `203.0.113.9:5000` or `203.0.113.9`.
+fn bare_ip(s str) str
+    if s.starts_with("[")
+        end := s.find("]") else return s
+        return s.slice(1, end)
+    if s.count(":") == 1
+        return s.slice(0, s.find(":") else s.len())
+    s
+
+@test fn finds_the_client()
+    lb := route.ranges_of(["10.0.0.0/8", "private"])
+    assert_eq(client_from(["203.0.113.9, 10.0.0.2"], lb), "203.0.113.9")
+    assert_eq(client_from(["198.51.100.1, 203.0.113.9", "10.0.0.2"], lb), "203.0.113.9")
+    assert_eq(client_from(["10.0.0.3, 10.0.0.2"], lb), "10.0.0.3")
+    assert_eq(client_from(["junk, 203.0.113.9:4711"], lb), "203.0.113.9")
+    assert_eq(client_from(["203.0.113.9, junk"], lb), "")
+    assert_eq(client_from(["[2001:db8::7]:443"], lb), "2001:db8::7")
+    assert_eq(client_from(List[str](), lb), "")

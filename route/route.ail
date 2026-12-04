@@ -182,8 +182,7 @@ pub fn holds(c config.Cond, req msg.Request) bool
         _ => false
 
 fn cidr_has(text str, ip List[u8]) bool
-    r := parse_cidr(text) else return false
-    r.contains(ip)
+    in_any(ranges_of([text]), ip)
 
 fn protocol_is(req msg.Request, p str) bool
     match p

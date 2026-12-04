@@ -154,6 +154,8 @@ pub BUILT := {
     "uwsgi",
     "breaker",
     "retry_budget",
+    "trusted_proxies",
+    "client_ip_header",
     "param",
     "split",
     "generation_timeout",
@@ -790,6 +792,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.client_name = client
         req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
+        real_client(mut req, live.plan.global)
         begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
@@ -947,6 +950,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
+    real_client(mut req, live.plan.global)
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     body := s.read_all() else err

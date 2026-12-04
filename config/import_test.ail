@@ -65,3 +65,12 @@ fn reference(name str) str
         r.text,
         "upstream api\n    server 127.0.0.1:3000\n\nhttp://a.example.com\n    proxy -> api\n",
     )
+
+@test fn real_ip_becomes_trusted_proxies() !
+    text := "http \{\n    set_real_ip_from 10.0.0.0/8;\n    set_real_ip_from 192.168.0.0/16;\n    real_ip_header X-Real-IP;\n    real_ip_recursive on;\n    server \{ listen 80; return 204; }\n}\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert(r.text.contains("trusted_proxies 10.0.0.0/8, 192.168.0.0/16"))
+    assert(r.text.contains("client_ip_header X-Real-IP"))
+    assert_eq(r.unmapped.len(), 0)
+    _ := parse_with(r.text, "t.conf", {}) else err
+        unreachable("not valid: {err}\n{r.text}")

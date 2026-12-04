@@ -59,6 +59,7 @@ global
     metrics 127.0.0.1:$mport
     storage $work/data
     admin 127.0.0.1:$aport
+    trusted_proxies 127.0.0.1
     watch on
     tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
@@ -123,6 +124,8 @@ chain tiny_limit
             strip_prefix /pp
     /old
         redirect -> /new 302
+    /whoami
+        respond 200 "{remote_ip}"
     /teapot
         respond 418 "short and stout"
     /chained
@@ -344,6 +347,8 @@ expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"
 # The proxy.
 expect "proxy path" "$(curl_ "$H/api/x?q=1" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/x?q=1"
 expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "127.0.0.1"
+expect "trusted proxy client" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4, 203.0.113.9' "$H/whoami")" "203.0.113.9"
+expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
 expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
 expect "post body" "$(curl_ -d 'hello' "$H/api/p" | sed 's/.*"got":\([0-9]*\).*/\1/')" "5"
 expect "chunked body" "$(curl_ "$H/one/chunked" | wc -l | tr -d ' ')" "3"

@@ -72,6 +72,8 @@ fn all_specs() List[Spec]
     [
         # The global block.
         s("admin", "G", ["at:addr|off [token_file path]"], "Where the admin API listens (off by default); a public address needs a bearer token file."),
+        s("trusted_proxies", "G", ["from:cidr..."], "Believe these proxies (load balancers, CDNs) about the client's address."),
+        s("client_ip_header", "G", ["name:any"], "The header trusted proxies name the client in; X-Forwarded-For by default."),
         s("bind", "G", ["host:any"], "The local address every port listens on; all IPv4 addresses (0.0.0.0) by default."),
         s("email", "GX", ["str"], "The contact address for ACME certificate accounts."),
         s("acme_ca", "GX", ["url"], "The ACME directory URL; Let's Encrypt by default."),

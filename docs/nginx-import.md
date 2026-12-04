@@ -115,6 +115,8 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `server ... weight= max_fails= fail_timeout= backup down` | `server ... weight max_fails backup down`, `fail_timeout` |
 | `health_check` (nginx Plus) | `health PATH every DURATION` |
 | `fastcgi_pass`, `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info` | `fastcgi ->` with `param`, `index`, `split` |
+| `scgi_pass`, `uwsgi_pass` and their `_param` lines | `scgi ->`, `uwsgi ->` with `param` |
+| `set_real_ip_from`, `real_ip_header` | `trusted_proxies`, `client_ip_header` in `global` |
 | `return 301 URL`, `return 200 "text"` | `redirect -> URL 301`, `respond 200 text` |
 | `rewrite re to permanent`, `redirect`, `last`, `break` | `redirect ~ re -> to 301`, `302`, or `rewrite ~ re -> to` |
 | `add_header`, `expires` | `header`, `expires` |

@@ -81,7 +81,7 @@ pub fn kind_name(kind str) str
         "addr" => "an address (such as :8080, 127.0.0.1:2019 or unix:/run/allium.sock)"
         "url" => "a URL"
         "path" => "a path"
-        "cidr" => "an IP address or range (such as 10.0.0.0/8)"
+        "cidr" => "an IP address or range (such as 10.0.0.0/8), all or private"
         "hostname" => "a host name"
         "match" => "a path (such as /api/*) or a pattern (such as ~ \\.php$)"
         _ => kind
@@ -270,7 +270,7 @@ fn read_url(s str) Value ! str
 
 ## An IPv4 or IPv6 address, optionally with `/BITS`, or `all`.
 fn read_cidr(s str) Value ! str
-    if s == "all"
+    if s == "all" or s == "private"
         return Value.Text(s)
     parts := s.split("/")
     if parts.len() > 2

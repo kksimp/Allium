@@ -232,11 +232,8 @@ fn allowed(s List[config.Setting], req msg.Request) bool
     allows.any(|a| in_ranges(a, ip))
 
 fn in_ranges(st config.Setting, ip List[u8]) bool
-    for v in config.many_of(st.get("from"))
-        c := route.parse_cidr(config.text_of(v)) else continue
-        if c.contains(ip)
-            return true
-    false
+    words := [config.text_of(v) for v in config.many_of(st.get("from"))]
+    route.in_any(route.ranges_of(words), ip)
 
 ## `respond STATUS [BODY]`.
 fn respond(st config.Setting, v route.Vars) msg.Reply

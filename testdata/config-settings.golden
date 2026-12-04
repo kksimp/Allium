@@ -3,6 +3,8 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `admin` | `admin ADDRESS\|off [token_file PATH]` | the global block | Where the admin API listens (off by default); a public address needs a bearer token file. |
+| `trusted_proxies` | `trusted_proxies FROM...` | the global block | Believe these proxies (load balancers, CDNs) about the client's address. |
+| `client_ip_header` | `client_ip_header NAME` | the global block | The header trusted proxies name the client in; X-Forwarded-For by default. |
 | `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |

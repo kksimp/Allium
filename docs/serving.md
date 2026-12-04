@@ -36,9 +36,9 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
-| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `user` (giving root up after binding) | socket handoff |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
+| Middleware | `allow`, `deny`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `allium reload` and `allium stop`, `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
@@ -112,6 +112,28 @@ rewrite ~ ^/u/(\d+)$ -> /user?id={1}
 after it. A target with a `?` replaces the query; otherwise the query is
 kept. The first matching line applies; more than ten rewrites for one
 request is a loop and gets `500`.
+
+## Behind a load balancer or CDN
+
+When Allium sits behind another proxy, every connection comes from that
+proxy, so the client's own address has to be read from a header the proxy
+adds. `trusted_proxies` names the proxies whose header is believed:
+
+```
+global
+    trusted_proxies 10.0.0.0/8, 2001:db8::/32
+    client_ip_header X-Forwarded-For
+```
+
+A request from one of those ranges takes its client address from
+`client_ip_header` (`X-Forwarded-For` unless set; `CF-Connecting-IP` or
+`X-Real-IP` for proxies that send those). The addresses are read from the
+right, passing over trusted ones, so a client can't slip in an address of
+its own choosing at the left. That address is then the one that `allow`,
+`deny`, `limit`, `when ip`, `{remote_ip}`, access logs and backends see. A
+request from anywhere else keeps its connection's address, and the forwarding
+header it sent is dropped. `private` stands for the loopback, private and
+link-local ranges, which suits a load balancer on the same network.
 
 ## The order of work for one request
 
