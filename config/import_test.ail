@@ -56,3 +56,12 @@ fn reference(name str) str
     r := convert_nginx(text, "nginx.conf", false)?
     assert(r.text.contains("pass_host off"))
     assert(r.text.contains("strip_prefix /api/"))
+
+@test fn reads_server_blocks_without_an_http_block() !
+    text := "upstream api \{ server 127.0.0.1:3000; }\nserver \{\n    listen 80;\n    server_name a.example.com;\n    location / \{ proxy_pass http://api; proxy_set_header Host $host; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    assert_eq(r.unmapped.len(), 0)
+    assert_eq(
+        r.text,
+        "upstream api\n    server 127.0.0.1:3000\n\nhttp://a.example.com\n    proxy -> api\n",
+    )

@@ -1,0 +1,167 @@
+### Global and server-wide
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `admin` | `admin ADDRESS\|off` | the global block | Where the admin API and dashboard listen, or off. |
+| `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
+| `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
+| `storage` | `storage PATH` | the global block | The directory for certificates, ACME state and config history. |
+| `workers` | `workers NUMBER\|auto` | the global block | How many worker threads; auto uses every core. |
+| `user` | `user NAME [GROUP]` | the global block | The user (and group) to run as after binding ports (Unix). |
+| `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
+| `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
+| `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
+| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT]` | the global block | A dynamic configuration source. |
+| `max_connections` | `max_connections NUMBER` | the global block, a stream block | The most client connections open at once. |
+| `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
+| `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
+| `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
+| `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |
+| `idle_timeout` | `idle_timeout DURATION` | the global block, a site, a stream block | How long an idle keep-alive connection stays open. |
+| `header_timeout` | `header_timeout DURATION` | the global block, a site | How long a client may take to send its request headers. |
+| `max_body` | `max_body SIZE` | the global block, a site, a route | The largest request body accepted (413 above it). |
+| `log` | `log off\|PATH [format common\|combined\|json] [template VALUE]` | the global block, a site, a route | Where access logs go, and their format. |
+
+### Sites, routes and chains
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `tls` | `tls off\|on\|internal`<br>`tls CERT KEY`<br>`tls` | a site, a stream block | HTTPS: off, automatic (on), a local CA (internal), or a certificate and key. |
+| `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
+| `http3` | `http3 on\|off` | a site | Whether HTTP/3 is offered (on by default with TLS). |
+| `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
+| `root` | `root PATH` | a site, a route, a fastcgi block | The directory files are served from. |
+| `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
+| `index` | `index NAMES...` | a site, a route, a files block, a fastcgi block | The files tried for a directory request. |
+| `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; =404 ends with a status. |
+| `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
+| `fastcgi` | `fastcgi [MATCH] -> TARGET` | a site, a route | Send requests to a FastCGI server such as PHP-FPM. |
+| `mcp` | `mcp [MATCH] -> TARGET...` | a site, a route | Gateway to Model Context Protocol servers. |
+| `respond` | `respond STATUS [BODY]` | a site, a route | Answer with this status and body. |
+| `redirect` | `redirect [FROM] -> TO [STATUS]` | a site, a route, a chain block | Redirect (from a host or path) to a URL; 301 by default. |
+| `rewrite` | `rewrite MATCH -> TO` | a site, a route, a chain block | Change the request path before routing goes on. |
+| `errors` | `errors STATUS... -> PAGE` | a site, a route | Serve this page for these error statuses. |
+| `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
+| `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
+| `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, or remove it with -Name. |
+| `limit` | `limit RATE per ip\|key\|host [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host or header value. |
+| `tokens` | `tokens RATE per key\|ip`<br>`tokens RATE per header NAME` | a site, a route, a chain block | Limit LLM tokens per API key, counted from responses. |
+| `auth` | `auth basic\|keys FILE [realm VALUE] [header VALUE]`<br>`auth jwt KEY [issuer VALUE]`<br>`auth forward URL` | a site, a route, a chain block | Require authentication: basic users, API keys, JWT, or a forward-auth service. |
+| `allow` | `allow FROM...` | a site, a route, a chain block, a stream block | Allow these client addresses; once any allow is set, others get 403. |
+| `deny` | `deny FROM...` | a site, a route, a chain block, a stream block | Refuse these client addresses with 403. |
+| `compress` | `compress off\|gzip\|br\|zstd...` | a site, a route, a chain block | Compress responses with the first algorithm the client accepts. |
+| `cors` | `cors off\|VALUE...` | a site, a route, a chain block | Answer CORS requests from these origins (* for any). |
+| `crawlers` | `crawlers allow\|block\|pay` | a site, a route, a chain block | What AI crawlers get: allowed, blocked, or HTTP 402. |
+| `use` | `use CHAINS...` | a site, a route, a chain block | Apply these middleware chains. |
+
+### Proxy blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `balance` | `balance round-robin\|least-conn\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
+| `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend. |
+| `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
+| `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long to wait for a backend connection. |
+| `generation_timeout` | `generation_timeout DURATION` | a proxy block, an mcp block | How long an LLM response may stream, separate from read_timeout. |
+| `stream` | `stream on\|off` | a proxy block, an mcp block | Pass the response through unbuffered (Server-Sent Events, token streams). |
+| `websocket` | `websocket on\|off` | a proxy block, an upstream block | Whether WebSocket upgrades are proxied (on by default). |
+| `header_up` | `header_up NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on requests to the backend, or remove it with -Name. |
+| `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
+| `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block | Idle connections kept open to each backend. |
+| `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block | Whether backend certificates are verified (on by default). |
+| `pass_host` | `pass_host on\|off` | a proxy block, an upstream block | Send the client's Host header to the backend (on by default). |
+| `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block | Mark a backend down after this many failed requests in a row. |
+| `fail_timeout` | `fail_timeout DURATION` | a proxy block, an upstream block | How long a failed backend stays marked down. |
+| `strip_prefix` | `strip_prefix PATH` | a proxy block | Remove this prefix from the path before proxying. |
+| `add_prefix` | `add_prefix PATH` | a proxy block | Add this prefix to the path before proxying. |
+| `load_header` | `load_header NAME` | a proxy block, an upstream block | The backend response header that reports its queue depth or load. |
+
+### Upstreams
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `server` | `server TARGET [weight NUMBER] [max_fails NUMBER] [backup] [down]` | an upstream block | One backend of the upstream. |
+
+### Streams
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `proxy_protocol` | `proxy_protocol on\|off` | a stream block, a proxy block, an upstream block | Read (stream) or send (proxy) the PROXY protocol header. |
+
+### tls blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
+| `key` | `key PATH` | a tls block | The private key file (PEM). |
+| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered; both by default. |
+| `ciphers` | `ciphers NAMES...` | a tls block | The TLS 1.2 cipher suites offered, in order. |
+| `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
+| `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
+| `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
+| `dns` | `dns PROVIDER [TOKEN]` | a tls block | Solve ACME DNS-01 challenges through this DNS provider. |
+
+### files blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `browse` | `browse on\|off` | a files block | List directories that have no index file. |
+| `hide` | `hide PATTERNS...` | a files block | Never serve files matching these patterns. |
+| `precompressed` | `precompressed on\|off` | a files block | Serve file.gz, file.br or file.zst next to a file when the client accepts it. |
+| `etag` | `etag on\|off` | a files block | Send ETag headers (on by default). |
+
+### cache blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `size` | `size SIZE` | a cache block | The memory the cache may use. |
+| `ttl` | `ttl DURATION` | a cache block | How long a response is cached when it doesn't say. |
+| `key` | `key PARTS...` | a cache block | What a cached response is keyed by; {method}{host}{uri} by default. |
+| `stale` | `stale DURATION` | a cache block | Serve stale entries this long while revalidating or when the backend fails. |
+| `disk` | `disk PATH [max SIZE]` | a cache block | Also cache on disk in this directory. |
+| `coalesce` | `coalesce on\|off` | a cache block | Send one backend request for concurrent misses on a key (on by default). |
+| `semantic` | `semantic exact\|similar` | a cache block | Cache LLM responses by normalised request (exact) or by similarity. |
+| `embeddings` | `embeddings URL` | a cache block | The embeddings endpoint used by semantic similar. |
+| `threshold` | `threshold DECIMAL` | a cache block | How similar two requests must be (0 to 1) for semantic similar. |
+| `methods` | `methods NAMES...` | a cache block, a cors block | The methods cached (cache) or allowed (cors). |
+
+### fastcgi blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `param` | `param NAME VALUE` | a fastcgi block | Set a FastCGI parameter. |
+| `split` | `split SUFFIX` | a fastcgi block | Split PATH_INFO after this suffix, such as .php. |
+
+### cors blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `headers` | `headers NAMES...` | a cors block | The request headers allowed. |
+| `credentials` | `credentials on\|off` | a cors block | Allow credentials. |
+| `max_age` | `max_age DURATION` | a cors block | How long browsers may cache the preflight answer. |
+
+### compress blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `types` | `types NAMES...` | a compress block | The content types compressed (text, JSON, JavaScript and SVG by default). |
+| `level` | `level NUMBER` | a compress block | The compression level. |
+| `min_size` | `min_size SIZE` | a compress block | Don't compress responses smaller than this. |
+
+### crawlers blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `allow` | `allow NAMES...` | a crawlers block | These crawlers are allowed. |
+| `block` | `block NAMES...` | a crawlers block | These crawlers get 403. |
+| `pay` | `pay NAMES...` | a crawlers block | These crawlers get 402 Payment Required. |
+| `price` | `price VALUE` | a crawlers block | The price stated in 402 answers. |
+| `robots` | `robots on\|off` | a crawlers block | Serve a generated robots.txt that states these rules. |
+| `llms_txt` | `llms_txt PATH` | a crawlers block | Serve this file as /llms.txt. |
+
+### mcp blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `allow_tools` | `allow_tools NAMES...` | an mcp block | Only these tools may be called. |
+| `deny_tools` | `deny_tools NAMES...` | an mcp block | These tools may not be called. |

@@ -234,7 +234,7 @@ fn build_site(n Node, mut ps Problems) Site
             if mode == "off"
                 a.https = false
                 a.redirect_http = false
-            elif not a.https and a.port != 80
+            elif not a.https and a.port != 80 and not a.text.starts_with("http://")
                 a.https = true
     if n.children.len() == 0 and addrs.len() > 0
         ps.add_hint(

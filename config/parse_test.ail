@@ -78,7 +78,7 @@ SPEC_EXAMPLE := """
     want := """
         allium.conf:2:5: unknown setting "rot"; did you mean "root"?
         allium.conf:4:11: "fortnight" is not a rate period; use s, min, hour or day
-            hint: limit rate per by:ip|key|host [burst int] [nodelay]  or  limit rate per by:header name:any [burst int] [nodelay]
+            hint: limit RATE per ip|key|host [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
         """
     assert_eq(problems(text), want)
 
@@ -261,11 +261,11 @@ SPEC_EXAMPLE := """
 @test fn value_errors_point_at_the_value()
     assert_eq(
         problems("a.example.com\n    files\n    max_body 10MB\n"),
-        "allium.conf:3:14: \"MB\" is not a size unit; use b, kb, mb, gb or tb (lower case)\n    hint: max_body size",
+        "allium.conf:3:14: \"MB\" is not a size unit; use b, kb, mb, gb or tb (lower case)\n    hint: max_body SIZE",
     )
     assert_eq(
         problems("a.example.com\n    proxy -> app.internal\n"),
-        "allium.conf:2:14: \"app.internal\" has no port; write app.internal:80, or http://app.internal for the scheme's default port\n    hint: proxy [match] -> to:target...",
+        "allium.conf:2:14: \"app.internal\" has no port; write app.internal:80, or http://app.internal for the scheme's default port\n    hint: proxy [MATCH] -> TARGET...",
     )
 
 @test fn try_needs_a_root()

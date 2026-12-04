@@ -186,6 +186,7 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
     mut sites := List[Node]()
     mut streams := List[Node]()
     mut ds := dirs
+    mut loose := List[NDir]()
     mut head := List[str]()
     if ds.len() > 0
         # Comments above the first directive belong to the file, not to it.
@@ -212,7 +213,16 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
                 streams.extend(st.1)
             "include" => self.include_note(d, mut global)
             "load_module" => self.drop(d, "Allium's features are compiled in")
+            "server" | "upstream" | "limit_req_zone" | "log_format" | "proxy_cache_path" | "map" =>
+                # A file of server blocks with no http block around them, as
+                # in sites-available/: read as if it were inside one.
+                loose.push(d)
             _ => self.generic_top(d, mut global)
+    if loose.len() > 0
+        h := self.http(loose)
+        global.extend(h.0)
+        upstreams.extend(h.1)
+        sites.extend(h.2)
     mut out := List[Node]()
     if global.len() > 0
         out.push(node([word("global")], global))

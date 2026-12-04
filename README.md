@@ -25,7 +25,7 @@ and none of them is a release.
 | Milestone | Contents | State |
 |---|---|---|
 | M0 Skeleton | layout, `allium` command, test and benchmark harnesses | in review |
-| M1 Config | grammar, parser, validation, `check`, `fmt` | in progress |
+| M1 Config | grammar, parser, validation, `check`, `fmt`, `import` | in review |
 | M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | not started |
 | M3 to M9 | TLS and HTTP/2, proxy, middleware, automatic HTTPS, dynamic config, HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
@@ -45,12 +45,15 @@ tools/test.sh                        # builds .build/allium and runs every test
 .build/allium check tests/cli/data/minimal.conf
 ```
 
-`allium run` checks a configuration but does not serve yet; serving arrives
-with milestone M2. The commands are described in [docs/cli.md](docs/cli.md).
+`allium check`, `allium fmt` and `allium import nginx.conf` work today;
+`allium run` checks a configuration but does not serve yet, which arrives with
+milestone M2. The commands are described in [docs/cli.md](docs/cli.md).
 
 ## Documentation
 
 - [docs/README.md](docs/README.md) is the index.
+- [docs/config.md](docs/config.md): the configuration format and every setting.
+- [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
 - [docs/development.md](docs/development.md): building, testing and the layout of the code.
 - [docs/benchmarks.md](docs/benchmarks.md): how Allium is compared with other servers, and the latest numbers.
