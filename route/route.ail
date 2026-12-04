@@ -43,22 +43,30 @@ pub struct Chosen
     pub captures List[str] = []
     pub label str = ""
 
-## Compiles a site's settings and routes.
-pub fn compile_site(site config.Site) Node ! str
-    compile(site.settings, site.routes, List[config.Setting](), "")
+## Compiles a site's settings and routes; `use` lines are replaced by the
+## settings of the chains they name.
+pub fn compile_site(site config.Site, chains List[config.Chain]) Node ! str
+    compile(site.settings, site.routes, List[config.Setting](), "", chains)
 
 fn compile(
     own List[config.Setting],
     routes List[config.Route],
     parent List[config.Setting],
     label str,
+    chains List[config.Chain],
 ) Node ! str
-    merged := merge(parent, own)
+    merged := merge(parent, expand_uses(own, chains, 0))
     mut n := Node(settings: merged, label: label)
     mut whens := List[(int, int)]()
     mut pats := List[Pat]()
     for r in routes
-        child := compile(r.settings, r.routes, merged, [m.text() for m in r.matchers].join(", "))?
+        child := compile(
+            r.settings,
+            r.routes,
+            merged,
+            [m.text() for m in r.matchers].join(", "),
+            chains,
+        )?
         idx := n.children.len()
         n.children.push(child)
         n.conds.push(List[config.Cond]())
@@ -78,6 +86,26 @@ fn compile(
     n.prefixes = n.prefixes.sorted(by: |p| -p.path.len())
     n.patterns = pats.sorted(by: |p| -p.len)
     n
+
+## `own` with each `use NAME...` replaced, in place, by the named chains'
+## settings (which may `use` others in turn). The checker refuses unknown
+## chains and cycles; `depth` stops a cycle that got through anyway.
+pub fn expand_uses(
+    own List[config.Setting],
+    chains List[config.Chain],
+    depth int,
+) List[config.Setting]
+    if depth > 16 or not own.any(|s| s.name == "use")
+        return own
+    mut out := List[config.Setting]()
+    for s in own
+        if s.name != "use"
+            out.push(s)
+            continue
+        for name in s.texts("chains")
+            if ch := chains.find(|c| c.name == name)
+                out.extend(expand_uses(ch.settings, chains, depth + 1))
+    out
 
 ## `own` laid over `parent`: a name set in `own` replaces every setting of
 ## that name in `parent`, and a handler in `own` removes the parent's.

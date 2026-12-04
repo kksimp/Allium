@@ -90,6 +90,7 @@ pub BUILT := {
     "limit",
     "auth",
     "rewrite",
+    "use",
     "cors",
     "errors",
     "methods",
@@ -126,7 +127,7 @@ pub fn not_built(c config.Config) List[str]
             if sc != "http" and sc != "https"
                 out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http or https")
     for ch in c.chains
-        out.push("{ch.at.file}:{ch.at.line}:{ch.at.col}: chain blocks are not built yet (milestone M5)")
+        unbuilt(ch.settings, mut out)
     for st in c.streams
         out.push("{st.at.file}:{st.at.line}:{st.at.col}: stream blocks are not built yet (milestone M4)")
     out

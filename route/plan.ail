@@ -54,7 +54,7 @@ pub fn build_plan(c config.Config) Plan ! str
     mut p := Plan(global: c.global, upstreams: c.upstreams)
     for si in 0..c.sites.len()
         s := c.sites[si]
-        root := compile_site(s)?
+        root := compile_site(s, c.chains)?
         p.sites.push(Site(
             name: s.addresses[0].text,
             root: root,

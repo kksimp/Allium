@@ -44,6 +44,13 @@ global
     log $work/logs/access.log format json
     grace 1s
 
+chain hardened
+    header X-Frame-Options DENY
+    use tiny_limit
+
+chain tiny_limit
+    limit 1/min per ip burst 1 nodelay
+
 :$http
     root $work/www
     files
@@ -62,6 +69,9 @@ global
         redirect -> /new 302
     /teapot
         respond 418 "short and stout"
+    /chained
+        use hardened
+        respond 200 "chained"
     /limited
         limit 2/min per ip burst 1 nodelay
         respond 200 "ok"
@@ -138,6 +148,10 @@ expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr 
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
 expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
  404"
+
+# Chains, one using another.
+expect "chain header" "$(curl_ -I "$H/chained" | tr -d '\r' | grep -i '^x-frame-options:' | cut -d' ' -f2)" "DENY"
+expect "chain limit" "$(code "$H/chained") $(code "$H/chained")" "200 429"
 
 # Rewrites.
 expect "rewrite" "$(curl_ "$H/legacy/")" "sub"

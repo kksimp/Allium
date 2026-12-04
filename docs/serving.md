@@ -35,10 +35,14 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
-| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite` | `use` and `chain` blocks |
+| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
 | Middleware | `allow`, `deny`, `auth`, `limit`, `cors`, `rewrite`, `errors`, `header`, `expires`, `hsts`, `compress` | `cache`, `crawlers`, `tokens` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
+
+A `use NAME` line is replaced, where it stands, by the settings of chain
+`NAME` (and of the chains that one uses), so a chain's middleware applies as
+if it were written in place.
 
 The settings in the "not built" column, and global settings such as `admin`,
 `metrics`, `workers` and `user`, stop `allium run` with the message above.
