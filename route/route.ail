@@ -9,7 +9,7 @@ use msg
 
 ## The handler settings: a node has at most one, and a child that sets one
 ## replaces its parent's.
-pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "respond", "mcp"}
+pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "mcp"}
 
 ## A compiled route (or a site's top level).
 pub struct Node

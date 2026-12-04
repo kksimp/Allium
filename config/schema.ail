@@ -45,7 +45,7 @@ pub CONTEXTS := {
     "X": "a tls block",
     "F": "a files block",
     "K": "a cache block",
-    "A": "a fastcgi block",
+    "A": "a fastcgi, scgi or uwsgi block",
     "O": "a cors block",
     "W": "a crawlers block",
     "M": "an mcp block",
@@ -54,7 +54,7 @@ pub CONTEXTS := {
 
 ## The settings that answer a request themselves. A site or route has at
 ## most one; the others pass the request on.
-pub HANDLERS := {"proxy", "files", "fastcgi", "respond", "mcp"}
+pub HANDLERS := {"proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "mcp"}
 
 ## Every setting.
 pub SPECS := all_specs()
@@ -105,6 +105,8 @@ fn all_specs() List[Spec]
         s("try", "SR", ["paths:any..."], "Try these paths in order and serve the first that exists; =404 ends with a status."),
         blk("proxy", "SRT", "P", ["[match] -> to:target..."], "Send requests to these backends."),
         blk("fastcgi", "SR", "A", ["[match] -> to:target"], "Send requests to a FastCGI server such as PHP-FPM."),
+        blk("scgi", "SR", "A", ["[match] -> to:target"], "Send requests to an SCGI server."),
+        blk("uwsgi", "SR", "A", ["[match] -> to:target"], "Send requests to a uwsgi server such as uWSGI."),
         blk("mcp", "SR", "M", ["[match] -> to:target..."], "Gateway to Model Context Protocol servers."),
         s("respond", "SR", ["status [body:str]"], "Answer with this status and body."),
         many("redirect", "SRC", ["[from:any] -> to:any [status]"], "Redirect (from a host or path) to a URL; 301 by default."),
@@ -127,6 +129,8 @@ fn all_specs() List[Spec]
         s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
         s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend, or with tcp only connect."),
         many("mirror", "P", ["-> to:target [percent int]"], "Also send a copy of each request (or this percent of them) to this backend; its reply is ignored."),
+        s("breaker", "PUA", ["percent:int [window duration] [min int] [open duration]"], "Answer 503 for a while, without asking a backend, once this percent of recent requests failed."),
+        s("retry_budget", "PUA", ["percent:int [min int]"], "Let retries add at most this percent to recent requests, plus min a second."),
         s("slow_start", "PU", ["duration"], "Ramp a backend that comes back up from almost no requests to its full weight over this time."),
         Spec(
             name: "sni",
@@ -191,7 +195,7 @@ fn all_specs() List[Spec]
         s("threshold", "K", ["float"], "How similar two requests must be (0 to 1) for semantic similar."),
         s("methods", "KO", ["names:word..."], "The methods cached (cache) or allowed (cors)."),
         # fastcgi blocks.
-        many("param", "A", ["name:any value:any"], "Set a FastCGI parameter."),
+        many("param", "A", ["name:any value:any"], "Set a CGI variable sent to the server."),
         s("split", "A", ["suffix:any"], "Split PATH_INFO after this suffix, such as .php."),
         # cors blocks.
         s("headers", "O", ["names:any..."], "The request headers allowed."),
@@ -561,7 +565,7 @@ pub fn settings_markdown() str
         "X": "tls blocks",
         "F": "files blocks",
         "K": "cache blocks",
-        "A": "fastcgi blocks",
+        "A": "fastcgi, scgi and uwsgi blocks",
         "O": "cors blocks",
         "Z": "compress blocks",
         "W": "crawlers blocks",

@@ -73,6 +73,9 @@ pub struct Pool
     pub stop Atomic[bool]
     ## Copies of requests for `mirror` targets (proxy/mirror.ail).
     pub mirror Channel[MirrorJob]
+    ## Recent requests of the groups with `breaker` or `retry_budget`
+    ## (proxy/breaker.ail).
+    pub groups Mutex[Map[str, GroupStat]]
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -96,6 +99,7 @@ pub fn new_pool(plan route.Plan) Pool
         upstreams: ups,
         stop: Atomic(false),
         mirror: new_mirror(),
+        groups: Mutex(Map[str, GroupStat]()),
     )
 
 ## The backends and options a proxy setting names.
@@ -148,11 +152,16 @@ pub fn forward(
     g := group_of(pool, h)
     if g.backends.len() == 0
         return msg.error_page(502)
+    left := circuit_open(pool, g)
+    if left > 0
+        return circuit_reply(left)
     mirror_out(pool, g.opts, req)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
     for attempt in 0..retries + 1
+        if attempt > 0 and not retry_allowed(pool, g)
+            break
         b := choose(pool, g, req, tried) else break
         tried.push(b.key)
         r := attempt_one(pool, g, b, req, s, v) else err
@@ -162,7 +171,9 @@ pub fn forward(
                 break
             continue
         note_success(pool, b)
+        note_outcome(pool, g, r.status >= 500)
         return sticky_reply(g.opts, b, req, r)
+    note_outcome(pool, g, true)
     msg.error_page(last)
 
 ## Why a backend attempt failed, and whether another backend may be tried

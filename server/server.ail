@@ -147,6 +147,10 @@ pub BUILT := {
     "metrics",
     "bind",
     "fastcgi",
+    "scgi",
+    "uwsgi",
+    "breaker",
+    "retry_budget",
     "param",
     "split",
     "generation_timeout",
@@ -241,8 +245,12 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif (s.name == "proxy" or s.name == "mcp") and odd_scheme(s) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
-        elif s.name == "fastcgi" and odd_scheme(s) != "" and odd_scheme(s) != "https"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" FastCGI servers are not built yet; use host:port")
+        elif [
+            "fastcgi",
+            "scgi",
+            "uwsgi",
+        ].contains(s.name) and odd_scheme(s) != "" and odd_scheme(s) != "https"
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" {s.name} servers are not built yet; use host:port")
         unbuilt(s.children, mut out)
 
 ## The first backend scheme of a `proxy` setting other than http and
@@ -551,6 +559,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),
         mirror: old.pool.mirror,
+        groups: old.pool.groups,
     )
     old.pool.stop.store(true)
     sh.live.set(nl)

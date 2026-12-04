@@ -193,7 +193,7 @@ fn run_handler(
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => proxy.gateway(ctx.ups, req, handler, s, v)
-        "fastcgi" => fastcgi(ctx, req, s, v, handler)
+        "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
         _ => msg.error_page(501)
 
 ## `fastcgi`: a script runs on the FastCGI server; with `split`, any other

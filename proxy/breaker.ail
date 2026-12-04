@@ -1,0 +1,148 @@
+## Circuit breakers and retry budgets (spec 3.3), per proxy group.
+##
+## `breaker PERCENT [window D] [min N] [open D]` opens the circuit when at
+## least PERCENT of the group's requests in the last `window` (10s) failed:
+## no backend answered, or one answered with a 5xx status. It needs `min`
+## requests (20) in the window first. While open, requests are answered 503
+## with `Retry-After` and no backend is asked, for `open` (30s); then the
+## counts start again.
+##
+## `retry_budget PERCENT [min N]` caps retries: over the window, retries
+## may add at most PERCENT of the requests, plus `min` (3) a second, so a
+## failing group is not sent the same request several times over.
+##
+## The counts are kept only for groups that use either setting, so other
+## requests take no lock here.
+use config
+use msg
+
+BREAKER_WINDOW_MS := 10000
+BREAKER_MIN := 20
+BREAKER_OPEN_MS := 30000
+BUDGET_MIN := 3
+
+## The recent requests of one group: the current window and the one before.
+pub struct GroupStat
+    start int = 0
+    reqs int = 0
+    errs int = 0
+    retries int = 0
+    prev_reqs int = 0
+    prev_errs int = 0
+    prev_retries int = 0
+    open_until int = 0
+
+fn tracked(g Group) bool
+    config.find(g.opts, "breaker") != none or config.find(g.opts, "retry_budget") != none
+
+fn window_ms(g Group) int
+    b := config.find(g.opts, "breaker") else return BREAKER_WINDOW_MS
+    b.duration("window", BREAKER_WINDOW_MS)
+
+## Moves `st` on to the window holding `now`.
+fn roll(mut st GroupStat, now int, w int)
+    if st.start == 0
+        st.start = now
+        return
+    if now - st.start < w
+        return
+    if now - st.start < 2 * w
+        st.prev_reqs = st.reqs
+        st.prev_errs = st.errs
+        st.prev_retries = st.retries
+        st.start += w
+    else
+        st.prev_reqs = 0
+        st.prev_errs = 0
+        st.prev_retries = 0
+        st.start = now
+    st.reqs = 0
+    st.errs = 0
+    st.retries = 0
+
+## A count over the last `w` ms: all of this window, and the part of the
+## last one still inside it.
+fn recent(cur int, prev int, st GroupStat, now int, w int) int
+    gone := now - st.start
+    cur + prev * (w - gone.min(w)) / w
+
+## How long the circuit of `g` stays open (ms), or 0 when it is closed.
+pub fn circuit_open(pool Pool, g Group) int
+    if config.find(g.opts, "breaker") == none
+        return 0
+    now := time.mono_ns() / 1000000
+    mut left := 0
+    with pool.groups as mut m
+        if st := m.get(g.name)
+            if st.open_until > now
+                left = st.open_until - now
+    left
+
+## The reply while the circuit is open.
+pub fn circuit_reply(left int) msg.Reply
+    mut r := msg.error_page(503)
+    r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
+    r
+
+## Whether `g` may retry a request now; counts the retry when it may.
+pub fn retry_allowed(pool Pool, g Group) bool
+    rb := config.find(g.opts, "retry_budget") else return true
+    pct := rb.int("percent", 20)
+    per_s := rb.int("min", BUDGET_MIN)
+    w := window_ms(g)
+    now := time.mono_ns() / 1000000
+    mut ok := false
+    with pool.groups as mut m
+        mut st := m.get(g.name) else GroupStat()
+        roll(mut st, now, w)
+        reqs := recent(st.reqs, st.prev_reqs, st, now, w)
+        done := recent(st.retries, st.prev_retries, st, now, w)
+        ok = done < per_s * w / 1000 + reqs * pct / 100
+        if ok
+            st.retries += 1
+        m[g.name] = st
+    ok
+
+## Counts one finished request of `g`; `bad` when no backend answered or
+## the answer was a 5xx. Opens the circuit when the failures reach the
+## breaker's share.
+pub fn note_outcome(pool Pool, g Group, bad bool)
+    if not tracked(g)
+        return
+    w := window_ms(g)
+    mut pct := 101
+    mut least := BREAKER_MIN
+    mut open_ms := BREAKER_OPEN_MS
+    if b := config.find(g.opts, "breaker")
+        pct = b.int("percent", 50)
+        least = b.int("min", BREAKER_MIN)
+        open_ms = b.duration("open", BREAKER_OPEN_MS)
+    now := time.mono_ns() / 1000000
+    mut tripped := false
+    with pool.groups as mut m
+        mut st := m.get(g.name) else GroupStat()
+        roll(mut st, now, w)
+        st.reqs += 1
+        if bad
+            st.errs += 1
+        reqs := recent(st.reqs, st.prev_reqs, st, now, w)
+        errs := recent(st.errs, st.prev_errs, st, now, w)
+        if st.open_until <= now and reqs >= least and errs * 100 >= pct * reqs
+            st = GroupStat(start: now, open_until: now + open_ms)
+            tripped = true
+        m[g.name] = st
+    if tripped
+        io.eprint("allium: proxy {g.name}: {pct}% of recent requests failed; not sending any for {open_ms / 1000}s")
+
+@test fn counts_recent_requests()
+    mut st := GroupStat()
+    roll(mut st, 1000, 10000)
+    st.reqs = 10
+    roll(mut st, 12000, 10000)
+    assert_eq(st.prev_reqs, 10)
+    assert_eq(st.start, 11000)
+    # 1s into the new window, 9/10 of the last one still counts.
+    assert_eq(recent(st.reqs, st.prev_reqs, st, 12000, 10000), 9)
+    roll(mut st, 40000, 10000)
+    assert_eq(st.prev_reqs, 0)
+    assert_eq(st.start, 40000)

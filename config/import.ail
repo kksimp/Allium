@@ -489,8 +489,9 @@ fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
     for l in locations
         kids.push(self.location(l, regexes))
     if not kids.any(
-        |k| ["proxy", "files", "fastcgi", "respond", "redirect"].contains(k.head()),
-    ) and has_root(site_body)
+        |k| ["proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "redirect"].contains(k.head()),
+    )
+        and has_root(site_body)
         kids.push(node([word("files")], []))
     mut site := node(toks(commas(addrs)), kids)
     site.lead = d.lead
@@ -504,6 +505,8 @@ fn override(dirs List[NDir]) List[NDir]
         "add_header",
         "proxy_set_header",
         "fastcgi_param",
+        "scgi_param",
+        "uwsgi_param",
         "allow",
         "deny",
         "error_page",
@@ -646,10 +649,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     proxy_line = out.len() - 1
                 else
                     out.push(unmapped_node(d, "the target uses variables"))
-            "fastcgi_pass" =>
-                out.push(self.mapped(d, ["fastcgi", "->", target_text(a[0], self.upstream_names)]))
+            "fastcgi_pass" | "scgi_pass" | "uwsgi_pass" =>
+                kind := d.name.strip_suffix("_pass") else "fastcgi"
+                out.push(self.mapped(d, [kind, "->", target_text(a[0], self.upstream_names)]))
                 fastcgi_line = out.len() - 1
-            "fastcgi_param" =>
+            "fastcgi_param" | "scgi_param" | "uwsgi_param" =>
                 if a.len() >= 2 and (a[0] == "SCRIPT_FILENAME" or a[0] == "PATH_INFO")
                     self.drop(d, "Allium sets {a[0]} from root and the request path")
                 elif a.len() >= 2
@@ -668,7 +672,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     fastcgi_kids.push(self.mapped(d, ["split", suffix]))
                 else
                     self.skip(d, "only the .php split is converted")
-            "fastcgi_read_timeout" => fastcgi_kids.push(self.time_setting(d, "read_timeout"))
+            "fastcgi_read_timeout" | "scgi_read_timeout" | "uwsgi_read_timeout" => fastcgi_kids.push(
+                self.time_setting(d, "read_timeout"),
+            )
             "fastcgi_intercept_errors" | "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
                 d,
                 "Allium handles FastCGI buffering and errors itself",

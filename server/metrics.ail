@@ -183,6 +183,7 @@ fn scrape(conn net.Conn, sh Shared)
         stats: Mutex(Map[str, proxy.Stat]()),
         stop: Atomic(false),
         mirror: proxy.new_mirror(),
+        groups: Mutex(Map[str, proxy.GroupStat]()),
     )
     text := render(m, 2, 1, pool)
     assert(text.contains("allium_requests_total\{site=\"example.com\",code=\"200\"} 2\n"))

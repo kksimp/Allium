@@ -32,12 +32,14 @@
 | `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
 | `http3` | `http3 on\|off` | a site | Whether HTTP/3 is offered (on by default with TLS). |
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
-| `root` | `root PATH` | a site, a route, a fastcgi block | The directory files are served from. |
+| `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
-| `index` | `index NAMES...` | a site, a route, a files block, a fastcgi block | The files tried for a directory request. |
+| `index` | `index NAMES...` | a site, a route, a files block, a fastcgi, scgi or uwsgi block | The files tried for a directory request. |
 | `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; =404 ends with a status. |
 | `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
 | `fastcgi` | `fastcgi [MATCH] -> TARGET` | a site, a route | Send requests to a FastCGI server such as PHP-FPM. |
+| `scgi` | `scgi [MATCH] -> TARGET` | a site, a route | Send requests to an SCGI server. |
+| `uwsgi` | `uwsgi [MATCH] -> TARGET` | a site, a route | Send requests to a uwsgi server such as uWSGI. |
 | `mcp` | `mcp [MATCH] -> TARGET...` | a site, a route | Gateway to Model Context Protocol servers. |
 | `respond` | `respond STATUS [BODY]` | a site, a route | Answer with this status and body. |
 | `redirect` | `redirect [FROM] -> TO [STATUS]` | a site, a route, a chain block | Redirect (from a host or path) to a URL; 301 by default. |
@@ -63,6 +65,8 @@
 | `balance` | `balance round-robin\|least-conn\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
 | `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend, or with tcp only connect. |
 | `mirror` | `mirror -> TARGET [percent NUMBER]` | a proxy block | Also send a copy of each request (or this percent of them) to this backend; its reply is ignored. |
+| `breaker` | `breaker PERCENT [window DURATION] [min NUMBER] [open DURATION]` | a proxy block, an upstream block, a fastcgi, scgi or uwsgi block | Answer 503 for a while, without asking a backend, once this percent of recent requests failed. |
+| `retry_budget` | `retry_budget PERCENT [min NUMBER]` | a proxy block, an upstream block, a fastcgi, scgi or uwsgi block | Let retries add at most this percent to recent requests, plus min a second. |
 | `slow_start` | `slow_start DURATION` | a proxy block, an upstream block | Ramp a backend that comes back up from almost no requests to its full weight over this time. |
 | `sticky` | `sticky cookie NAME [ttl DURATION]` | a proxy block, an upstream block | Send each client back to the backend that answered it first, by a cookie. |
 | `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
@@ -132,12 +136,12 @@
 | `threshold` | `threshold DECIMAL` | a cache block | How similar two requests must be (0 to 1) for semantic similar. |
 | `methods` | `methods NAMES...` | a cache block, a cors block | The methods cached (cache) or allowed (cors). |
 
-### fastcgi blocks
+### fastcgi, scgi and uwsgi blocks
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
-| `param` | `param NAME VALUE` | a fastcgi block | Set a FastCGI parameter. |
-| `split` | `split SUFFIX` | a fastcgi block | Split PATH_INFO after this suffix, such as .php. |
+| `param` | `param NAME VALUE` | a fastcgi, scgi or uwsgi block | Set a CGI variable sent to the server. |
+| `split` | `split SUFFIX` | a fastcgi, scgi or uwsgi block | Split PATH_INFO after this suffix, such as .php. |
 
 ### cors blocks
 

@@ -96,7 +96,7 @@ SPEC_EXAMPLE := """
 @test fn a_setting_at_the_top_level_is_explained()
     assert_eq(
         problems("root /srv\n"),
-        "allium.conf:1:1: \"root\" is a setting, so it can't start a site\n    hint: indent it under a site; it belongs in a site, a route or a fastcgi block",
+        "allium.conf:1:1: \"root\" is a setting, so it can't start a site\n    hint: indent it under a site; it belongs in a site, a route or a fastcgi, scgi or uwsgi block",
     )
 
 @test fn duplicates_are_errors()

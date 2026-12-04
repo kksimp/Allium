@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -201,6 +201,14 @@ localhost:$mtls
     fastcgi -> 127.0.0.1:$fc
         split .php
         param APP_ENV test
+    /s/*
+        scgi -> 127.0.0.1:$scg
+            param APP_ENV scgi
+    /u/*
+        uwsgi -> 127.0.0.1:$uwg
+    /broken/*
+        proxy -> 127.0.0.1:$dead
+            breaker 50 min 2 open 30s
 
 localhost:$https, other.test:$https
     tls $work/cert.pem $work/key.pem
@@ -215,7 +223,7 @@ CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
-"$work/fcgi" "127.0.0.1:$fc" & pids+=($!)
+"$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
@@ -410,6 +418,17 @@ expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
 expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
+SG="http://127.0.0.1:$php/s"; UG="http://127.0.0.1:$php/u"
+expect "scgi vars" "$(curl_ -H 'X-Twice: a' -H 'X-Twice: b' "$SG/app/x?q=1" | grep -E '^(SCRIPT_NAME|QUERY_STRING|SCGI_SEEN|APP_ENV|HTTP_X_TWICE)=' | tr '\n' ' ')" "SCRIPT_NAME=/s/app/x QUERY_STRING=q=1 APP_ENV=scgi SCGI_SEEN=1 HTTP_X_TWICE=a, b "
+expect "scgi post" "$(curl_ -d hello "$SG/" | grep -E '^BODY=')" "BODY=hello"
+expect "scgi status" "$(curl_ -w ' %{http_code}' "$SG/missing.php")" "no such page 404"
+expect "scgi big" "$(curl_ "$SG/big.php" | wc -c | tr -d ' ')" "100000"
+expect "uwsgi post" "$(curl_ -d hello "$UG/u?x=2" | grep -E '^(REQUEST_METHOD|QUERY_STRING|BODY)=' | tr '\n' ' ')" "QUERY_STRING=x=2 REQUEST_METHOD=POST BODY=hello "
+expect "uwsgi status" "$(curl_ -w ' %{http_code}' "$UG/missing.php")" "no such page 404"
+expect "breaker closed" "$(curl_ -o /dev/null -w '%{http_code} ' "http://127.0.0.1:$php/broken/1"; curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/2")" "502 502"
+expect "breaker open" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/3")" "503"
+expect "breaker retry-after" "$(curl_ -D - -o /dev/null "http://127.0.0.1:$php/broken/4" | grep -ic '^retry-after: [0-9]')" "1"
+expect "uwsgi big" "$(curl_ "$UG/big.php" | wc -c | tr -d ' ')" "100000"
 
 # Tracing: a caller's trace goes on to the backend with Allium's span, and
 # the spans reach the collector (backend two).

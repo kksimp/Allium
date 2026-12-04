@@ -118,6 +118,29 @@ cold cache or a warming runtime isn't flooded. It applies to `round-robin`
 and `least-conn`; backends up since Allium started get their full weight at
 once.
 
+**Retry budget:** `retry_budget PERCENT [min N]` lets retries add at most
+`PERCENT` to the group's requests of the last 10 seconds (or the breaker's
+`window`), plus `N` a second (3 by default). When most of a group is failing,
+each request is then tried about once instead of once per backend, so the
+retries don't add to the overload.
+
+**Circuit breaker:** `breaker PERCENT [window D] [min N] [open D]` stops
+sending requests to a group that is failing as a whole. Once `PERCENT` of
+its requests in the last `window` (10 seconds) failed, counting both
+requests no backend answered and `5xx` replies, and there were at least
+`min` of them (20), the circuit opens: for `open` (30 seconds) every request
+is answered `503` with a `Retry-After` header, and no backend is asked. Then
+the counts start again.
+
+```
+/api/*
+    proxy -> 10.0.0.5:8080, 10.0.0.6:8080
+        retry_budget 20
+        breaker 50 window 10s min 20 open 30s
+```
+
+Both work for `fastcgi`, `scgi` and `uwsgi` blocks too.
+
 ## Connections to backends
 
 Connections are reused: after a complete reply the connection goes back to a
@@ -330,13 +353,37 @@ underscore, which could pose as another header. `param NAME VALUE` sets or
 replaces a variable; the value may use placeholders. The script's `Status`
 header sets the status, and a `Location` with no `Status` is a `302`.
 Lines the server writes to its error stream go to Allium's standard error.
+A header sent more than once becomes one variable, its values joined with
+`, ` (`; ` for `Cookie`).
+
+## SCGI and uwsgi
+
+```
+app.example.com
+    uwsgi -> 127.0.0.1:3031
+        param APP_ENV production
+
+legacy.example.com
+    scgi -> 127.0.0.1:4000
+```
+
+`scgi` and `uwsgi` send requests to application servers that speak those
+protocols, such as uWSGI (`socket = 127.0.0.1:3031`) or an SCGI server.
+They take the same block as `fastcgi` (`root`, `split`, `index`, `param`)
+and send the same variables, and they balance, retry and mark servers down
+like `proxy`. Each request gets its own connection, since neither protocol
+reuses one. The reply may be CGI headers (`Status:`) or, as uWSGI sends, a
+full HTTP/1.1 head; either way it streams back as it arrives.
+
+`allium import` converts nginx's `scgi_pass` and `uwsgi_pass` with their
+`_param` and `_read_timeout` lines.
 
 ## Not built yet
 
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
 [kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http` or `https`
-(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
+(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI, SCGI or uwsgi server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
 PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not
