@@ -55,6 +55,7 @@ commit (v1 spec, section 10).
 main.ail              the `allium` program: calls cli.run
 ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
+acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
 cli/                  the command line (docs/cli.md)
 config/               configuration: parser, model, validation (M1; a placeholder until then)
 version/              the version and the AIL pin

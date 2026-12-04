@@ -1,5 +1,7 @@
 ## The `allium` command. Everything it does is in the `cli` module.
 use cli
+# Automatic HTTPS (docs/automatic-https.md): imported so it is checked and its tests run; the server calls it from M2.
+use acme
 
 fn main()
     io.exit(cli.run(env.args()))

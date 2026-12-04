@@ -1,0 +1,132 @@
+## Automatic HTTPS (spec 3.4, milestone M6): keeps the certificates a
+## configuration needs, getting them with `std.net.acme` and renewing them
+## ahead of expiry, with state on disk so a restart or another node carries on.
+##
+##     iss := acme.Issuer(directory: stdacme.LETS_ENCRYPT_STAGING, contacts: ["mailto:ops@example.com"], ...)
+##     r := acme.ensure(store, iss, ["example.com"], solver, now)?
+##     # r.decision says what happened; r.chain and r.key_pem are what to serve.
+##
+## Serving the challenges, choosing the names and reloading the TLS listener
+## are the server's (M2, M3); this module decides and fetches.
+use std.net.acme as stdacme
+
+## A CA and the account to use with it (spec 3.4: Let's Encrypt and ZeroSSL by
+## default, any ACME directory allowed).
+pub struct Issuer
+    pub directory str
+    pub contacts List[str]
+    ## External account binding, for CAs that need it (ZeroSSL); "" when not.
+    pub eab_kid str
+    pub eab_hmac str
+    ## Agree to the CA's terms of service. Allium's config makes this explicit.
+    pub agree bool
+    pub options stdacme.Options
+
+## What `ensure` did, and the certificate to serve.
+pub struct Result
+    pub decision Decision
+    pub chain str
+    pub key_pem str
+    pub state State
+
+## Why `ensure` failed: the storage, or the CA (with its kind, so the caller
+## can tell a rate limit from a refused challenge).
+pub error enum AutoError
+    Storage(err StoreError) "{err}"
+    Ca(err stdacme.AcmeError) "{err}"
+    Locked(by str) "another node is renewing this certificate ({by})"
+
+## Seconds after which a lock is treated as left by a dead node.
+LOCK_STALE := 600
+
+## Connects to the issuer with the stored account, registering it the first time.
+pub fn client(st Store, iss Issuer) stdacme.Client ! AutoError
+    key := st.account_key(iss.directory, iss.contacts) else err
+        return AutoError.Storage(err: err)
+    mut c := stdacme.connect(iss.directory, key, iss.options) else err
+        return AutoError.Ca(err: err)
+    url := st.account_url(iss.directory, iss.contacts) else err
+        return AutoError.Storage(err: err)
+    if url != ""
+        c.account = url
+        return c
+    mut acct := ""
+    if iss.eab_kid != ""
+        acct = c.register_eab(iss.contacts, iss.agree, iss.eab_kid, iss.eab_hmac) else err
+            return AutoError.Ca(err: err)
+    else
+        acct = c.register(iss.contacts, iss.agree) else err
+            return AutoError.Ca(err: err)
+    st.save_account(iss.directory, iss.contacts, acct) else err
+        return AutoError.Storage(err: err)
+    c
+
+## Makes sure the certificate for `names` is current: does nothing while it
+## is fresh or backing off, otherwise obtains or renews it under the
+## cluster lock, records the outcome (failures back off, spec 3.4) and
+## returns what to serve. `now` is Unix seconds.
+pub fn ensure(
+    st Store,
+    iss Issuer,
+    names List[str],
+    solver stdacme.Solver,
+    now int,
+) Result ! AutoError
+    s := st.load_state(iss.directory, names) else err
+        return AutoError.Storage(err: err)
+    have := st.load_cert(iss.directory, names) else err
+        return AutoError.Storage(err: err)
+    d := due(s, have != none, now)
+    if d == Decision.Wait or d == Decision.BackingOff
+        chain, key := have else ("", "")
+        return Result(decision: d, chain: chain, key_pem: key, state: s)
+    l := st.lock(names[0], now, LOCK_STALE) else err
+        return AutoError.Locked(by: err.message)
+    out := renew(st, iss, names, solver, s, have, now) else err
+        st.unlock(l)
+        return err
+    st.unlock(l)
+    out
+
+fn renew(
+    st Store,
+    iss Issuer,
+    names List[str],
+    solver stdacme.Solver,
+    s0 State,
+    have (str, str)?,
+    now int,
+) Result ! AutoError
+    mut s := s0
+    d := if have == none then Decision.Obtain else Decision.Renew
+    mut c := client(st, iss)?
+    mut replaces := ""
+    if old := have
+        chain, _ := old
+        if info := stdacme.cert_info(chain)
+            replaces = stdacme.cert_id(info) else ""
+        else
+            replaces = ""
+    got := c.obtain(names, solver, replaces) else err
+        s.failures += 1
+        s.next_try = now + backoff(s.failures, err.retry_after)
+        s.last_error = err.message
+        st.save_state(iss.directory, s) else serr
+            return AutoError.Storage(err: serr)
+        return AutoError.Ca(err: err)
+    key_pem := stdacme.key_pem(got.key) else err
+        return AutoError.Ca(err: err)
+    st.save_cert(iss.directory, names, got.chain, key_pem) else err
+        return AutoError.Storage(err: err)
+    window := c.renewal_window(got.info) else none
+    s = State.fresh(names)
+    s.not_before = got.info.not_before
+    s.not_after = got.info.not_after
+    s.renew_at = renewal_time(got.info, window, random.float())
+    if w := window
+        s.ari_start = w.start
+        s.ari_end = w.end
+        s.ari_next = now + w.retry_after
+    st.save_state(iss.directory, s) else err
+        return AutoError.Storage(err: err)
+    Result(decision: d, chain: got.chain, key_pem: key_pem, state: s)
