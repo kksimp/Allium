@@ -1,0 +1,143 @@
+## `dns desec TOKEN`: the deSEC API (desec.io). The domain is the one of
+## the token's account that owns the name (`?owns_qname=`). deSEC keeps one
+## record set per name and type, so the challenge value is added to the
+## set's other values and taken out of it again, which lets a wildcard and
+## its base name be proved one after the other. deSEC's smallest TTL is 3600
+## seconds; it is used for new sets.
+use route
+use std.net.dns
+
+DESEC_TTL := 3600
+
+fn desec_present(d route.Dns, e Env, name str, value str) bool ! str
+    domain := desec_domain(d, e, name) else err
+        return err.msg
+    sub := desec_subname(name, domain)
+    have := desec_values(d, e, domain, sub)?
+    if not have.values.contains(value)
+        mut next := have.values
+        next.push(value)
+        _ := desec_call(
+            d,
+            e,
+            "PATCH",
+            "/domains/{domain}/rrsets/",
+            desec_body(sub, have.ttl, next),
+        )?
+    servers := zone_servers(e, domain)
+    if servers.len() > 0
+        dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
+            return "{err}"
+    true
+
+fn desec_remove(d route.Dns, e Env, name str, value str) bool ! str
+    domain := desec_domain(d, e, name) else err
+        return err.msg
+    sub := desec_subname(name, domain)
+    have := desec_values(d, e, domain, sub)?
+    if have.values.contains(value)
+        # An empty list deletes the set.
+        rest := have.values.filter(|v| v != value)
+        _ := desec_call(
+            d,
+            e,
+            "PATCH",
+            "/domains/{domain}/rrsets/",
+            desec_body(sub, have.ttl, rest),
+        )?
+    true
+
+## The TXT values of one record set, unquoted, and its TTL.
+struct TxtSet
+    values List[str]
+    ttl int
+
+## The domain of the account that holds `name`.
+fn desec_domain(d route.Dns, e Env, name str) str ! Fail
+    got := desec_call(d, e, "GET", "/domains/?owns_qname={name}", "") else err
+        return Fail(msg: err)
+    none_found := Fail(msg: "no deSEC domain of this token holds {name}")
+    if got.status != 200
+        return none_found
+    doc := parse_json(got.body) else return none_found
+    first := result_list(Json.Obj([JsonMember(
+        key: "result",
+        value: doc,
+    )])).first() else return none_found
+    first.str("name") else return none_found
+
+## `name` relative to `domain`: `_acme-challenge.www` for
+## `_acme-challenge.www.example.com` in `example.com`.
+fn desec_subname(name str, domain str) str
+    if name == domain
+        return ""
+    name.strip_suffix(".{domain}") else name
+
+fn desec_values(d route.Dns, e Env, domain str, sub str) TxtSet ! str
+    got := desec_call(d, e, "GET", "/domains/{domain}/rrsets/{sub}/TXT/", "")?
+    if got.status == 404
+        return TxtSet(values: [], ttl: DESEC_TTL)
+    doc := parse_json(got.body) else return "deSEC answered {got.status} with no JSON"
+    mut values := List[str]()
+    if recs := doc.get("records")
+        if items := recs.as_arr()
+            for r in items
+                if s := r.as_str()
+                    values.push(unquote(s))
+    ttl := if t := doc.get("ttl") then (t.as_int() else DESEC_TTL) else DESEC_TTL
+    TxtSet(values: values, ttl: ttl)
+
+## The body of a bulk PATCH that sets the TXT values of `sub`.
+fn desec_body(sub str, ttl int, values List[str]) str
+    mut o := Json.Obj([])
+    o.set("subname", Json.Str(sub))
+    o.set("type", Json.Str("TXT"))
+    o.set("ttl", Json.Num(ttl.to_float()))
+    o.set("records", Json.Arr([Json.Str("\"{v}\"") for v in values]))
+    Json.Arr([o]).to_text()
+
+fn unquote(s str) str
+    t := s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\"")
+        return t.slice(1, t.len() - 1)
+    t
+
+## One API call. deSEC limits how fast an account may write; a 429 answer
+## is waited out (its `Retry-After`, at most a minute) and tried again.
+## Fails on any other answer outside 200-299 except 404.
+fn desec_call(d route.Dns, e Env, method str, path str, body str) net.Response ! str
+    mut tries := 0
+    while true
+        mut o := net.options()
+        o.timeout_ms = 30000
+        o.headers["authorization"] = "Token {d.token}"
+        if body != ""
+            o.headers["content-type"] = "application/json"
+            o.body = body
+        got := net.request(method, "{e.desec_api}{path}", o) else err
+            return "deSEC: {err}"
+        if got.status == 429 and tries < 5
+            tries += 1
+            wait := (got.headers.get("retry-after") else "5").trim().to_int() else 5
+            time.sleep_ms(if wait < 1 then 1000 elif wait > 60 then 60000 else wait * 1000)
+            continue
+        if got.status == 404 or (got.status >= 200 and got.status < 300)
+            return got
+        return "deSEC answered {got.status}: {got.body.trim()}"
+    unreachable("the loop returns")
+
+@test fn desec_requests()
+    assert_eq(
+        desec_subname("_acme-challenge.www.example.com", "example.com"),
+        "_acme-challenge.www",
+    )
+    assert_eq(desec_subname("_acme-challenge.example.com", "example.com"), "_acme-challenge")
+    assert_eq(
+        desec_body("_acme-challenge", 3600, ["abc", "def"]),
+        "[\{\"subname\":\"_acme-challenge\",\"type\":\"TXT\",\"ttl\":3600,\"records\":[\"\\\"abc\\\"\",\"\\\"def\\\"\"]}]",
+    )
+    assert_eq(
+        desec_body("_acme-challenge", 3600, []),
+        "[\{\"subname\":\"_acme-challenge\",\"type\":\"TXT\",\"ttl\":3600,\"records\":[]}]",
+    )
+    assert_eq(unquote("\"abc\""), "abc")
