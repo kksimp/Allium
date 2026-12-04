@@ -282,9 +282,11 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
     if r.path == "/config" and post
         dry := r.query.split("&").contains("dry_run=1")
             or r.query.split("&").contains("dry_run=true")
-        c := config.parse(r.body, path) else err
-            return AdminReply(status: 400, body: json_error(["{err}"]))
-        return apply_reply(c, r.body, "api", dry, started, sh)
+        got := config_of_body(r.body, path) else err
+            return AdminReply(status: 400, body: json_error(err.split("\n")))
+        return apply_reply(got.0, got.1, "api", dry, started, sh)
+    if r.path.starts_with("/config/") and r.path != "/config/text"
+        return block_reply(r, path, started, sh)
     if r.path == "/reload" and post
         c := config.load(path) else err
             return AdminReply(status: 400, body: json_error(["{err}"]))

@@ -342,7 +342,8 @@ fn live_of(c config.Config, plan route.Plan) Live
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
         geo: geo_of(c),
-        streams: [st.to_json().to_text() for st in c.streams].join("\n"),
+        # As text, so where the blocks were written doesn't count as a change.
+        streams: config.render(config.Config(streams: c.streams)),
     )
 
 ## The `geoip` database of `c` (checked before), or an empty one.

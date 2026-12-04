@@ -1,0 +1,286 @@
+## The admin API's configuration as JSON, and changes to one block
+## (spec 3.8): `POST /config` takes the structured model as well as text,
+## and `/config/KIND/KEY` reads, replaces or removes one site, upstream,
+## chain or stream. Every change is written out as `allium.conf` text
+## (`config.render`) and read again, so it is checked by exactly the rules
+## a file is.
+use config
+use route
+
+## The configuration in a request body: JSON (the structured model) when
+## it starts with `{`, else `allium.conf` text.
+fn config_of_body(body str, path str)(config.Config, str) ! str
+    if not body.trim_start().starts_with("\{")
+        c := config.parse(body, path) else err
+            return "{err}"
+        return (c, body)
+    doc := parse_json(body) else err
+        return "the body is not JSON: {err}"
+    model := config.Config.from_json(with_positions(doc, false)) else err
+        return "the JSON is not a configuration model: {err}"
+    checked_model(model, path)
+
+## `j` with an empty `at` (where it was written) added to each object that
+## has none, so JSON written by hand need not give positions. The objects
+## of a `values` map are slots, not model objects, and are left alone.
+@allow("expr.match.3") fn with_positions(j Json, slots bool) Json
+    match j
+        Json.Obj(members) =>
+            mut out := [
+                JsonMember(key: m.key, value: with_positions(
+                    m.value,
+                    m.key == "values" and not slots,
+                ))
+                for m in members
+            ]
+            if not slots
+                and not members.any(|m| m.key == "at")
+                and not members.any(|m| m.key == "kind")
+                out.push(JsonMember(key: "at", value: NO_POS))
+            Json.Obj(out)
+        Json.Arr(items) => Json.Arr([with_positions(x, false) for x in items])
+        _ => j
+
+NO_POS := Json.Obj([
+    JsonMember(key: "file", value: Json.Str("")),
+    JsonMember(key: "line", value: Json.Num(0.0)),
+    JsonMember(key: "col", value: Json.Num(0.0)),
+])
+
+## `model` written out and read again: the configuration and its text.
+fn checked_model(model config.Config, path str)(config.Config, str) ! str
+    text := config.render(model)
+    c := config.parse(text, path) else err
+        return "{err}"
+    (c, text)
+
+## The kinds of block `/config/KIND/KEY` names.
+BLOCK_KINDS := ["sites", "upstreams", "chains", "streams"]
+
+## `/config/KIND/KEY`: GET reads the block as JSON, PUT puts the block in
+## the body (text or JSON) in its place or adds it, DELETE removes it.
+fn block_reply(r AdminReq, path str, started route.Plan, sh Shared) AdminReply
+    rest := r.path.slice(8, r.path.len())
+    slash := rest.find("/") else return AdminReply(
+        status: 404,
+        body: json_error(["write /config/KIND/KEY, with KIND sites, upstreams, chains or streams"]),
+    )
+    kind := rest.slice(0, slash)
+    key := rest.slice(slash + 1, rest.len())
+    if not BLOCK_KINDS.contains(kind) or key == ""
+        return AdminReply(
+            status: 404,
+            body: json_error(["no such admin path {r.path}; KIND is sites, upstreams, chains or streams"]),
+        )
+    h := sh.history.get()
+    if h.len() == 0
+        return AdminReply(status: 404, body: json_error(["no configuration yet"]))
+    doc := parse_json(h[h.len() - 1].json) else return AdminReply(
+        status: 500,
+        body: json_error(["the stored configuration is not JSON"]),
+    )
+    cur := config.Config.from_json(doc) else err
+        return AdminReply(status: 500, body: json_error(["{err}"]))
+    dry := r.query.split("&").contains("dry_run=1") or r.query.split("&").contains("dry_run=true")
+    if r.method == "GET" or r.method == "HEAD"
+        found := block_json(cur, kind, key) else return AdminReply(
+            status: 404,
+            body: json_error(["no {singular(kind)} {key}"]),
+        )
+        return AdminReply(status: 200, body: found.to_text())
+    if r.method == "DELETE"
+        mut next := cur
+        if not remove_block(mut next, kind, key)
+            return AdminReply(status: 404, body: json_error(["no {singular(kind)} {key}"]))
+        got := checked_model(next, path) else err
+            return AdminReply(status: 400, body: json_error(err.split("\n")))
+        return apply_reply(got.0, got.1, "api: remove {singular(kind)} {key}", dry, started, sh)
+    if r.method == "PUT"
+        one := one_block(r.body, kind, path) else err
+            return AdminReply(status: 400, body: json_error(err.split("\n")))
+        if not names_block(one, kind, key)
+            return AdminReply(
+                status: 400,
+                body: json_error(["the body is {singular(kind)} {block_key(one, kind)}, not {key}"]),
+            )
+        mut next := cur
+        put_block(mut next, one, kind, key)
+        got := checked_model(next, path) else err
+            return AdminReply(status: 400, body: json_error(err.split("\n")))
+        return apply_reply(got.0, got.1, "api: put {singular(kind)} {key}", dry, started, sh)
+    AdminReply(
+        status: 405,
+        body: json_error(["{r.method} is not allowed on {r.path}; use GET, PUT or DELETE"]),
+    )
+
+fn singular(kind str) str
+    kind.strip_suffix("s") else kind
+
+## A configuration holding the one block of `kind` in `body`, which is
+## `allium.conf` text or the block's JSON.
+fn one_block(body str, kind str, path str) config.Config ! str
+    if body.trim_start().starts_with("\{")
+        raw := parse_json(body) else err
+            return "the body is not JSON: {err}"
+        doc := with_positions(raw, false)
+        mut m := config.Config()
+        if kind == "sites"
+            site := config.Site.from_json(doc) else err
+                return "the JSON is not a site: {err}"
+            m.sites = [site]
+        elif kind == "upstreams"
+            one := config.Upstream.from_json(doc) else err
+                return "the JSON is not an upstream: {err}"
+            m.upstreams = [one]
+        elif kind == "chains"
+            one := config.Chain.from_json(doc) else err
+                return "the JSON is not a chain: {err}"
+            m.chains = [one]
+        else
+            one := config.Stream.from_json(doc) else err
+                return "the JSON is not a stream: {err}"
+            m.streams = [one]
+        got := checked_model(m, path)?
+        return got.0
+    c := config.parse(body, path) else err
+        return "{err}"
+    counts := [c.sites.len(), c.upstreams.len(), c.chains.len(), c.streams.len()]
+    want := BLOCK_KINDS.index_of(kind) else 0
+    mut total := 0
+    for n in counts
+        total += n
+    if total != 1 or counts[want] != 1 or c.global.len() > 0
+        return "the body must hold exactly one {singular(kind)} and nothing else"
+    c
+
+## The key a block is named by: a site's or stream's first address, an
+## upstream's or chain's name.
+fn block_key(c config.Config, kind str) str
+    match kind
+        "sites" => if c.sites.len() > 0 then address_key(c.sites[0].addresses) else ""
+        "upstreams" => if c.upstreams.len() > 0 then c.upstreams[0].name else ""
+        "chains" => if c.chains.len() > 0 then c.chains[0].name else ""
+        _ => if c.streams.len() > 0 then address_key(c.streams[0].addresses) else ""
+
+fn address_key(addrs List[config.Address]) str
+    if addrs.len() == 0
+        return ""
+    a := addrs[0]
+    if a.text != ""
+        return a.text
+    config.render(config.Config(sites: [config.Site(addresses: [a], at: config.Pos())])).lines()[0]
+
+## Whether one of `addrs` is `key`: as written, `HOST:PORT`, or the host.
+fn has_address(addrs List[config.Address], key str) bool
+    addrs.any(|a| a.text == key or "{a.host}:{a.port}" == key or (a.host != "" and a.host == key))
+
+## Whether the one block of `one` is block `key` of `kind`.
+fn names_block(one config.Config, kind str, key str) bool
+    match kind
+        "sites" => one.sites.len() > 0 and has_address(one.sites[0].addresses, key)
+        "streams" => one.streams.len() > 0 and has_address(one.streams[0].addresses, key)
+        _ => block_key(one, kind) == key
+
+## The block `key` of `kind` as JSON.
+fn block_json(c config.Config, kind str, key str) Json?
+    match kind
+        "sites" =>
+            for s in c.sites
+                if has_address(s.addresses, key)
+                    return s.to_json()
+        "upstreams" =>
+            for u in c.upstreams
+                if u.name == key
+                    return u.to_json()
+        "chains" =>
+            for ch in c.chains
+                if ch.name == key
+                    return ch.to_json()
+        _ =>
+            for st in c.streams
+                if has_address(st.addresses, key)
+                    return st.to_json()
+    none
+
+## Removes block `key` of `kind`; false when there is none.
+fn remove_block(mut c config.Config, kind str, key str) bool
+    match kind
+        "sites" =>
+            n := c.sites.len()
+            c.sites = c.sites.filter(|s| not has_address(s.addresses, key))
+            return c.sites.len() != n
+        "upstreams" =>
+            n := c.upstreams.len()
+            c.upstreams = c.upstreams.filter(|u| u.name != key)
+            return c.upstreams.len() != n
+        "chains" =>
+            n := c.chains.len()
+            c.chains = c.chains.filter(|ch| ch.name != key)
+            return c.chains.len() != n
+        _ =>
+            n := c.streams.len()
+            c.streams = c.streams.filter(|st| not has_address(st.addresses, key))
+            return c.streams.len() != n
+
+## Puts the one block of `one` in place of block `key`, or adds it.
+fn put_block(mut c config.Config, one config.Config, kind str, key str)
+    if kind == "sites"
+        for i in 0..c.sites.len()
+            if has_address(c.sites[i].addresses, key)
+                c.sites[i] = one.sites[0]
+                return
+        c.sites.push(one.sites[0])
+    elif kind == "upstreams"
+        for i in 0..c.upstreams.len()
+            if c.upstreams[i].name == key
+                c.upstreams[i] = one.upstreams[0]
+                return
+        c.upstreams.push(one.upstreams[0])
+    elif kind == "chains"
+        for i in 0..c.chains.len()
+            if c.chains[i].name == key
+                c.chains[i] = one.chains[0]
+                return
+        c.chains.push(one.chains[0])
+    else
+        for i in 0..c.streams.len()
+            if has_address(c.streams[i].addresses, key)
+                c.streams[i] = one.streams[0]
+                return
+        c.streams.push(one.streams[0])
+
+@test fn puts_and_removes_blocks()
+    base := config.parse(
+        "upstream api\n    server 10.0.0.1:80\n\nexample.com\n    proxy -> api\n",
+        "t",
+    ) else err
+        unreachable("{err}")
+    one := one_block(
+        "upstream api\n    server 10.0.0.2:80\n    server 10.0.0.3:80\n",
+        "upstreams",
+        "t",
+    ) else err
+        unreachable(err)
+    assert_eq(block_key(one, "upstreams"), "api")
+    mut next := base
+    put_block(mut next, one, "upstreams", "api")
+    got := checked_model(next, "t") else err
+        unreachable(err)
+    c := got.0
+    assert_eq(c.upstreams[0].servers.len(), 2)
+    assert(got.1.contains("server http://10.0.0.3:80"))
+    site := one_block(SITE_JSON, "sites", "t") else err
+        unreachable(err)
+    assert_eq(block_key(site, "sites"), "b.example.com")
+    mut more := c
+    put_block(mut more, site, "sites", "b.example.com")
+    assert_eq(more.sites.len(), 2)
+    assert(remove_block(mut more, "sites", "example.com"))
+    assert(not remove_block(mut more, "sites", "nowhere.example.com"))
+    two := "upstream a\n    server 1.2.3.4:80\n\nchain b\n    header X-A 1\n"
+    _ := one_block(two, "upstreams", "t") else err
+        assert(err.contains("exactly one"))
+        return
+    unreachable("a body with two blocks was taken")
+
+SITE_JSON := r"""{"addresses":[{"host":"b.example.com","port":443,"https":true,"redirect_http":true,"text":"b.example.com"}],"settings":[{"name":"respond","values":{"status":{"kind":"Status","code":204}},"children":[]}],"routes":[]}"""

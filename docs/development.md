@@ -84,6 +84,7 @@ config/               configuration (docs/config.md): read in this order
   values.ail          reading durations, sizes, rates, targets, matchers
   build.ail           the tree to the model, and every rule a file must follow
   model.ail           the structured model and its JSON form
+  render.ail          the model written back as text, so JSON is checked as a file is
   diag.ail            problems, `FILE:LINE:COL` text, did-you-mean
   fmt.ail             `allium fmt`
   nginx.ail, import.ail   reading nginx files; `allium import`

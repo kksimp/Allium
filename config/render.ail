@@ -1,0 +1,197 @@
+## The structured model written back as `allium.conf` text (spec 4.5). The
+## admin API takes a configuration as JSON by writing it out with `render`
+## and reading the text again, so JSON is checked by exactly the rules a
+## file is; a model that `render` can't write fails that reading.
+
+## `c` as configuration text, in the canonical layout.
+pub fn render(c Config) str
+    mut out := List[str]()
+    if c.global.len() > 0
+        out.push("global")
+        settings_lines(c.global, "G", 1, mut out)
+        out.push("")
+    for u in c.upstreams
+        if u.name == ""
+            continue
+        out.push("upstream {bare_word(u.name)}")
+        for sv in u.servers
+            mut line := "    server {dest_text(sv.target)}"
+            if sv.weight != 1
+                line = "{line} weight {sv.weight}"
+            if sv.max_fails != 0
+                line = "{line} max_fails {sv.max_fails}"
+            if sv.backup
+                line = "{line} backup"
+            if sv.down
+                line = "{line} down"
+            out.push(line)
+        settings_lines(u.settings, "U", 1, mut out)
+        out.push("")
+    for ch in c.chains
+        out.push("chain {bare_word(ch.name)}")
+        settings_lines(ch.settings, "C", 1, mut out)
+        out.push("")
+    for st in c.streams
+        out.push("stream {[address_text(a) for a in st.addresses].join(", ")}")
+        settings_lines(st.settings, "T", 1, mut out)
+        out.push("")
+    for s in c.sites
+        out.push([address_text(a) for a in s.addresses].join(", "))
+        settings_lines(s.settings, "S", 1, mut out)
+        route_lines(s.routes, 1, mut out)
+        out.push("")
+    while out.len() > 0 and out[out.len() - 1] == ""
+        out.pop()
+    "{out.join("\n")}\n"
+
+fn route_lines(rs List[Route], depth int, mut out List[str])
+    pad := "    ".repeat(depth)
+    for r in rs
+        out.push("{pad}{[m.text() for m in r.matchers].join(", ")}")
+        settings_lines(r.settings, "R", depth + 1, mut out)
+        route_lines(r.routes, depth + 1, mut out)
+
+fn settings_lines(ss List[Setting], ctx str, depth int, mut out List[str])
+    pad := "    ".repeat(depth)
+    for st in ss
+        out.push("{pad}{setting_text(st, ctx)}")
+        if st.children.len() > 0
+            inner := if sp := spec_in(st.name, ctx) then sp.block else ctx
+            settings_lines(st.children, inner, depth + 1, mut out)
+
+## One setting's line: its name and its values in the first form they fit.
+fn setting_text(st Setting, ctx str) str
+    sp := spec_in(st.name, ctx) else return st.name
+    for form in sp.forms
+        if line := form_text(form, st.values)
+            return if line == "" then st.name else "{st.name} {line}"
+    # No form fits: written as best it can be, so reading it back says why.
+    mut parts := [st.name]
+    for k, v in st.values
+        parts.push("{k} {value_text(v)}")
+    parts.join(" ")
+
+## The values written in `form`, or none when they don't fit it: a value
+## the form has no place for, or a required one missing.
+fn form_text(form str, values Map[str, Value]) str?
+    elems := elems_of(form)
+    mut used := Set[str]()
+    mut parts := List[str]()
+    for e in elems
+        match e.kind
+            ElemKind.Arrow => parts.push("->")
+            ElemKind.Lit =>
+                if not values.contains(e.lit)
+                    return none
+                used.add(e.lit)
+                parts.push(e.lit)
+            ElemKind.Slot | ElemKind.Option =>
+                if v := values.get(e.name)
+                    if not fits_alts(v, e.alts)
+                        return none
+                    used.add(e.name)
+                    if e.kind == ElemKind.Option
+                        parts.push(e.lit)
+                    parts.push(value_text(v))
+                elif not e.optional
+                    return none
+            ElemKind.Flag =>
+                if values.contains(e.name)
+                    used.add(e.name)
+                    parts.push(e.lit)
+    for k in values.keys()
+        if not used.contains(k)
+            return none
+    parts.join(" ")
+
+## Whether `v` could have been read from a slot of `alts`: literal words
+## must be one of them.
+@allow("expr.match.3") fn fits_alts(v Value, alts List[str]) bool
+    lits := alts.filter(|a| not KINDS.contains(a))
+    if lits.len() == 0 or lits.len() < alts.len()
+        return true
+    match v
+        Value.Text(s) => lits.contains(s)
+        Value.Many(items) => items.all(|x| fits_alts(x, alts))
+        _ => false
+
+## A value as it is written in a file.
+fn value_text(v Value) str
+    match v
+        Value.Text(s) => bare_word(s)
+        Value.Int(n) => "{n}"
+        Value.Float(x) => "{x}"
+        Value.Duration(ms) => duration_text(ms)
+        Value.Size(b) => size_text(b)
+        Value.Rate(count, per_ms) => "{count}/{period_text(per_ms)}"
+        Value.Bool(on) => if on then "on" else "off"
+        Value.Status(code) => "{code}"
+        Value.Dest(t) => dest_text(t)
+        Value.Where(m) => m.text()
+        Value.Many(items) => [value_text(x) for x in items].join(", ")
+
+## A word as is, or quoted when it has spaces or characters the syntax
+## gives a meaning to.
+fn bare_word(s str) str
+    if s == "" or s == "->" or s.starts_with("#")
+        return quote(s)
+    for c in s.chars()
+        if c == ' ' or c == '\t' or c == ',' or c == '"' or c == '\\' or c == '\n' or c == '\r'
+            return quote(s)
+    s
+
+fn dest_text(t Target) str
+    if t.upstream != ""
+        return t.upstream
+    t.text()
+
+fn address_text(a Address) str
+    if a.text != ""
+        return a.text
+    if a.host == ""
+        return ":{a.port}"
+    if a.port == 0
+        return a.host
+    "{a.host}:{a.port}"
+
+fn duration_text(ms int) str
+    for unit in [("w", 604800000), ("d", 86400000), ("h", 3600000), ("m", 60000), ("s", 1000)]
+        if ms > 0 and ms % unit.1 == 0
+            return "{ms / unit.1}{unit.0}"
+    "{ms}ms"
+
+fn size_text(b int) str
+    for unit in [("tb", 1099511627776), ("gb", 1073741824), ("mb", 1048576), ("kb", 1024)]
+        if b > 0 and b % unit.1 == 0
+            return "{b / unit.1}{unit.0}"
+    "{b}b"
+
+fn period_text(ms int) str
+    match ms
+        1000 => "s"
+        60000 => "min"
+        3600000 => "hour"
+        86400000 => "day"
+        _ => "s"
+
+@needs(fs) @test fn renders_what_it_read()
+    for name in [
+        "1-static-https",
+        "2-spa-api",
+        "3-proxy-balance-ws",
+        "4-php-fpm",
+        "5-stream-ratelimit",
+    ]
+        text := fs.read_text("testdata/nginx-{name}.golden") else unreachable("no golden {name}")
+        round_trips(text)
+    round_trips(SPEC_EXAMPLE)
+
+## Reading the rendered text gives the same model: rendered again, the same text.
+fn round_trips(text str)
+    first := parse_with(text, "a", {}) else err
+        unreachable("the text doesn't parse: {err}")
+    again := render(first)
+    second := parse_with(again, "a", {}) else err
+        unreachable("the rendered text doesn't parse: {err}\n{again}")
+    assert_eq(render(second), again)
+    assert_eq(second.summary(), first.summary())

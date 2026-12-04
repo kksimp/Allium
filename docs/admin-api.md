@@ -37,7 +37,10 @@ the default once AIL's standard library has Unix sockets.
 | `GET /` | the dashboard (below) |
 | `GET /config` | the configuration in force, as JSON (the structured model of spec section 4.5) |
 | `GET /config/text` | the text it was loaded from |
-| `POST /config` | checks the `allium.conf` text in the body and puts it in force |
+| `POST /config` | checks the configuration in the body (`allium.conf` text, or the JSON model) and puts it in force |
+| `GET /config/KIND/KEY` | one block as JSON: KIND is `sites`, `upstreams`, `chains` or `streams` |
+| `PUT /config/KIND/KEY` | puts the block in the body (text or JSON) in place of that one, or adds it |
+| `DELETE /config/KIND/KEY` | removes that block |
 | `POST /config?dry_run=1` | only checks it, and shows what would change |
 | `POST /reload` | loads the configuration file again, as `SIGHUP` does |
 | `POST /stop` | finishes the requests in flight and stops, as `SIGTERM` does |
@@ -54,6 +57,35 @@ reason. A configuration sent to the API can't use `include`, since nothing is
 read from disk; and it is not written to the configuration file, so a later
 `SIGHUP`, `POST /reload` or a change seen by `watch on` goes back to the
 file.
+
+## Changing one block
+
+`/config/KIND/KEY` reads, replaces or removes one block of the
+configuration in force, so an agent can change one site without sending
+the whole file. A site or stream is named by one of its addresses: as
+written (`https://shop.example.com`), as `HOST:PORT`, or by its host alone.
+An upstream or chain is named by its name:
+
+```
+printf 'upstream api\n    server 10.0.0.5:8080\n    server 10.0.0.6:8080\n' |
+    curl -X PUT --data-binary @- http://127.0.0.1:2019/config/upstreams/api
+curl -X DELETE http://127.0.0.1:2019/config/sites/old.example.com
+```
+
+The body of a `PUT` holds exactly that one block, as text or as JSON in the
+shape `GET` returns. The whole configuration is then checked and put in
+force as with `POST /config`, with the same answer; `?dry_run=1` only
+checks it and shows the lines that would change. A body whose block has a
+different key is refused with 400, and a key with no block with 404.
+
+## Configuration as JSON
+
+`POST /config` and `PUT` take the structured model (spec section 4.5) as
+well as text: a body that starts with `{` is JSON in the shape
+`GET /config` returns, with every field present except the positions
+(`at`), which may be left out. Allium writes the model out as
+`allium.conf` text and reads that again, so JSON is checked by exactly the
+rules a file is, and the history keeps the text.
 
 ## Checking a change first
 
@@ -208,7 +240,6 @@ get their automatic certificates within seconds, without a restart.
 
 ## Not built yet
 
-- Patching part of the configuration, and sending it as JSON instead of text.
 - The Docker provider over the Unix socket, and Kubernetes over the API
   server's HTTPS port (above).
 - TLS to Redis (`rediss://`), and watching a key instead of reading it on a
