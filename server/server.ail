@@ -92,6 +92,9 @@ pub BUILT := {
     "add_prefix",
     "server",
     "tokens",
+    "mcp",
+    "allow_tools",
+    "deny_tools",
     "cache",
     "size",
     "semantic",
@@ -485,16 +488,16 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             sh.inflight.add(-1)
             if tun := reply.tunnel
                 drop_tunnel(tun)
-            log_one(sh, live, t, req, reply.status, 0, reply.upstream)
+            log_one(sh, live, t, req, reply, 0)
             break
         sh.inflight.add(-1)
         if tun := reply.tunnel
             # A WebSocket: the connection is the tunnel's until it ends, and
             # is logged then, with every byte sent to the client.
             moved := run_tunnel(conn, rd.take(), tun)
-            log_one(sh, live, t, req, reply.status, sent + moved, reply.upstream)
+            log_one(sh, live, t, req, reply, sent + moved)
             break
-        log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+        log_one(sh, live, t, req, reply, sent)
         rd.read_ms = live.header_ms
         if not keep
             break
@@ -535,14 +538,15 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
     ka := m.get(req.path)?
     msg.data(200, "text/plain", ka.to_bytes())
 
-fn log_one(sh Shared, live Live, t Target, req msg.Request, status int, bytes int, upstream str)
+fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, bytes int)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
         req: req,
-        status: status,
+        status: reply.status,
         bytes: bytes,
         ms: ms,
-        upstream: upstream,
+        upstream: reply.upstream,
+        notes: reply.notes_now(),
     ))
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
@@ -605,7 +609,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     reply := answer(ctx, req, t)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
-    log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+    log_one(sh, live, t, req, reply, sent)
 
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
 fn h2_send(s http2.Stream, method str, r msg.Reply) int

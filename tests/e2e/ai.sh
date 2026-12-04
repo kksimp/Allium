@@ -31,6 +31,7 @@ http=$base; m1=$((base + 1)); m2=$((base + 2)); s1=$((base + 3)); s2=$((base + 4
 cat > "$work/allium.conf" <<CONF
 global
     grace 1s
+    log $work/access.log format json
 
 :$http
     /v1/*
@@ -60,6 +61,10 @@ global
             semantic similar
             embeddings http://127.0.0.1:$m2/v1/embeddings
             threshold 0.9
+    /tools/*
+        mcp -> 127.0.0.1:$m1, 127.0.0.1:$m2
+            strip_prefix /tools
+            deny_tools wipe
 CONF
 
 "$work/model" m1 "127.0.0.1:$m1" & pids+=($!)
@@ -145,6 +150,40 @@ expect "cache stream" "$(xc < "$work/s2.h") $([ "$s1" = "$s2" ] && echo same) $(
 post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"tell me a joke about cats please"}]}' -o /dev/null
 expect "cache similar" "$(post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"please tell me a joke about cats"}]}' -D - -o /dev/null | xc)" "HIT; similar"
 expect "cache not similar" "$(post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"what is the weather in paris"}]}' -D - -o /dev/null | xc)" "MISS"
+
+# The MCP gateway (Streamable HTTP).
+rpc() { # BODY [CURL ARGS...]
+    local body=$1; shift
+    curl_ -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$body" "$@" "$H/tools/mcp"
+}
+hdr() { tr -d '\r' | awk -F': ' -v n="$1" 'tolower($1)==n{print $2}'; }
+rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' -D "$work/init.h" -o /dev/null
+sid="$(hdr mcp-session-id < "$work/init.h")"
+expect "mcp session" "$([ -n "$sid" ] && echo set)" "set"
+on="$(for i in 1 2 3 4; do rpc '{"jsonrpc":"2.0","id":2,"method":"ping"}' -H "Mcp-Session-Id: $sid" -D - -o /dev/null | hdr x-served-by; done | sort -u | tr '\n' ' ')"
+expect "mcp session stays on its server" "$on" "${sid%-1} "
+list="$(rpc '{"jsonrpc":"2.0","id":3,"method":"tools/list"}' -H "Mcp-Session-Id: $sid")"
+expect "mcp tools/list filtered" "$(echo "$list" | grep -o '"name":"[a-z]*"' | tr '\n' ' ')" '"name":"echo" "name":"add" '
+expect "mcp denied tool" "$(rpc '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wipe","arguments":{}}}' -H "Mcp-Session-Id: $sid" | grep -o '"id":4,"error":{"code":-32602')" '"id":4,"error":{"code":-32602'
+expect "mcp allowed tool" "$(rpc '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}' -H "Mcp-Session-Id: $sid" | grep -o 'ran echo')" "ran echo"
+sse="$(rpc '{"jsonrpc":"2.0","id":6,"method":"tools/list"}' -H "Mcp-Session-Id: $sid" -H 'x-mock-sse: 1')"
+expect "mcp tools/list filtered in events" "$(echo "$sse" | grep '^data: ' | grep -o '"name":"[a-z]*"' | tr '\n' ' ')" '"name":"echo" "name":"add" '
+# The older SSE transport: the endpoint comes back with the route's prefix,
+# and answers arrive on the stream, filtered.
+curl_ -N --max-time 4 -o "$work/sse.out" "$H/tools/sse" &
+ssep=$!
+for _ in $(seq 40); do grep -q '^data: ' "$work/sse.out" 2>/dev/null && break; sleep 0.1; done
+ep="$(grep '^data: ' "$work/sse.out" | head -1 | cut -c7-)"
+expect "mcp sse endpoint" "$(echo "$ep" | cut -d'?' -f1)" "/tools/messages"
+expect "mcp sse post" "$(curl_ -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":9,"method":"tools/list"}' "$H$ep")" "202"
+for _ in $(seq 40); do grep -q '"id":9' "$work/sse.out" 2>/dev/null && break; sleep 0.1; done
+expect "mcp sse answer filtered" "$(grep '"id":9' "$work/sse.out" | grep -o '"name":"[a-z]*"' | tr '\n' ' ')" '"name":"echo" "name":"add" '
+kill "$ssep" 2>/dev/null; wait "$ssep" 2>/dev/null
+
+# The JSON access log names MCP tools and model token counts.
+sleep 0.3
+expect "log mcp tool" "$(grep -c '"mcp_tool":"echo"' "$work/access.log")" "1"
+expect "log tokens" "$(grep -q '"tokens_in":4,"tokens_out":40' "$work/access.log" && echo yes)" "yes"
 
 echo "ai e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

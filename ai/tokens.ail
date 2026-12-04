@@ -159,9 +159,13 @@ pub fn count(q Quotas, cs List[Charge], mut r msg.Reply)
     r.set("x-ratelimit-limit-tokens", "{lim}")
     r.set("x-ratelimit-remaining-tokens", "{left}")
     ctype := r.header("content-type") else ""
-    watch(mut r, ctype, |u| charge_all(q, cs, u))
+    notes := r.notes_cell()
+    watch(mut r, ctype, |u| charge_all(q, cs, u, notes))
 
-fn charge_all(q Quotas, cs List[Charge], u Usage)
+fn charge_all(q Quotas, cs List[Charge], u Usage, notes Mutex[List[msg.Header]])
+    with notes as mut l
+        l.push(msg.Header(name: "tokens_in", value: "{u.input}"))
+        l.push(msg.Header(name: "tokens_out", value: "{u.output}"))
     now := time.now_ms()
     for c in cs
         q.add(c.id, c.per, now, u.total())

@@ -469,13 +469,13 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `websocket` | `websocket on\|off` | a proxy block, an upstream block | Whether WebSocket upgrades are proxied (on by default). |
 | `header_up` | `header_up NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on requests to the backend, or remove it with -Name. |
 | `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
-| `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block | Idle connections kept open to each backend. |
+| `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block, an mcp block | Idle connections kept open to each backend. |
 | `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block | Whether backend certificates are verified (on by default). |
-| `pass_host` | `pass_host on\|off` | a proxy block, an upstream block | Send the client's Host header to the backend (on by default). |
-| `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block | Mark a backend down after this many failed requests in a row. |
-| `fail_timeout` | `fail_timeout DURATION` | a proxy block, an upstream block | How long a failed backend stays marked down. |
-| `strip_prefix` | `strip_prefix PATH` | a proxy block | Remove this prefix from the path before proxying. |
-| `add_prefix` | `add_prefix PATH` | a proxy block | Add this prefix to the path before proxying. |
+| `pass_host` | `pass_host on\|off` | a proxy block, an upstream block, an mcp block | Send the client's Host header to the backend (on by default). |
+| `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |
+| `fail_timeout` | `fail_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long a failed backend stays marked down. |
+| `strip_prefix` | `strip_prefix PATH` | a proxy block, an mcp block | Remove this prefix from the path before proxying. |
+| `add_prefix` | `add_prefix PATH` | a proxy block, an mcp block | Add this prefix to the path before proxying. |
 | `load_header` | `load_header NAME` | a proxy block, an upstream block | The backend response header that reports its queue depth or load. |
 
 ### Upstreams

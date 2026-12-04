@@ -5,6 +5,8 @@ pub struct State
     pub quotas Quotas
     ## Cached model replies (`cache` with `semantic`).
     pub cache Cache
+    ## Which MCP server holds each session.
+    pub sessions Sessions
 
 pub fn new_state() State
-    State(quotas: new_quotas(), cache: new_cache())
+    State(quotas: new_quotas(), cache: new_cache(), sessions: new_sessions())

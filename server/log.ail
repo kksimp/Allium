@@ -22,6 +22,8 @@ pub struct Entry
     pub bytes int
     pub ms float
     pub upstream str = ""
+    ## Extra fields from the handler (`msg.Reply.note`), in the JSON format.
+    pub notes List[msg.Header] = []
 
 MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -144,6 +146,11 @@ fn json_line(e Entry) str
     o.set("user_agent", Json.Str(r.header("user-agent") else ""))
     if e.upstream != ""
         o.set("upstream", Json.Str(e.upstream))
+    for n in e.notes
+        if x := n.value.to_int()
+            o.set(n.name, Json.Num(x.to_float()))
+        else
+            o.set(n.name, Json.Str(n.value))
     o.to_text()
 
 fn iso(ms int) str
