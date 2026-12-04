@@ -38,6 +38,11 @@ pub struct Backend
     pub weight int = 1
     pub backup bool = false
     pub key str
+    ## Idle connections kept open to it (`keepalive`).
+    pub keep int = 32
+    ## Failures in a row that mark it down (`server ... max_fails`), or 0
+    ## for the group's `fail_after`.
+    pub max_fails int = 0
 
 ## The live state of one backend, shared by every connection.
 pub struct Stat
@@ -55,8 +60,6 @@ pub struct Pool
     pub idle Mutex[Map[str, List[net.Conn]]]
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
-    ## How many idle connections to keep per backend.
-    pub keep int = 32
     pub stop Atomic[bool]
 
 ## A pool for the upstreams of `plan`.
@@ -95,6 +98,7 @@ pub struct Group
                                 target: sv.target,
                                 weight: sv.weight,
                                 backup: sv.backup,
+                                max_fails: sv.max_fails,
                                 key: "{u.name}|{sv.target.text()}",
                             ))
                     opts = route.merge(u.settings, opts)
@@ -103,6 +107,9 @@ pub struct Group
             _ => continue
     if name == ""
         name = [b.target.text() for b in backends].join(",")
+    keep := int_opt(opts, "keepalive", "int", 32)
+    for mut b in backends
+        b.keep = keep
     Group(name: name, backends: backends, opts: opts)
 
 ## Sends `req` to the backends of proxy setting `h`, with `s` the settings
@@ -348,7 +355,7 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
     mut kept := false
     with pool.idle as mut idle
         mut l := idle.get(b.key) else List[net.Conn]()
-        if l.len() < pool.keep
+        if l.len() < b.keep
             l.push(conn)
             idle[b.key] = l
             kept = true
@@ -427,7 +434,12 @@ fn end(pool Pool, b Backend)
 
 ## Passive health: a run of failures marks the backend down for a while.
 fn note_failure(pool Pool, g Group, b Backend)
-    after := int_opt(g.opts, "fail_after", "int", FAIL_AFTER)
+    after := if b.max_fails > 0 then b.max_fails else int_opt(
+        g.opts,
+        "fail_after",
+        "int",
+        FAIL_AFTER,
+    )
     timeout := dur_opt(g.opts, "fail_timeout", FAIL_TIMEOUT_MS)
     now := time.now_ms()
     with pool.stats as mut m

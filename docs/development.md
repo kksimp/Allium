@@ -31,8 +31,10 @@ takes about a minute. It prints each step and every failure, and ends with
 | shell | `bash -n` on every script |
 | build | `ail build` writes `.build/allium` |
 | cli tests | each `tests/cli/*.test` against `.build/allium` |
+| e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`) |
 
-`tools/test.sh cli` rebuilds and runs only the command-line tests.
+`tools/test.sh cli` rebuilds and runs only the command-line tests;
+`tools/test.sh e2e` only the end-to-end ones.
 
 ### The AIL toolchain
 
@@ -62,6 +64,12 @@ ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
 cli/                  the command line (docs/cli.md)
+msg/                  the request and reply every protocol shares, HTTP dates
+http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
+route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
+files/                static files: path safety, validators, ranges, listings, media types
+proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool
+server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS, reload
 config/               configuration (docs/config.md): read in this order
   syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
   schema.ail          every setting: where it may appear, its forms, its docs
@@ -76,6 +84,7 @@ fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
+tests/e2e/            end-to-end tests: run.sh drives curl against `allium run` and backend.ail
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
 tools/
   ail.sh              sets up the pinned AIL toolchain
@@ -93,9 +102,9 @@ bench/
 docs/                 the documentation (docs/README.md)
 ```
 
-Each later milestone adds its modules as directories, as listed in the v1
-spec (section 5.2): `listen`, `http1`, `h2`, `h3`, `route`, `mw`, `files`,
-`proxy`, `cache`, `acme`, `provider`, `admin` and `log`. Each module has its
+Each later milestone adds its modules as directories (v1 spec, section
+5.2). HTTP/2 comes from AIL's `std.net.http2`; `h3`, `mw`, `cache`,
+`provider` and `admin` are still to come. Each module has its
 own `@test` functions; protocol modules are also tested against reference
 clients such as curl and h2load.
 

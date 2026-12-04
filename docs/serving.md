@@ -1,0 +1,239 @@
+# Serving
+
+`allium run` reads `allium.conf`, opens a listener for every port its sites
+name, and answers requests until it is stopped. This page describes what the
+server does today: how a request finds its site and route, how files are
+served, HTTPS and HTTP/2, compression, logs, reloads and limits. The reverse
+proxy has a page of its own, [proxy.md](proxy.md).
+
+```
+example.com, www.example.com
+    root /srv/site
+    files
+    compress gzip, br, zstd
+    expires 1h
+    log /var/log/allium/site.log format json
+
+:8080
+    tls off
+    files /var/www
+```
+
+## What is built so far
+
+Allium is being built milestone by milestone (v1 spec, section 6), and the
+configuration format already describes all of v1. A setting that is read but
+not served yet is never ignored: `allium run` refuses the file and names each
+such line, so a rule you wrote is either enforced or reported.
+
+```
+allium.conf:3:5: "limit" is not built yet; remove it to run this configuration
+allium: allium.conf uses settings this build of Allium can't serve yet
+```
+
+| Area | Built | Not built yet |
+|---|---|---|
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS | h2c, HTTP/3, WebSocket and gRPC proxying |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
+| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
+| Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
+| Middleware | `allow`, `deny`, `header`, `expires`, `hsts`, `compress` | `limit`, `auth`, `cors`, `cache`, `errors`, `crawlers`, `tokens` |
+| Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
+
+The settings in the "not built" column, and global settings such as `admin`,
+`metrics`, `workers` and `user`, stop `allium run` with the message above.
+
+## Starting, reloading and stopping
+
+```sh
+allium run                     # allium.conf in this directory
+allium run /etc/allium/allium.conf
+```
+
+`run` checks the whole file first, exactly as `allium check` does, and exits
+with code 1 if anything is wrong. Once the listeners are open it prints
+`allium: serving FILE on ADDRESSES` to standard error.
+
+- **Reload:** send `SIGHUP` (`kill -HUP PID`). Allium reads and checks the
+  file again; if it is valid, each connection switches to the new
+  configuration at its next request, and nothing is dropped. A file with an
+  error is refused and the running configuration stays. Changing which ports
+  are listened on needs a restart.
+- **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
+  lets the requests in flight finish for up to `grace` (10 seconds by
+  default), and exits.
+
+## How a request finds its site
+
+Each port has its own sites. For a request on a port, Allium takes the host
+from the `Host` header (or the HTTP/2 `:authority`), without its port and in
+lower case, and picks:
+
+1. the site that names that host exactly;
+2. otherwise the site with the longest matching wildcard (`*.example.com`
+   matches `api.example.com`, not `example.com`);
+3. otherwise the site written with only a port (`:8080`), which answers every
+   other host;
+4. otherwise nothing: `404` on plain HTTP, `421 Misdirected Request` over TLS.
+
+A site named by a domain also gets port 80, where every request is redirected
+to HTTPS (`301` for `GET` and `HEAD`, `308` for the rest, so a form post keeps
+its method). A plain site that names the same host on port 80 wins over the
+redirect.
+
+Inside the site, the route is chosen by the rules in
+[config.md](config.md#which-route-wins), and its settings (its own, then its
+parents') decide what happens.
+
+## The order of work for one request
+
+1. **Access rules.** `deny` ranges get `403`; once any `allow` is set, only
+   its ranges get in.
+2. **Host and path redirects** (`redirect www.example.com -> example.com`,
+   `redirect /old -> /new`).
+3. **The handler** produces the reply: `files`, `respond`, a `redirect` with
+   no `from`, or `proxy`. A route with no handler of its own uses its
+   parent's; with none at all, the reply is `404`.
+4. **On the way out:** `expires`, `hsts` (HTTPS only), `header` (set, or
+   remove with `-Name`), then `compress`.
+
+## Static files
+
+`files` serves the directory in `root`, or the one written after it
+(`files /var/www`). A path ending in `/` is a directory: its `index` files
+(`index.html` by default) are tried in order. A directory requested without
+the slash is redirected to it, with the query kept.
+
+```
+example.com
+    root /srv/site
+    files
+        browse on
+        hide *.bak, *.swp
+        precompressed on
+    index index.html, index.htm
+    try {path}, {path}/, /index.html
+```
+
+| Behaviour | Default |
+|---|---|
+| Methods | `GET` and `HEAD`; anything else gets `405` with `Allow: GET, HEAD` |
+| Hidden files | Any path segment starting with `.` gets `404`, except `.well-known` |
+| `hide` patterns | Names matching a pattern (`*` and `?` wildcards) get `404` |
+| Symbolic links | Followed only when they stay inside `root`; a link that leads out gets `404` |
+| Paths | Decoded, then `.` and `..` resolved; a path that climbs above `/`, or holds `%00`, gets `400` |
+| Directory listings | Off; `browse on` lists a directory with no index, as HTML or, for `Accept: application/json`, as JSON |
+| Validators | `ETag` (from the size and modification time) and `Last-Modified`; `etag off` drops the `ETag` |
+| Conditional requests | `If-None-Match` and `If-Modified-Since` give `304`; `If-Match` and `If-Unmodified-Since` give `412` when they fail |
+| Ranges | One range gives `206` with `Content-Range`; several give `multipart/byteranges`; none satisfiable gives `416`; `If-Range` is honoured; more than 64 ranges are answered with the whole file |
+| Precompressed files | Off; `precompressed on` serves `FILE.br`, `FILE.zst` or `FILE.gz` (in that order) when the client accepts the encoding |
+| Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream` |
+
+On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
+so it never passes through Allium's memory. Over TLS and on Windows it is read
+and sent in 64 KiB parts.
+
+`try` lists paths to test in order; the first that names an existing file (or,
+ending in `/`, a directory with an index) is served. `=404` (or any status)
+ends the list with that status. `try {path}, {path}/, /index.html` is the
+usual fallback for a single-page app.
+
+## HTTPS and HTTP/2
+
+A site gets HTTPS by the rules in [config.md](config.md#sites-and-automatic-https).
+Its certificate comes from one of two places:
+
+- `tls CERT KEY` (or `cert` and `key` in a `tls` block) reads PEM files: a
+  chain with the server's certificate first, and an ECDSA P-256 or RSA key.
+- Otherwise Allium gets a certificate itself through ACME (automatic HTTPS):
+  see [automatic-https.md](automatic-https.md).
+
+Every site on one port shares its listener, and each connection gets the
+certificate for the name the client asks for (SNI); ECDSA and RSA
+certificates for the same names serve clients of both kinds. TLS 1.3 is
+always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
+`protocols tls1.2, tls1.3` in a `tls` block. Sessions resume from tickets.
+
+HTTP/2 is offered over TLS through ALPN, and clients that don't ask for it get
+HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.
+`hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
+
+## Compression
+
+```
+compress gzip, br, zstd
+    min_size 1kb
+    types text/html, application/json
+```
+
+`compress` lists the algorithms in the order Allium prefers them; each reply
+uses the first one the client's `Accept-Encoding` accepts. A reply is
+compressed when it is a `200` with a compressible type (text, JSON,
+JavaScript, XML, SVG, WebAssembly and the like, or exactly `types` when
+given), at least `min_size` (512 bytes by default), and not already encoded.
+Compressed replies carry `Vary: Accept-Encoding` and a weak `ETag`. Files over
+16 MiB are not compressed on the fly; use `precompressed on` for those.
+Streamed proxy replies are passed through uncompressed for now.
+
+## Access logs
+
+```
+global
+    log /var/log/allium/access.log
+
+api.example.com
+    log /var/log/allium/api.log format json
+    /health
+        log off
+```
+
+`log` names a file, `stdout`, `stderr` or `off`, then either `format` with
+`combined` (the default, as nginx's), `common` or `json`, or
+`template "..."` with the
+placeholders of [config.md](config.md#placeholders) plus `{status}`,
+`{bytes_sent}`, `{duration}`, `{request_line}`, `{upstream}`, `{time}`,
+`{time_iso}` and `{time_ms}`. A site or route's `log` replaces the global
+one; with none set, nothing is logged. Times are in UTC.
+
+Each log file has a writer task of its own: requests hand it their line and
+move on, and it writes in batches. A JSON line looks like this:
+
+```json
+{"time":"2026-12-04T08:12:05.721Z","remote_ip":"127.0.0.1","host":"example.com","method":"GET","uri":"/","protocol":"HTTP/2","status":200,"bytes":22,"duration_ms":0.41,"tls":true,"referer":"","user_agent":"curl/8.5.0"}
+```
+
+## Limits and timeouts
+
+| Setting | Default | What happens when it is passed |
+|---|---|---|
+| request head | 32 KiB, 100 header fields | `431` |
+| request line | 8 KiB | `414` |
+| `max_body` | 1 MiB | `413` |
+| `header_timeout` | 60 s | the connection closes |
+| `idle_timeout` | 75 s between requests on a keep-alive connection | the connection closes |
+| `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
+
+Request bodies are read in full (up to `max_body`) before the handler runs.
+
+## Strict HTTP/1.1
+
+Requests are parsed strictly (RFC 9112), so a request can't mean one thing to
+Allium and another to a backend behind it. These get `400`: `Content-Length`
+together with `Transfer-Encoding`; two different `Content-Length` values, or
+one that is not plain digits; a `Transfer-Encoding` that does not end in
+`chunked`, or names it twice; `Transfer-Encoding` in HTTP/1.0; whitespace
+before a header's colon; obsolete line folding; a bare CR; a control
+character in a header; a missing or repeated `Host` in HTTP/1.1. Other
+transfer codings get `501`, other HTTP versions `505`, and an `Expect` other
+than `100-continue` gets `417`. A line may end in CRLF or a bare LF.
+
+## Concurrency
+
+Every connection is served by a plain AIL task with straight-line code (v1
+spec, section 5.1). Today AIL runs each task on an operating-system thread
+from a pool, so the number of connections served at once, idle keep-alive
+connections included, is bounded by that pool. The AIL runtime change that
+lets tasks wait on the network without holding a thread is
+[kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224); until it lands,
+Allium is not suitable for many concurrent clients, and the benchmark rows
+that need them cannot pass.

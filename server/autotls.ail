@@ -54,12 +54,17 @@ pub fn AutoCert.load(self) net.TlsCert?
     net.TlsCert(cert: chain, key: key)
 
 ## Keeps every automatic certificate current: checks each at start and
-## then hourly, and after a new one arrives replaces the certificates of
-## the listeners that serve its names.
+## then hourly (each minute while a port waits for its first certificate).
+## After a new one arrives it replaces the certificates of the open
+## listeners that serve its names, and opens the TLS ports that were
+## waiting for it.
 pub fn acme_loop(
+    c config.Config,
+    plan route.Plan,
     auto List[AutoCert],
-    listeners List[net.Listener],
-    ports List[route.Port],
+    open List[net.Listener],
+    open_ports List[int],
+    waiting List[int],
     sh Shared,
 )
     solver := stdacme.Solver(
@@ -75,6 +80,10 @@ pub fn acme_loop(
         agree: true,
         options: stdacme.options(),
     )
+    mut listeners := open
+    mut indexes := open_ports
+    mut pending := waiting
+    g := TaskGroup()
     while not sh.stopping.load()
         mut changed := false
         for a in auto
@@ -94,18 +103,39 @@ pub fn acme_loop(
                 changed = true
         if changed
             for i in 0..listeners.len()
-                if not ports[i].tls
+                port := plan.ports[indexes[i]]
+                if not port.tls
                     continue
-                certs := tls_certs(ports[i], auto) else err
-                    io.eprint("allium: port {ports[i].port}: {err}")
+                certs := tls_certs(port, auto) else err
+                    io.eprint("allium: port {port.port}: {err}")
                     continue
                 if certs.len() > 0
                     listeners[i].set_certs(certs) else err
-                        io.eprint("allium: port {ports[i].port}: can't load the new certificates: {err}")
+                        io.eprint("allium: port {port.port}: can't load the new certificates: {err}")
+            mut still := List[int]()
+            for idx in pending
+                port := plan.ports[idx]
+                if awaits_cert(port, auto) or sh.stopping.load()
+                    still.push(idx)
+                    continue
+                l := open_port(c, port, auto) else err
+                    io.eprint("allium: port {port.port}: {err}")
+                    still.push(idx)
+                    continue
+                with sh.late as mut late
+                    late.push(l)
+                listeners.push(l)
+                indexes.push(idx)
+                for _ in 0..ACCEPTORS
+                    g.add(spawn accept_loop(l, idx, sh))
+                io.eprint("allium: serving port {port.port}")
+            pending = still
+        pause := if pending.len() > 0 then 60000 else 3600000
         mut waited := 0
-        while waited < 3600000 and not sh.stopping.load()
+        while waited < pause and not sh.stopping.load()
             time.sleep_ms(1000)
             waited += 1000
+    g.wait_all() else return
 
 fn present(sh Shared, p stdacme.Pending) ! Fail
     if p.kind != "http-01"

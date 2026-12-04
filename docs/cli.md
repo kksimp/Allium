@@ -6,7 +6,7 @@ allium COMMAND [OPTIONS] [FILE]
 
 | Command | What it does |
 |---|---|
-| `allium run [FILE]` | Checks the configuration, then serves it. *Serving arrives with milestone M2; until then `run` checks the file and exits with code 3.* |
+| `allium run [FILE]` | Checks the configuration, then serves it until stopped: `SIGHUP` reloads the file, `SIGINT` or `SIGTERM` stops gracefully. See [serving.md](serving.md). |
 | `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: 2 sites, 5 routes, 1 upstream`, or every problem in the file. |
 | `allium fmt [FILE...]` | Rewrites configuration files in the standard layout. `--check` changes nothing and prints the files that need it. |
 | `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
@@ -49,6 +49,6 @@ Scripts and agents can rely on these:
 | 0 | Done. |
 | 1 | The configuration is invalid or can't be read. |
 | 2 | The command line is wrong (unknown command or option). |
-| 3 | The command is valid but not built yet; the message names the milestone. |
+| 3 | The command is valid but not built yet; the message names the milestone. (`run` refuses a configuration that uses a setting not built yet with code 1, naming each line.) |
 | 4 | `import` finished, but some directives could not be converted; each is listed, and marked in the output. |
 | 5 | `fmt --check` found a file that is not formatted. |

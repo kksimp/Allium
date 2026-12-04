@@ -2,9 +2,10 @@
 
 Allium gets and renews TLS certificates on its own, the way Caddy and Traefik
 do (v1 spec, section 3.4). This page explains how that works today and where
-the pieces live. It is milestone M6 work: the parts that decide, fetch and
-store certificates are built and tested; serving the challenges and loading
-the certificates into the TLS listener arrive with the server (M2, M3).
+the pieces live. `allium run` gets certificates for every site that uses
+automatic HTTPS, answers the HTTP-01 challenge on port 80, and loads new
+certificates into its TLS listeners without closing them. Wildcard names,
+which need DNS-01, are not served yet.
 
 > **Unaudited.** The ACME, signing and certificate code (Allium's and AIL's)
 > has had no outside security review. See [SECURITY.md](../SECURITY.md).
@@ -27,6 +28,21 @@ the certificates into the TLS listener arrive with the server (M2, M3).
 for each certificate; it does nothing while the certificate is fresh, and
 otherwise takes the lock, gets a new certificate, stores it and records when
 to renew.
+
+## In the running server
+
+- A site named by a domain, with no `tls` line of its own, gets a
+  certificate from `acme_ca` (Let's Encrypt by default), registered with
+  `email` when it is set. Certificates are kept under `storage`, or else
+  `$XDG_DATA_HOME/allium`, `~/.local/share/allium`, or `./allium-data`.
+- Each certificate is checked at start and then every hour. The CA's
+  HTTP-01 request (`/.well-known/acme-challenge/...`) is answered on port 80
+  before any site's routes, so the redirect to HTTPS can't get in its way.
+- On the very first start there is no certificate yet, so the HTTPS port
+  opens as soon as one arrives (checked every minute), and Allium prints
+  `allium: serving port 443` when it does. Port 80 serves from the start.
+- A renewed certificate replaces the old one on the open listener; new
+  connections get it at once, and open ones are not touched.
 
 ## When certificates renew
 
@@ -77,11 +93,8 @@ test at Let's Encrypt's production directory; use its staging directory
 
 ## What's next
 
-- Answering HTTP-01 from Allium's own port 80 listener, and TLS-ALPN-01 from
-  its TLS listener (needs the TLS server to serve the challenge certificate;
-  tracked upstream in AIL).
+- TLS-ALPN-01 from the TLS listener, for hosts where port 80 is closed.
 - DNS-01 providers for wildcard certificates.
 - On-demand certificates guarded by an `ask` endpoint, a local CA for
-  `localhost` and internal names, and a key-value store for clusters.
-- The configuration for all of it (M1's grammar), and the renewal loop in
-  the running server.
+  `localhost` and internal names (`tls internal`), and a key-value store for
+  clusters.

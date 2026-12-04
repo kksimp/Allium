@@ -24,6 +24,9 @@ pub struct Shared
     pub logs Logs
     ## ACME HTTP-01 answers: challenge path to key authorization.
     pub challenges Mutex[Map[str, str]]
+    ## TLS listeners opened after start, once their first automatic
+    ## certificate arrived; closed at a stop like the rest.
+    pub late Mutex[List[net.Listener]]
 
 struct Live
     plan route.Plan
@@ -100,6 +103,10 @@ pub fn not_built(c config.Config) List[str]
         unbuilt_routes(s.routes, mut out)
     for u in c.upstreams
         unbuilt(u.settings, mut out)
+        for sv in u.servers
+            sc := sv.target.scheme
+            if sc != "http" and sc != "https"
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http or https")
     for ch in c.chains
         out.push("{ch.at.file}:{ch.at.line}:{ch.at.col}: chain blocks are not built yet (milestone M5)")
     for st in c.streams
@@ -117,9 +124,24 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
         elif s.name == "tls" and s.text("mode", "") == "internal"
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
-        elif s.name == "protocols" and s.texts("versions").contains("tls1.2") == false
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 alone is the default; \"protocols\" only adds tls1.2")
+        elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
+        elif s.name == "balance" and s.text("policy", "") == "queue-depth"
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"balance queue-depth\" is not built yet")
+        elif s.name == "proxy" and odd_scheme(s) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
         unbuilt(s.children, mut out)
+
+## The first backend scheme of a `proxy` setting other than http and
+## https, or "".
+@allow("expr.match.3") fn odd_scheme(s config.Setting) str
+    for v in config.many_of(s.get("to"))
+        match v
+            config.Value.Dest(t) =>
+                if t.scheme != "http" and t.scheme != "https"
+                    return t.scheme
+            _ => continue
+    ""
 
 ## Loads `path` and serves it until stopped. Returns the exit code.
 pub fn run(path str) int
@@ -168,11 +190,17 @@ fn serve(c config.Config, plan route.Plan, path str) int
         inflight: Atomic(0),
         logs: logs,
         challenges: Mutex(Map[str, str]()),
+        late: Mutex(List[net.Listener]()),
     )
     mut opened := List[Open]()
+    mut waiting := List[int]()
     auto := auto_certs(c, plan)
     for i in 0..plan.ports.len()
         port := plan.ports[i]
+        if awaits_cert(port, auto)
+            io.eprint("allium: port {port.port} opens once the certificate for {port_names(port)} arrives")
+            waiting.push(i)
+            continue
         l := open_port(c, port, auto) else err
             io.eprint("allium: port {port.port}: {err}")
             for o in opened
@@ -191,9 +219,12 @@ fn serve(c config.Config, plan route.Plan, path str) int
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0
         g.add(spawn acme_loop(
+            c,
+            plan,
             auto,
             [o.l for o in opened],
-            [plan.ports[o.index] for o in opened],
+            [o.index for o in opened],
+            waiting,
             sh,
         ))
     ports := [o.l.addr() for o in opened].join(", ")
@@ -208,6 +239,8 @@ fn serve(c config.Config, plan route.Plan, path str) int
     sh.stopping.store(true)
     for o in opened
         o.l.close()
+    for l in sh.late.get()
+        l.close()
     grace := ms_of(c.global, "grace", 10000)
     mut waited := 0
     while waited < grace and sh.inflight.load() > 0
@@ -248,7 +281,6 @@ fn reload(path str, sh Shared, started route.Plan)
         idle: old.pool.idle,
         stats: old.pool.stats,
         upstreams: nl.pool.upstreams,
-        keep: nl.pool.keep,
         stop: Atomic(false),
     )
     old.pool.stop.store(true)
@@ -274,15 +306,35 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
     certs := tls_certs(port, auto)?
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
-    l := net.listen_tls_certs(addr, certs, ["h2", "http/1.1"]) else err
+    alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
+    l := net.listen_tls_certs(addr, certs, alpn) else err
         return "can't listen with TLS on {addr}: {err}"
     if wants_tls12(c)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
     l
 
+## Whether TLS port `port` has only automatic certificates and none of
+## them has been obtained yet, so it can't open until one arrives.
+fn awaits_cert(port route.Port, auto List[AutoCert]) bool
+    if not port.tls or port.certs.any(|c| c.mode != "auto")
+        return false
+    certs := tls_certs(port, auto) else return false
+    certs.len() == 0
+
 fn port_names(port route.Port) str
     [c.names.join(", ") for c in port.certs].join(", ")
+
+## Whether a site on `port` turns HTTP/2 off (`http2 off`). The sites of
+## one port share a listener, so one such site turns it off for the port.
+fn h2_off(c config.Config, port route.Port) bool
+    for s in c.sites
+        if not s.addresses.any(|a| a.port == port.port)
+            continue
+        if h := s.setting("http2")
+            if not h.on("bool", true)
+                return true
+    false
 
 ## Whether any `tls` block lists `tls1.2` in `protocols`.
 fn wants_tls12(c config.Config) bool
@@ -361,6 +413,7 @@ fn serve_h1(conn net.Conn, index int, sh Shared)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
                 http1.send_continue(conn) else break
+            rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
             req.body = rd.read_body(h.framing, max_body(t)) else err
                 refuse(conn, err, sh, live, peer, index)
                 break
@@ -381,9 +434,17 @@ fn serve_h1(conn net.Conn, index int, sh Shared)
             break
         sh.inflight.add(-1)
         log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+        rd.read_ms = live.header_ms
         if not keep
             break
     conn.close()
+
+## A timeout setting of the route (or its site), else the global one, else
+## `fallback` (milliseconds).
+fn timeout_of(t Target, live Live, name str, fallback int) int
+    if st := config.find(t.chosen.settings, name)
+        return st.duration("duration", fallback)
+    ms_of(live.plan.global, name, fallback)
 
 ## Answers a request that could not be read with its error status (when
 ## there is one), then the connection closes.
