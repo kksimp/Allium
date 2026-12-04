@@ -145,8 +145,9 @@ PREFIX=allium-bench
 cleanup() { docker ps -aq --filter "name=$PREFIX-" | xargs -r docker rm -f >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-# A config with @THREADS@ replaced by the server core count, in the scratch space.
-conf() { sed "s/@THREADS@/$threads/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
+# A config with @THREADS@ replaced by the server core count and @MAXCONN@ by the connections the open-file
+# limit allows, in the scratch space.
+conf() { sed "s/@THREADS@/$threads/g; s/@MAXCONN@/$((nofile / 2))/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
 
 # Open files per server: 200,000, or the most this host lets a container have.
 nofile="$(ulimit -Hn)"; { [ "$nofile" = unlimited ] || [ "$nofile" -gt 200000 ]; } && nofile=200000
