@@ -1,0 +1,75 @@
+## The configuration module: parser, model, validation, `fmt` and `import`
+## (spec sections 4 and M1).
+##
+## M0 placeholder. Milestone M1 replaces the body of this module with the real
+## parser and model. Two names are the contract the rest of Allium relies on,
+## and M1 keeps them:
+##
+## - `load(path) Config ! ConfigError` reads and validates one file.
+## - `ConfigError` displays as `FILE:LINE:COL: message`.
+
+## A loaded configuration. M1 replaces the fields with the structured model of
+## spec 4.5 (sites, routes, upstreams, chains, certificates, globals).
+pub struct Config
+    ## The file it was read from.
+    pub path str
+    ## Lines that are neither blank nor comments.
+    pub settings int
+
+## A configuration that cannot be used, with the place it went wrong. A
+## problem with the whole file (line 0) shows as `FILE: message`.
+pub error struct ConfigError "{self.place()}: {self.message}"
+    pub path str
+    pub line int
+    pub col int
+    pub message str
+
+## `FILE:LINE:COL`, or `FILE` for a problem with the whole file.
+pub fn ConfigError.place(self) str
+    if self.line == 0
+        return self.path
+    "{self.path}:{self.line}:{self.col}"
+
+## Reads the configuration at `path`. In M0 it only checks that the file can
+## be read as text and counts its settings; M1 parses and validates it.
+pub fn load(path str) Config ! ConfigError
+    text := fs.read_text(path) else err
+        return ConfigError(
+            path: path,
+            line: 0,
+            col: 0,
+            message: "can't read the file: {why(err.kind)}",
+        )
+    Config(path: path, settings: count_settings(text))
+
+fn why(k fs.IoKind) str
+    match k
+        NotFound => "it does not exist"
+        Permission => "permission denied"
+        IsDir => "it is a directory"
+        InvalidUtf8 => "it is not UTF-8 text"
+        Exists | NotDir | NotEmpty | Other => "{k}"
+
+## The number of lines that are neither blank nor `#` comments.
+pub fn count_settings(text str) int
+    mut n := 0
+    for line in text.lines()
+        t := line.trim()
+        if t != "" and not t.starts_with("#")
+            n += 1
+    n
+
+@test fn counts_settings_not_comments()
+    assert_eq(count_settings("# a\n\nsite\n    root /srv\n"), 2)
+    assert_eq(count_settings(""), 0)
+
+@test fn error_names_the_place()
+    e := ConfigError(path: "allium.conf", line: 9, col: 5, message: "unknown setting")
+    assert_eq("{e}", "allium.conf:9:5: unknown setting")
+    f := ConfigError(
+        path: "allium.conf",
+        line: 0,
+        col: 0,
+        message: "can't read the file: it does not exist",
+    )
+    assert_eq("{f}", "allium.conf: can't read the file: it does not exist")

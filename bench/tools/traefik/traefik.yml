@@ -1,0 +1,15 @@
+# Row 3: reverse proxy to one origin. No access log, no dashboard, no metrics.
+entryPoints:
+  web:
+    address: ":8080"
+    transport:
+      respondingTimeouts:
+        idleTimeout: 300s
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+log:
+  level: ERROR
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false

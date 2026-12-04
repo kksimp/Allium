@@ -1,0 +1,5 @@
+# A missing file is a configuration error (exit 1) that names the file.
+args: check tests/cli/data/no-such.conf
+exit: 1
+---
+tests/cli/data/no-such.conf: can't read the file: it does not exist

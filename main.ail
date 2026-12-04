@@ -1,0 +1,5 @@
+## The `allium` command. Everything it does is in the `cli` module.
+use cli
+
+fn main()
+    io.exit(cli.run(env.args()))

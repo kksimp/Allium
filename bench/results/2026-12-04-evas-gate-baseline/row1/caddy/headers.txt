@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Accept-Ranges: bytes
+Content-Length: 1024
+Content-Type: application/octet-stream
+Etag: "dnbr33s4qehk-sg"
+Last-Modified: Fri, 04 Dec 2026 06:56:06 GMT
+Server: Caddy
+Vary: Accept-Encoding
+Date: Fri, 04 Dec 2026 07:43:31 GMT
+

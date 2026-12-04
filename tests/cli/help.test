@@ -1,0 +1,12 @@
+# `--help` lists the commands.
+args: --help
+exit: 0
+---
+usage: allium COMMAND [ARGS]
+A web server, reverse proxy and load balancer written in AIL.
+
+  run                   check the configuration, then serve it
+  check                 check the configuration and exit
+  version               print the Allium version and its AIL commit
+  -h, --help            show this help
+  -V, --version         show the version

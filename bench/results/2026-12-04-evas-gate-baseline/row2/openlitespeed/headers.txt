@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+etag: "6400000-6b126407-31c3e;;;"
+last-modified: Fri, 04 Dec 2026 06:56:07 GMT
+content-type: application/octet-stream
+content-length: 104857600
+accept-ranges: bytes
+date: Fri, 04 Dec 2026 07:51:46 GMT
+server: LiteSpeed
+connection: Keep-Alive
+

@@ -1,0 +1,92 @@
+## The `allium` command line: `run`, `check` and `version`.
+##
+## Exit codes are part of the interface, so scripts and agents can rely on
+## them:
+##
+## | Code | Meaning |
+## |---|---|
+## | 0 | done |
+## | 1 | the configuration is invalid or can't be read |
+## | 2 | the command line is wrong |
+## | 3 | the command is valid but not built yet (a later milestone) |
+use config
+use version
+
+pub OK := 0
+pub BAD_CONFIG := 1
+pub BAD_USAGE := 2
+pub NOT_YET := 3
+
+ABOUT := "A web server, reverse proxy and load balancer written in AIL."
+DEFAULT_CONFIG := "allium.conf"
+
+## Runs the command in `words` (the words after `allium`) and returns the exit
+## code. Output goes to stdout, errors to stderr.
+pub fn run(words List[str]) int
+    p := args.parse_commands("allium", version.VERSION, ABOUT, commands(), words) else err
+        io.eprint("{err}")
+        return BAD_USAGE
+    match p.command
+        "run" => serve(config_path(p.opts))
+        "check" => check(config_path(p.opts), p.opts.flag("quiet"))
+        "version" => show_version()
+        _ => unreachable("args.parse_commands returned an unknown command")
+
+## The subcommands and their options, which `--help` prints.
+pub fn commands() List[args.Command]
+    file := args.opt("config", "c", "configuration file", DEFAULT_CONFIG)
+    [
+        args.command("run", "check the configuration, then serve it", [file, args.rest(
+            "file",
+            "configuration file (same as --config)",
+        )]),
+        args.command("check", "check the configuration and exit", [
+            file,
+            args.flag("quiet", "q", "print nothing when it is valid"),
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
+        args.command("version", "print the Allium version and its AIL commit", []),
+    ]
+
+## The configuration file: a positional word wins over `--config`.
+pub fn config_path(a args.Args) str
+    if a.rest.len() > 0
+        return a.rest[0]
+    a.get("config")
+
+fn check(path str, quiet bool) int
+    c := config.load(path) else err
+        io.eprint("{err}")
+        return BAD_CONFIG
+    if not quiet
+        print("ok {c.path}: {c.settings} settings")
+    OK
+
+fn serve(path str) int
+    c := config.load(path) else err
+        io.eprint("{err}")
+        return BAD_CONFIG
+    io.eprint("allium: {c.path} is readable, but serving is not built yet (milestone M2 of docs/v1-spec.md)")
+    NOT_YET
+
+fn show_version() int
+    print(version.line())
+    OK
+
+@test fn positional_file_wins()
+    a := args.parse(
+        "t",
+        "",
+        [args.opt("config", "c", "", DEFAULT_CONFIG), args.rest("file", "")],
+        ["-c", "a.conf", "b.conf"],
+    )?
+    assert_eq(config_path(a), "b.conf")
+
+@test fn default_file()
+    a := args.parse(
+        "t",
+        "",
+        [args.opt("config", "c", "", DEFAULT_CONFIG), args.rest("file", "")],
+        [],
+    )?
+    assert_eq(config_path(a), "allium.conf")

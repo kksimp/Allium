@@ -1,0 +1,250 @@
+## Turns a benchmark results directory into `summary.md`: for each row and
+## tool, the median of the runs, their spread, the p99 latency, errors, and
+## the tool that leads the row. A tool whose load cores averaged at least
+## LOAD_CAPPED percent busy in any run is marked load-capped: the load
+## generator, not the server, may have set its number, so it can't lead.
+##
+##     ail run bench/report/report.ail bench/results/2026-12-04-evas
+##
+## Reads the raw output that bench/run.sh writes: `meta.txt`, and for each row
+## `rowN/title.txt` and `rowN/TOOL/{status.txt, runI.txt}` (wrk or h2load
+## output). Spread is (max - min) / median of the main metric, in percent.
+
+## One run's numbers. `rate` is the row's main metric (requests/s, or MB/s
+## for throughput rows); `p99_ms` is -1 when the tool printed none.
+LOAD_CAPPED := 90
+
+struct Run
+    rate float
+    p99_ms float
+    errors int
+    ## Mean busy percent of the server and load cores during the run; -1 when
+    ## not recorded.
+    server_busy int
+    load_busy int
+
+## One tool in one row.
+struct Entry
+    tool str
+    status str
+    runs List[Run]
+
+fn main() !
+    words := env.args()
+    if words.len() != 1
+        io.eprint("usage: report.ail RESULTS_DIR")
+        io.exit(2)
+    dir := words[0]
+    text := render(dir)?
+    fs.write_text(path.join(dir, "summary.md"), text)?
+
+## The whole summary for the results in `dir`.
+fn render(dir str) str ! fs.IoError
+    meta := read_meta(fs.read_text(path.join(dir, "meta.txt"))?)
+    mut out := "# Benchmark results: {meta.get("label") else "?"}\n\n"
+    out = "{out}Measured {meta.get("date") else "?"} on {meta.get("cpu") else "?"} ({meta.get("cores") else "?"} cores, {meta.get("host") else "?"}).\n"
+    out = "{out}Server cores {meta.get("server_cpus") else "?"}, origin cores {meta.get("upstream_cpus") else "?"}, load cores {meta.get("load_cpus") else "?"}; {meta.get("runs") else "?"}.\n"
+    out = "{out}Medians of the runs; spread is (max - min) / median. Cores busy is the highest per-run mean; a tool whose load cores reached {LOAD_CAPPED}% is load-capped and can't lead. Raw output is next to this file.\n"
+    mut rows := List[int]()
+    for name in fs.list_dir(dir)?
+        n := name.strip_prefix("row")?.to_int() else continue
+        rows.push(n)
+    rows.sort()
+    for n in rows
+        out = "{out}\n{render_row(path.join(dir, "row{n}"), n)?}"
+    out
+
+fn render_row(dir str, n int) str ! fs.IoError
+    title := (fs.read_text(path.join(dir, "title.txt")) else "").trim()
+    unit := if n == 2 then "MB/s" elif n == 4 then "handshakes/s" else "req/s"
+    mut entries := List[Entry]()
+    for tool in fs.list_dir(dir)?.sorted()
+        tdir := path.join(dir, tool)
+        status := fs.read_text(path.join(tdir, "status.txt")) else continue
+        mut runs := List[Run]()
+        for i in 1..100
+            r := fs.read_text(path.join(tdir, "run{i}.txt")) else break
+            runs.push(parse_run(r, n == 2))
+        entries.push(Entry(tool: tool, status: status.trim(), runs: runs))
+    mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Server cores busy | Load cores busy | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
+    mut best := ""
+    mut best_rate := 0.0
+    for e in entries.sorted(by: |e| -median([r.rate for r in e.runs]))
+        if e.runs.is_empty()
+            out = "{out}| {e.tool} | | | | | | 0 | | {e.status} |\n"
+            continue
+        rates := [r.rate for r in e.runs]
+        m := median(rates)
+        spread := if m > 0.0 then ((rates.max() else 0.0) - (rates.min() else 0.0))
+            / m
+            * 100.0 else 0.0
+        p99s := [r.p99_ms for r in e.runs if r.p99_ms >= 0.0]
+        p99 := if p99s.is_empty() then "" else "{median(p99s):.2}"
+        errs := e.runs.fold(0, |acc, r| acc + r.errors)
+        server := busy_text([r.server_busy for r in e.runs])
+        loads := [r.load_busy for r in e.runs]
+        capped := loads.any(|b| b >= LOAD_CAPPED)
+        status := if capped then "load-capped" else e.status
+        out = "{out}| {e.tool} | {m:,.0} | {spread:.1}% | {p99} | {server} | {busy_text(loads)} | {e.runs.len()} | {errs} | {status} |\n"
+        if errs == 0 and not capped and m > best_rate
+            best = e.tool
+            best_rate = m
+    if best != ""
+        out = "{out}\nLeads the row: **{best}** ({best_rate:,.0} {unit}).\n"
+    out
+
+## The highest of the runs' busy percents, or empty when none was recorded.
+fn busy_text(xs List[int]) str
+    top := xs.max() else -1
+    if top < 0 then "" else "{top}%"
+
+## `key: value` lines.
+fn read_meta(text str) Map[str, str]
+    mut m := Map[str, str]()
+    for line in text.lines()
+        kv := line.split(": ", 2)
+        if kv.len() == 2
+            m[kv[0]] = kv[1]
+    m
+
+## Reads one run of wrk or h2load. With `throughput`, the main metric is MB/s
+## instead of requests/s.
+fn parse_run(text str, throughput bool) Run
+    mut rate := 0.0
+    mut mbs := 0.0
+    mut p99 := -1.0
+    mut errors := 0
+    mut server_busy := -1
+    mut load_busy := -1
+    for raw in text.lines()
+        line := raw.trim()
+        if v := line.strip_prefix("Requests/sec:")
+            rate = v.trim().to_float() else 0.0
+        elif v := line.strip_prefix("Transfer/sec:")
+            mbs = megabytes(v.trim())
+        elif v := line.strip_prefix("99%")
+            p99 = millis(v.trim())
+        elif v := line.strip_prefix("server_cpu_busy:")
+            server_busy = percent(v)
+        elif v := line.strip_prefix("load_cpu_busy:")
+            load_busy = percent(v)
+        elif v := line.strip_prefix("p99_us:")
+            p99 = (v.trim().to_float() else -1000.0) / 1000.0
+        elif v := line.strip_prefix("Non-2xx or 3xx responses:")
+            errors += v.trim().to_int() else 0
+        elif v := line.strip_prefix("Socket errors:")
+            errors += socket_errors(v)
+        elif v := line.strip_prefix("finished in ")
+            # h2load: `finished in 5.00s, 123456.70 req/s, 12.34MB/s`
+            parts := v.split(", ")
+            if parts.len() >= 3
+                rate = parts[1].strip_suffix(" req/s")?.to_float() else 0.0
+                mbs = megabytes(parts[2].strip_suffix("/s") else parts[2])
+        elif v := line.strip_prefix("requests:")
+            # h2load: `requests: N total, N started, N done, N succeeded, N failed, N errored, N timeout`
+            for part in v.split(",")
+                w := part.trim().words()
+                if w.len() == 2 and (w[1] == "failed" or w[1] == "errored" or w[1] == "timeout")
+                    errors += w[0].to_int() else 0
+    Run(
+        rate: if throughput then mbs else rate,
+        p99_ms: p99,
+        errors: errors,
+        server_busy: server_busy,
+        load_busy: load_busy,
+    )
+
+## The first number of `87% 99%` (mean, then the busiest core).
+fn percent(text str) int
+    words := text.trim().words()
+    if words.is_empty()
+        return -1
+    words[0].strip_suffix("%")?.to_int() else -1
+
+## wrk's `connect 0, read 0, write 0, timeout 0` -> their sum.
+fn socket_errors(text str) int
+    mut n := 0
+    for part in text.split(",")
+        w := part.trim().words()
+        if w.len() == 2
+            n += w[1].to_int() else 0
+    n
+
+## `1.23ms`, `456.00us`, `1.20s`, `2.00m` -> milliseconds.
+fn millis(text str) float
+    if v := text.strip_suffix("us")
+        return (v.to_float() else 0.0) / 1000.0
+    if v := text.strip_suffix("ms")
+        return v.to_float() else 0.0
+    if v := text.strip_suffix("s")
+        return (v.to_float() else 0.0) * 1000.0
+    if v := text.strip_suffix("m")
+        return (v.to_float() else 0.0) * 60000.0
+    -1.0
+
+## `1.23GB`, `456.78MB`, `12.00KB`, `100B` -> megabytes (wrk and h2load use 1024).
+fn megabytes(text str) float
+    if v := text.strip_suffix("GB")
+        return (v.to_float() else 0.0) * 1024.0
+    if v := text.strip_suffix("MB")
+        return v.to_float() else 0.0
+    if v := text.strip_suffix("KB")
+        return (v.to_float() else 0.0) / 1024.0
+    if v := text.strip_suffix("B")
+        return (v.to_float() else 0.0) / 1048576.0
+    0.0
+
+fn median(xs List[float]) float
+    if xs.is_empty()
+        return 0.0
+    s := xs.sorted()
+    n := s.len()
+    if n % 2 == 1
+        return s[n / 2]
+    (s[n / 2 - 1] + s[n / 2]) / 2.0
+
+@test fn reads_wrk()
+    text := """
+        Running 5s test @ http://127.0.0.1:8080/1k.bin
+          2 threads and 256 connections
+          Latency Distribution
+             50%  612.00us
+             99%    3.41ms
+          1234567 requests in 5.00s, 1.40GB read
+        Requests/sec: 246913.40
+        Transfer/sec:    286.70MB
+        """
+    r := parse_run(text, false)
+    assert_eq(r.rate, 246913.4)
+    assert_eq(r.p99_ms, 3.41)
+    assert_eq(r.errors, 0)
+    assert_eq(parse_run(text, true).rate, 286.7)
+
+@test fn reads_core_use()
+    r := parse_run("Requests/sec: 10.0\nserver_cpu_busy: 99% 100%\nload_cpu_busy: 87% 92%\n", false)
+    assert_eq(r.server_busy, 99)
+    assert_eq(r.load_busy, 87)
+    assert_eq(parse_run("Requests/sec: 10.0\n", false).load_busy, -1)
+    assert_eq(busy_text([87, 91]), "91%")
+    assert_eq(busy_text([-1]), "")
+
+@test fn reads_wrk_errors()
+    r := parse_run(
+        "  Socket errors: connect 0, read 3, write 0, timeout 2\n  Non-2xx or 3xx responses: 7\n",
+        false,
+    )
+    assert_eq(r.errors, 12)
+
+@test fn reads_h2load()
+    text := "finished in 5.00s, 123456.70 req/s, 12.50MB/s\nrequests: 617283 total, 617283 started, 617283 done, 617283 succeeded, 0 failed, 0 errored, 0 timeout\np99_us: 2500\n"
+    r := parse_run(text, false)
+    assert_eq(r.rate, 123456.7)
+    assert_eq(r.p99_ms, 2.5)
+    assert_eq(r.errors, 0)
+
+@test fn units()
+    assert_eq(millis("456.00us"), 0.456)
+    assert_eq(millis("1.20s"), 1200.0)
+    assert_eq(megabytes("1.50GB"), 1536.0)
+    assert_eq(median([3.0, 1.0, 2.0]), 2.0)
+    assert_eq(median([4.0, 1.0, 2.0, 3.0]), 2.5)

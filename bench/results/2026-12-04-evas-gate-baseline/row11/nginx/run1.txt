@@ -1,0 +1,13 @@
+Running 30s test @ http://127.0.0.1:8080/1k.bin
+  16 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     7.85ms    8.60ms  61.12ms   81.07%
+    Req/Sec     3.20k   421.22    11.08k    77.10%
+  Latency Distribution
+     50%    1.36ms
+     75%   14.33ms
+     90%   20.83ms
+     99%   29.50ms
+  1532010 requests in 30.10s, 1.80GB read
+Requests/sec:  50897.62
+Transfer/sec:     61.35MB

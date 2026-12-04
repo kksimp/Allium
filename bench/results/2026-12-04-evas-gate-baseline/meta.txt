@@ -1,0 +1,21 @@
+date: 2026-12-04T07:34:52Z
+label: evas-gate-baseline
+host: Linux 6.18.58.1-microsoft-standard-WSL2 x86_64
+cpu: AMD Ryzen 9 5900X 12-Core Processor
+cores: 24
+memory_kb: 23575508
+server_cpus: 0-3
+upstream_cpus: 4-7
+load_cpus: 8-23 (proxy rows: 8-23)
+runs: 5 x 30s after 5s warm-up
+wrk: wrk debian/4.1.0-4build2 [epoll] Copyright (C) 2012 Will Glozer
+h2load: h2load nghttp2/1.59.0
+allium: dc9fa6a
+NGINX_IMAGE: nginx:1.30.8
+CADDY_IMAGE: caddy:2.11.9
+HAPROXY_IMAGE: haproxy:3.5.0
+ENVOY_IMAGE: envoyproxy/envoy:v1.40.2
+TRAEFIK_IMAGE: traefik:v3.8.0
+VARNISH_IMAGE: varnish:9.1.0
+OPENLITESPEED_IMAGE: litespeedtech/openlitespeed:1.9.5-lsphp84
+UPSTREAM_IMAGE: nginx:1.30.8

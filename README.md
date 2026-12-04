@@ -1,10 +1,66 @@
 # Allium
 
-A web server, reverse proxy and load balancer written entirely in
-[AIL](https://github.com/kksimp/ail): memory-safe, with no C, fast and
-efficient on Linux, macOS and Windows.
+Allium is a web server, reverse proxy and load balancer written entirely in
+[AIL](https://github.com/kksimp/ail). It aims to replace nginx on the day v1
+ships, with Caddy's automatic HTTPS and Traefik's live configuration built in,
+and to be safer than all three: AIL is memory-safe and Allium links no C.
 
-Allium is in design. The agreed scope of v1 is in
-[docs/v1-spec.md](docs/v1-spec.md).
+```
+# allium.conf
+example.com, www.example.com
+    root /srv/site
+    redirect www.example.com -> example.com
 
-Licence: AGPL-3.0.
+api.example.com
+    proxy /v1/* -> app1:8080, app2:8080
+        balance least-conn
+```
+
+## Status
+
+Allium is early in development and not ready for use. The scope of v1 is fixed
+in the [v1 specification](docs/v1-spec.md); the work is ordered in milestones,
+and none of them is a release.
+
+| Milestone | Contents | State |
+|---|---|---|
+| M0 Skeleton | layout, `allium` command, test and benchmark harnesses | in review |
+| M1 Config | grammar, parser, validation, `check`, `fmt` | in progress |
+| M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | not started |
+| M3 to M9 | TLS and HTTP/2, proxy, middleware, automatic HTTPS, dynamic config, HTTP/3, migration | not started |
+| M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
+
+v1 ships only when Allium matches or beats the fastest existing tool on every
+row of the [benchmark table](docs/benchmarks.md).
+
+## Try it
+
+You need Linux or macOS with `git`, `bash` and `curl`. The first run builds the
+pinned AIL toolchain, which takes a few minutes.
+
+```sh
+git clone https://github.com/kksimp/Allium && cd Allium
+tools/test.sh                        # builds .build/allium and runs every test
+.build/allium version
+.build/allium check tests/cli/data/minimal.conf
+```
+
+`allium run` checks a configuration but does not serve yet; serving arrives
+with milestone M2. The commands are described in [docs/cli.md](docs/cli.md).
+
+## Documentation
+
+- [docs/README.md](docs/README.md) is the index.
+- [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
+- [docs/development.md](docs/development.md): building, testing and the layout of the code.
+- [docs/benchmarks.md](docs/benchmarks.md): how Allium is compared with other servers, and the latest numbers.
+
+## Security
+
+Allium has had no independent security audit. Its TLS, QUIC, ACME and
+cryptography code, and the AIL code underneath it, are unaudited. See
+[SECURITY.md](SECURITY.md) to report a problem.
+
+## Licence
+
+[GNU Affero General Public License v3.0](https://www.gnu.org/licenses/agpl-3.0.html).

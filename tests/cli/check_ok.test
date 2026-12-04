@@ -1,0 +1,5 @@
+# A readable configuration passes `check`.
+args: check tests/cli/data/minimal.conf
+exit: 0
+---
+ok tests/cli/data/minimal.conf: 2 settings

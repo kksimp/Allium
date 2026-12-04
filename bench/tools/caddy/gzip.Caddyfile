@@ -1,0 +1,13 @@
+# Row 10: on-the-fly gzip (level 6) of a 100 KB HTML file.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+:8080 {
+	root * /www
+	encode {
+		gzip 6
+	}
+	file_server
+}

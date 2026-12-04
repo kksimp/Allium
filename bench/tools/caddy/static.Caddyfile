@@ -1,0 +1,10 @@
+# Rows 1 and 2: static files over HTTP/1.1. Caddy logs no requests by default.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+:8080 {
+	root * /www
+	file_server
+}

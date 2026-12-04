@@ -1,0 +1,11 @@
+http:
+  routers:
+    all:
+      entryPoints: [web]
+      rule: PathPrefix(`/`)
+      service: origin
+  services:
+    origin:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:9000

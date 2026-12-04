@@ -1,0 +1,40 @@
+# Row 5: TLS 1.3 (ECDSA P-256) with HTTP/2 by ALPN, answering the 1 KB file itself.
+static_resources:
+  listeners:
+  - name: web
+    address: { socket_address: { address: 0.0.0.0, port_value: 8443 } }
+    per_connection_buffer_limit_bytes: 1048576
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          disable_stateless_session_resumption: true
+          common_tls_context:
+            alpn_protocols: ["h2", "http/1.1"]
+            tls_params: { tls_minimum_protocol_version: TLSv1_3 }
+            tls_certificates:
+            - certificate_chain: { filename: /tls/cert.pem }
+              private_key: { filename: /tls/key.pem }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: web
+          codec_type: AUTO
+          generate_request_id: false
+          http2_protocol_options: { max_concurrent_streams: 128 }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              dynamic_stats: false
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: { prefix: "/" }
+                direct_response:
+                  status: 200
+                  body: { filename: /www/1k.bin }

@@ -1,6 +1,6 @@
 # Allium v1 specification
 
-- **Status:** Draft for the designer's review
+- **Status:** Agreed by the designer and merged (2026-12-04); implementation in progress
 - **Date:** 2026-12-04
 - **AIL baseline surveyed:** kksimp/ail `main` at 275f8d54
 
