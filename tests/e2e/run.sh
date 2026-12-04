@@ -783,6 +783,18 @@ else
     expect "allium build --with" "$(cat "$work/build.log")" "a build"
 fi
 
+# Service discovery, in a second server: SRV records name both test
+# backends, and an A record the first, through a small DNS server.
+dp=$((base + 31)); dq=$((base + 32))
+python3 tests/e2e/dns.py "$dp" "$b1" "$b2" & pids+=($!)
+printf 'upstream srv\n    discover srv _web._tcp.test resolver 127.0.0.1:%s every 1s\n\nupstream byname\n    discover dns web.test %s resolver 127.0.0.1:%s every 1s\n\n127.0.0.1:%s\n    /srv/*\n        proxy -> srv\n    /byname/*\n        proxy -> byname\n' "$dp" "$b1" "$dp" "$dq" > "$work/discover.conf"
+.build/allium run "$work/discover.conf" 2>>"$work/allium.err" & pids+=($!)
+for _ in $(seq 100); do code "http://127.0.0.1:$dq/srv/x" | grep -q 200 && break; sleep 0.1; done
+for _ in $(seq 100); do code "http://127.0.0.1:$dq/byname/x" | grep -q 200 && break; sleep 0.1; done
+names=""; for _ in 1 2 3 4; do names="$names$(curl_ "http://127.0.0.1:$dq/srv/x" | grep -o '"name":"[a-z]*"' | cut -d'"' -f4) "; done
+expect "discover srv" "$(echo "$names" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " one two "
+expect "discover dns" "$(curl_ "http://127.0.0.1:$dq/byname/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

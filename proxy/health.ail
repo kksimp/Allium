@@ -19,6 +19,9 @@ pub struct Check
     pub tcp bool = false
     ## `health grpc service NAME`: the service asked about ("" for all).
     pub service str = ""
+    ## Not a health check: an upstream's `discover` line, run by the same
+    ## runner (proxy/discover.ail).
+    pub discover Discover? = none
 
 ## Every check the plan asks for, once per backend.
 pub fn checks_of(plan route.Plan, pool Pool) List[Check]
@@ -26,6 +29,16 @@ pub fn checks_of(plan route.Plan, pool Pool) List[Check]
     mut seen := Set[str]()
     for s in plan.sites
         collect(s.root, pool, mut out, mut seen)
+    for d in discoveries(pool)
+        out.push(Check(
+            key: "discover {d.upstream} {d.name}",
+            target: config.Target(),
+            path: "",
+            every_ms: d.every_ms,
+            timeout_ms: 0,
+            expect: 0,
+            discover: d,
+        ))
     out
 
 ## The checks of the `proxy` lines of stream blocks.
@@ -66,6 +79,9 @@ fn check_for(b Backend, h config.Setting) Check
 
 ## Runs `c` until the pool is stopped.
 pub fn run_check(pool Pool, c Check)
+    if d := c.discover
+        run_discovery(pool, d)
+        return
     while not pool.stop.load()
         ok := probe(c)
         with pool.stats as mut m

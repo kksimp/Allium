@@ -168,6 +168,7 @@ fn all_specs() List[Spec]
         s("load_header", "PU", ["name:any"], "The backend response header that reports its queue depth or load."),
         s("protocol", "T", ["proto:tcp|udp"], "Whether the stream relays TCP connections (the default) or UDP datagrams."),
         s("proxy_protocol", "TPU", ["bool"], "Read (stream) or send (proxy) the PROXY protocol header."),
+        many("discover", "U", ["kind:srv name:any [scheme word] [every duration] [resolver any]", "kind:dns name:any port:int [scheme word] [every duration] [resolver any]"], "Find backends in DNS: SRV records, or the A and AAAA records of a name on a port, looked up again every 30s (or every)."),
         many("server", "U", ["target [weight int] [max_fails int] [backup] [down]"], "One backend of the upstream."),
         # tls blocks.
         s("cert", "X", ["path"], "The certificate chain file (PEM)."),

@@ -115,6 +115,7 @@ pub BUILT := {
     "sni",
     "disk",
     "slow_start",
+    "discover",
     "mirror",
     "sticky",
     "history",
@@ -666,6 +667,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         stop: Atomic(false),
         mirror: old.pool.mirror,
         groups: old.pool.groups,
+        found: old.pool.found,
     )
     old.pool.stop.store(true)
     sh.live.set(nl)

@@ -79,6 +79,9 @@ pub struct Pool
     ## Recent requests of the groups with `breaker` or `retry_budget`
     ## (proxy/breaker.ail).
     pub groups Mutex[Map[str, GroupStat]]
+    ## Backends found by upstreams' `discover` lines (proxy/discover.ail),
+    ## by `UPSTREAM|KIND|NAME`.
+    pub found Mutex[Map[str, List[config.Server]]]
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -103,6 +106,7 @@ pub fn new_pool(plan route.Plan) Pool
         stop: Atomic(false),
         mirror: new_mirror(),
         groups: Mutex(Map[str, GroupStat]()),
+        found: Mutex(Map[str, List[config.Server]]()),
     )
 
 ## The backends and options a proxy setting names.
@@ -130,6 +134,14 @@ pub struct Group
                                 weight: sv.weight,
                                 backup: sv.backup,
                                 max_fails: sv.max_fails,
+                                key: "{u.name}|{sv.target.text()}",
+                            ))
+                    if _ := config.find(u.settings, "discover")
+                        for sv in discovered(pool, u)
+                            backends.push(Backend(
+                                target: sv.target,
+                                weight: sv.weight,
+                                backup: sv.backup,
                                 key: "{u.name}|{sv.target.text()}",
                             ))
                     opts = route.merge(u.settings, opts)

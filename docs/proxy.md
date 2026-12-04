@@ -37,6 +37,42 @@ verified. `h2c://` and `grpc://` backends speak HTTP/2 (see
 A `server` marked `down` is left out. One marked `backup` gets requests only
 when every other backend is down.
 
+A host name in a target is resolved by the system each time Allium opens a
+connection to it, so a changed address is used as soon as the old
+connections close.
+
+### Service discovery
+
+An upstream can find its backends in DNS instead of, or beside, `server`
+lines:
+
+```
+upstream api
+    discover srv _api._tcp.service.internal
+
+upstream web
+    discover dns web.internal 8080 every 10s
+```
+
+- `discover srv NAME` reads the SRV records of `NAME` (RFC 2782). Each
+  record is a backend at its target and port, with the record's weight
+  (from 1 to 1000). Only the records with the lowest priority take
+  traffic; the others are backups.
+- `discover dns NAME PORT` reads the A and AAAA records of `NAME`, and makes
+  each address a backend on `PORT`, so requests are balanced over all of
+  them rather than over the one address the system resolver gives first.
+
+Both look again every 30 seconds (`every` changes it), and until the first
+answer, every second. `scheme https` (or `h2c`, `grpc`, or an extension's
+scheme) changes how the backends are reached; it is `http` by default.
+`resolver ADDR` names the DNS server; by default it is the first
+`nameserver` of `/etc/resolv.conf`, so Windows needs `resolver`.
+
+A lookup that fails, or finds nothing, keeps the backends found last and
+prints why, so a DNS outage doesn't take the upstream down. A reload keeps
+them too. Discovered backends get passive health (`fail_after`) and circuit
+breakers; `health` checks run only on `server` lines.
+
 ## Picking a backend
 
 | `balance` | How the backend is picked |

@@ -507,6 +507,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
+| `discover` | `discover srv NAME [scheme VALUE] [every DURATION] [resolver VALUE]`<br>`discover dns NAME PORT [scheme VALUE] [every DURATION] [resolver VALUE]` | an upstream block | Find backends in DNS: SRV records, or the A and AAAA records of a name on a port, looked up again every 30s (or every). |
 | `server` | `server TARGET [weight NUMBER] [max_fails NUMBER] [backup] [down]` | an upstream block | One backend of the upstream. |
 
 ### Streams
