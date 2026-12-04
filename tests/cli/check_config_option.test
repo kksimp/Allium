@@ -2,4 +2,4 @@
 args: check -c tests/cli/data/minimal.conf
 exit: 0
 ---
-ok tests/cli/data/minimal.conf: 2 settings
+ok tests/cli/data/minimal.conf: 1 site, 0 routes

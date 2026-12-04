@@ -8,6 +8,11 @@ the code is laid out, and the rules every change follows.
 You need Linux or macOS (ARM64) with `git`, `bash` and `curl`. On Windows, use
 WSL2 for the scripts.
 
+`.gitattributes` checks every text file out with LF line endings, whatever
+`core.autocrlf` says, because the formatter, the golden files and the CLI tests
+compare bytes. On Windows, a clone made before that file existed still has
+CRLF files; clone again to get LF ones.
+
 ```sh
 tools/test.sh
 ```
@@ -56,12 +61,26 @@ main.ail              the `allium` program: calls cli.run
 ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 cli/                  the command line (docs/cli.md)
-config/               configuration: parser, model, validation (M1; a placeholder until then)
+config/               configuration (docs/config.md): read in this order
+  syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
+  schema.ail          every setting: where it may appear, its forms, its docs
+  values.ail          reading durations, sizes, rates, targets, matchers
+  build.ail           the tree to the model, and every rule a file must follow
+  model.ail           the structured model and its JSON form
+  diag.ail            problems, `FILE:LINE:COL` text, did-you-mean
+  fmt.ail             `allium fmt`
+  nginx.ail, import.ail   reading nginx files; `allium import`
+  config.ail          the entry points: load, parse, format
+fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
+testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
+tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
 tools/
   ail.sh              sets up the pinned AIL toolchain
   test.sh             the test suite
+  fuzz.sh             runs every fuzz property with a kept corpus
+  gen-docs.sh         regenerates the settings tables in docs/config.md
   clitest/            runs tests/cli against a built binary
 bench/
   run.sh              the benchmark harness (docs/benchmarks.md)
@@ -97,6 +116,28 @@ clients such as curl and h2load.
   An expected line ending in `...` matches any line that starts with the text
   before it; a last line of just `...` accepts whatever output is left.
 
+- **Golden files** in `testdata/` hold output too long to write in a test,
+  such as each reference nginx configuration converted by `allium import`.
+  After a deliberate change, `AIL_UPDATE_GOLDEN=1 $(tools/ail.sh --path) test .`
+  rewrites them; review the diff before committing.
+- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`.
+  `ail test .` runs each on generated inputs; `tools/fuzz.sh [SECONDS]` runs
+  each as a coverage-guided fuzzer and keeps its corpus in `.fuzz-corpus/`, so
+  a crash found once is replayed first on every later run. Every parser gets
+  one (v1 spec, section 3.10).
+
+### Adding a configuration setting
+
+1. Add a line to the table in `config/schema.ail`: its name, the blocks it may
+   appear in, its forms and a one-line description. Checking, did-you-mean
+   suggestions and the error hints follow from that line.
+2. If it has a rule the form can't express, add it to `check_setting` in
+   `config/build.ail`, with a test in `config/parse_test.ail`.
+3. Run `tools/gen-docs.sh`, which rewrites the settings tables in
+   `docs/config.md`; a test fails until you do.
+4. If nginx has an equivalent directive, map it in `config/import.ail` and
+   add a row to `docs/nginx-import.md`.
+
 ## Rules for every change
 
 - **100% AIL.** No C, C++, Rust or assembly, and no linked C library.
@@ -106,8 +147,8 @@ clients such as curl and h2load.
   patches AIL.
 - **Tests pass.** `tools/test.sh` is green before a pull request is opened.
 - **Docs in the same pull request.** A change that alters behaviour updates
-  the README, `docs/` and `docs/cli.md` as needed, so the documentation always
-  describes `main`.
+  the README, `docs/`, `docs/cli.md` and `docs/config.md` as needed, so the
+  documentation always describes `main`.
 - **Benchmarks for speed.** A change that can affect speed runs the rows it
   touches (`bench/run.sh --rows ...`) and reports the before and after.
 - **Errors point at the cause.** Every configuration error names the file,

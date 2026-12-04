@@ -1,4 +1,8 @@
 # Build output.
 /.build/
+# Benchmark scratch space (results that count are committed under bench/results/).
+/bench/work/
+# Fuzzing corpora (tools/fuzz.sh).
+/.fuzz-corpus/
 # An older layout kept the AIL toolchain here; it now lives in ~/.cache/allium.
 /.ail/

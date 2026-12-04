@@ -1,0 +1,5 @@
+# A misspelt setting is an error at its line and column, with a suggestion.
+args: check tests/cli/data/typo.conf
+exit: 1
+---
+tests/cli/data/typo.conf:3:9: unknown setting "balence"; did you mean "balance"?

@@ -7,7 +7,9 @@ allium COMMAND [OPTIONS] [FILE]
 | Command | What it does |
 |---|---|
 | `allium run [FILE]` | Checks the configuration, then serves it. *Serving arrives with milestone M2; until then `run` checks the file and exits with code 3.* |
-| `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: N settings`, or the first error. |
+| `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: 2 sites, 5 routes, 1 upstream`, or every problem in the file. |
+| `allium fmt [FILE...]` | Rewrites configuration files in the standard layout. `--check` changes nothing and prints the files that need it. |
+| `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
 
 `FILE` is the configuration file, `allium.conf` in the current directory by
@@ -17,18 +19,26 @@ file named directly wins over `-c`.
 Options:
 
 - `check -q`, `check --quiet`: print nothing when the configuration is valid.
+- `fmt --check`: report the files that are not formatted (exit 5) instead of rewriting them.
+- `import -o FILE`: write the result to `FILE`; `import --all`: also list the
+  directives left out because Allium needs no setting for them.
 - `-h`, `--help`: the commands, or one command's options (`allium check --help`).
 - `-V`, `--version`: the same as `allium version`.
 
 ## Errors
 
-An error names the file, line and column, then what is wrong:
+An error names the file, line and column, then what is wrong. `check` reports
+every problem in the file, in line order, with a `hint:` line where it can
+show how a setting is written:
 
 ```
 allium.conf:9:5: unknown setting "balence"; did you mean "balance"?
+allium.conf:12:11: "fortnight" is not a rate period; use s, min, hour or day
+    hint: limit RATE per ip|key|host [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
 ```
 
 A problem with the whole file has no line: `allium.conf: can't read the file: it does not exist`.
+The format and every setting are described in [config.md](config.md).
 
 ## Exit codes
 
@@ -40,3 +50,5 @@ Scripts and agents can rely on these:
 | 1 | The configuration is invalid or can't be read. |
 | 2 | The command line is wrong (unknown command or option). |
 | 3 | The command is valid but not built yet; the message names the milestone. |
+| 4 | `import` finished, but some directives could not be converted; each is listed, and marked in the output. |
+| 5 | `fmt --check` found a file that is not formatted. |

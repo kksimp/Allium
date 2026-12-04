@@ -1,0 +1,209 @@
+## Reading nginx configuration files, for `allium import` (spec 4.6). This is
+## nginx's own syntax: directives end in `;`, blocks are in braces, strings
+## may be quoted with ' or ", and `#` starts a comment.
+
+## One nginx directive, with its block if it has one.
+pub struct NDir
+    pub name str
+    pub args List[str] = []
+    pub block List[NDir] = []
+    pub has_block bool = false
+    pub file str = ""
+    pub line int = 0
+    ## Comment lines just above the directive, from `#`.
+    pub lead List[str] = []
+    ## A comment on the same line, after the `;` or `{`.
+    pub comment str = ""
+
+## The directive as nginx would show it: `name arg arg`.
+pub fn NDir.text(self) str
+    if self.args.len() == 0
+        return self.name
+    "{self.name} {self.args.join(" ")}"
+
+enum NTok
+    Word(text str, line int)
+    Semi(line int)
+    Open(line int)
+    Close(line int)
+    Comment(text str, line int, own_line bool)
+
+## Parses nginx configuration text. Problems are added to `ps`.
+@allow("expr.match.3") pub fn parse_nginx(text str, path str, mut ps Problems) List[NDir]
+    toks := lex_nginx(text, path, mut ps)
+    mut i := 0
+    dirs := nginx_block(toks, mut i, path, false, mut ps)
+    if i < toks.len()
+        match toks[i]
+            NTok.Close(line) => ps.add(path, line, 1, "this '}' closes no block")
+            _ => nothing()
+    dirs
+
+fn lex_nginx(text str, path str, mut ps Problems) List[NTok]
+    cs := text.replace("\r\n", "\n").chars()
+    mut out := List[NTok]()
+    mut i := 0
+    mut line := 1
+    mut line_has_token := false
+    while i < cs.len()
+        c := cs[i]
+        if c == '\n'
+            line += 1
+            line_has_token = false
+            i += 1
+            continue
+        if c == ' ' or c == '\t' or c == '\r'
+            i += 1
+            continue
+        if c == '#'
+            start := i
+            while i < cs.len() and cs[i] != '\n'
+                i += 1
+            out.push(NTok.Comment(cs[start..i].join("").trim_end(), line, not line_has_token))
+            continue
+        line_has_token = true
+        if c == ';'
+            out.push(NTok.Semi(line))
+            i += 1
+            continue
+        if c == '{'
+            out.push(NTok.Open(line))
+            i += 1
+            continue
+        if c == '}'
+            out.push(NTok.Close(line))
+            i += 1
+            continue
+        if c == '"' or c == '\''
+            start_line := line
+            mut buf := List[str]()
+            i += 1
+            mut closed := false
+            while i < cs.len()
+                d := cs[i]
+                if d == '\\' and i + 1 < cs.len()
+                    e := cs[i + 1]
+                    if e == c or e == '\\'
+                        buf.push("{e}")
+                    else
+                        buf.push("\\{e}")
+                    i += 2
+                    continue
+                if d == c
+                    closed = true
+                    i += 1
+                    break
+                if d == '\n'
+                    line += 1
+                buf.push("{d}")
+                i += 1
+            if not closed
+                ps.add(path, start_line, 1, "this string has no closing quote")
+            out.push(NTok.Word(buf.join(""), start_line))
+            continue
+        start := i
+        while i < cs.len()
+            d := cs[i]
+            if d == '$' and i + 1 < cs.len() and cs[i + 1] == '{'
+                while i < cs.len() and cs[i] != '}'
+                    i += 1
+                i += 1
+                continue
+            if d == ' ' or d == '\t' or d == '\n' or d == '\r' or d == ';' or d == '{' or d == '}'
+                break
+            i += 1
+        out.push(NTok.Word(cs[start..i.min(cs.len())].join(""), line))
+    out
+
+## Directives up to the end of the block (`}`) or the text.
+fn nginx_block(toks List[NTok], mut i int, path str, inner bool, mut ps Problems) List[NDir]
+    mut out := List[NDir]()
+    mut lead := List[str]()
+    mut words := List[str]()
+    mut first_line := 0
+    while i < toks.len()
+        t := toks[i]
+        match t
+            NTok.Comment(text, line, own_line) =>
+                i += 1
+                if not own_line and words.len() == 0 and out.len() > 0
+                    mut last := out.pop() else unreachable("out is not empty")
+                    if last.comment == "" and last.line == line
+                        last.comment = text
+                        out.push(last)
+                        continue
+                    out.push(last)
+                lead.push(text)
+            NTok.Word(text, line) =>
+                if words.len() == 0
+                    first_line = line
+                words.push(text)
+                i += 1
+            NTok.Semi(line) =>
+                i += 1
+                if words.len() == 0
+                    ps.add(path, line, 1, "a ';' with no directive before it")
+                    continue
+                out.push(NDir(
+                    name: words[0],
+                    args: words[1..],
+                    file: path,
+                    line: first_line,
+                    lead: lead,
+                ))
+                lead = []
+                words = []
+            NTok.Open(line) =>
+                i += 1
+                if words.len() == 0
+                    ps.add(path, line, 1, "a '\{' with no directive before it")
+                body := nginx_block(toks, mut i, path, true, mut ps)
+                name := if words.len() > 0 then words[0] else ""
+                args := if words.len() > 1 then words[1..] else List[str]()
+                out.push(NDir(
+                    name: name,
+                    args: args,
+                    block: body,
+                    has_block: true,
+                    file: path,
+                    line: if first_line > 0 then first_line else line,
+                    lead: lead,
+                ))
+                lead = []
+                words = []
+            NTok.Close(line) =>
+                if words.len() > 0
+                    ps.add(path, first_line, 1, "\"{words[0]}\" has no ';' at its end")
+                if not inner
+                    return out
+                i += 1
+                return out
+    if words.len() > 0
+        ps.add(path, first_line, 1, "\"{words[0]}\" has no ';' at its end")
+    if inner
+        ps.add(path, first_line, 1, "a block is not closed with '}' before the end of the file")
+    out
+
+@test fn parses_nginx_directives_and_blocks()
+    text := "# main\nuser nginx;\nhttp \{\n    server \{\n        listen 80; # plain\n        location = /x \{ return 200 'a b'; }\n    }\n}\n"
+    mut ps := Problems()
+    dirs := parse_nginx(text, "n.conf", mut ps)
+    assert(not ps.any())
+    assert_eq(dirs.len(), 2)
+    assert_eq(dirs[0].lead, ["# main"])
+    assert_eq(dirs[0].text(), "user nginx")
+    server := dirs[1].block[0]
+    assert_eq(server.name, "server")
+    assert_eq(server.block[0].comment, "# plain")
+    loc := server.block[1]
+    assert_eq(loc.args, ["=", "/x"])
+    assert_eq(loc.block[0].args, ["200", "a b"])
+    assert_eq(loc.line, 6)
+
+@test fn reports_unclosed_blocks()
+    mut ps := Problems()
+    _ := parse_nginx("http \{\n    server \{\n", "n.conf", mut ps)
+    assert(ps.any())
+    mut ps2 := Problems()
+    _ := parse_nginx("listen 80\n", "n.conf", mut ps2)
+    assert(ps2.items[0].message.contains("no ';'"))

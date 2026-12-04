@@ -9,6 +9,8 @@
 ## | 1 | the configuration is invalid or can't be read |
 ## | 2 | the command line is wrong |
 ## | 3 | the command is valid but not built yet (a later milestone) |
+## | 4 | `import` finished, but some directives could not be converted |
+## | 5 | `fmt --check` found a file that is not formatted |
 use config
 use version
 
@@ -16,6 +18,8 @@ pub OK := 0
 pub BAD_CONFIG := 1
 pub BAD_USAGE := 2
 pub NOT_YET := 3
+pub PARTIAL := 4
+pub UNFORMATTED := 5
 
 ABOUT := "A web server, reverse proxy and load balancer written in AIL."
 DEFAULT_CONFIG := "allium.conf"
@@ -29,6 +33,8 @@ pub fn run(words List[str]) int
     match p.command
         "run" => serve(config_path(p.opts))
         "check" => check(config_path(p.opts), p.opts.flag("quiet"))
+        "fmt" => fmt(p.opts)
+        "import" => import(p.opts)
         "version" => show_version()
         _ => unreachable("args.parse_commands returned an unknown command")
 
@@ -45,6 +51,15 @@ pub fn commands() List[args.Command]
             args.flag("quiet", "q", "print nothing when it is valid"),
             args.rest("file", "configuration file (same as --config)"),
         ]),
+        args.command("fmt", "rewrite configuration files in the canonical layout", [
+            args.flag("check", "", "only report files that are not formatted (exit 5)"),
+            args.rest("file", "configuration files (default allium.conf)"),
+        ]),
+        args.command("import", "convert an nginx configuration to allium.conf", [
+            args.opt("output", "o", "write the result here instead of standard output", ""),
+            args.flag("all", "a", "also list the directives Allium needs no setting for"),
+            args.rest("file", "the nginx configuration (such as /etc/nginx/nginx.conf)"),
+        ]),
         args.command("version", "print the Allium version and its AIL commit", []),
     ]
 
@@ -59,7 +74,59 @@ fn check(path str, quiet bool) int
         io.eprint("{err}")
         return BAD_CONFIG
     if not quiet
-        print("ok {c.path}: {c.settings} settings")
+        print("ok {c.path}: {c.summary()}")
+    OK
+
+## Formats each file in place, or with `--check` lists the files that need it.
+fn fmt(a args.Args) int
+    files := if a.rest.len() > 0 then a.rest else [DEFAULT_CONFIG]
+    mut code := OK
+    for f in files
+        text := fs.read_text(f) else err
+            io.eprint("{f}: can't read the file: {err.kind}")
+            code = BAD_CONFIG
+            continue
+        out := config.format(text, f) else err
+            io.eprint("{err}")
+            code = BAD_CONFIG
+            continue
+        if out == text
+            continue
+        if a.flag("check")
+            print(f)
+            if code == OK
+                code = UNFORMATTED
+            continue
+        fs.write_text(f, out) else err
+            io.eprint("{f}: can't write the file: {err.kind}")
+            code = BAD_CONFIG
+    code
+
+## Converts an nginx configuration, printing what could not be converted.
+fn import(a args.Args) int
+    if a.rest.len() != 1
+        io.eprint("usage: allium import NGINX_CONF [-o allium.conf]")
+        return BAD_USAGE
+    r := config.import_nginx(a.rest[0]) else err
+        io.eprint("{err}")
+        return BAD_CONFIG
+    out := a.get("output")
+    if out == ""
+        io.write_bytes(r.text.to_bytes())
+    else
+        fs.write_text(out, r.text) else err
+            io.eprint("{out}: can't write the file: {err.kind}")
+            return BAD_CONFIG
+    if a.flag("all")
+        for d in r.dropped
+            io.eprint("not needed: {d.text()}")
+    for u in r.unmapped
+        io.eprint("not converted: {u.text()}")
+    if r.unmapped.len() > 0
+        n := r.unmapped.len()
+        what := if n == 1 then "1 directive was" else "{n} directives were"
+        io.eprint("allium import: {what} not converted; the output marks each with a comment")
+        return PARTIAL
     OK
 
 fn serve(path str) int

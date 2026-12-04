@@ -1,0 +1,156 @@
+## Diagnostics: every problem the configuration has, each pointing at a line
+## and column, with a suggested fix where one is known (spec 4.1).
+
+## The most problems one check reports. Past this, the rest are usually
+## consequences of the first ones.
+pub MAX_PROBLEMS := 50
+
+## One problem in a configuration file. `line` and `col` count from 1; line 0
+## is a problem with the whole file. `hint` is an extra line of advice, or "".
+pub struct Problem
+    pub path str
+    pub line int
+    pub col int
+    pub message str
+    pub hint str = ""
+
+## `FILE:LINE:COL: message`, then `    hint: ...` when there is a hint.
+pub fn Problem.text(self) str
+    head := if self.line == 0 then self.path else "{self.path}:{self.line}:{self.col}"
+    if self.hint == ""
+        return "{head}: {self.message}"
+    "{head}: {self.message}\n    hint: {self.hint}"
+
+## A configuration that cannot be used. The fields describe the first problem,
+## so `FILE:LINE:COL: message` is what a one-line reader sees; `problems`
+## holds every problem found, the first included, in file order.
+pub error struct ConfigError "{self.text()}"
+    pub path str
+    pub line int
+    pub col int
+    pub message str
+    pub problems List[Problem] = []
+
+## `FILE:LINE:COL`, or `FILE` for a problem with the whole file.
+pub fn ConfigError.place(self) str
+    if self.line == 0
+        return self.path
+    "{self.path}:{self.line}:{self.col}"
+
+## Every problem, one per line (hints on their own indented line).
+pub fn ConfigError.text(self) str
+    if self.problems.len() == 0
+        return "{self.place()}: {self.message}"
+    [p.text() for p in self.problems].join("\n")
+
+## The error for a non-empty list of problems.
+pub fn error_of(problems List[Problem]) ConfigError
+    first := problems[0]
+    ConfigError(
+        path: first.path,
+        line: first.line,
+        col: first.col,
+        message: first.message,
+        problems: problems,
+    )
+
+## The error for one problem with the whole file.
+pub fn file_error(path str, message str) ConfigError
+    error_of([Problem(path: path, line: 0, col: 0, message: message)])
+
+## Problems found so far, kept in file order when reported.
+pub struct Problems
+    pub items List[Problem] = []
+
+pub fn Problems.add(mut self, path str, line int, col int, message str)
+    if self.items.len() < MAX_PROBLEMS
+        self.items.push(Problem(path: path, line: line, col: col, message: message))
+
+pub fn Problems.add_hint(mut self, path str, line int, col int, message str, hint str)
+    if self.items.len() < MAX_PROBLEMS
+        self.items.push(Problem(path: path, line: line, col: col, message: message, hint: hint))
+
+pub fn Problems.any(self) bool
+    self.items.len() > 0
+
+## The problems sorted by file, line and column, as one error.
+pub fn Problems.error(self) ConfigError
+    error_of(self.items.sorted(by: |p| (p.path, p.line, p.col)))
+
+## The candidate closest to `word` by edit distance, when it is close enough to
+## be a likely typo: at most one edit for short words, about a third of the
+## length for longer ones. "" when none is close.
+pub fn closest(word str, candidates List[str]) str
+    limit := (word.len() / 3).max(1)
+    mut best := ""
+    mut best_d := limit + 1
+    for c in candidates
+        if c == word
+            continue
+        d := edit_distance(word, c)
+        if d < best_d or (d == best_d and best != "" and c < best)
+            best = c
+            best_d = d
+    best
+
+## `; did you mean "X"?` for the closest candidate, or "".
+pub fn did_you_mean(word str, candidates List[str]) str
+    c := closest(word, candidates)
+    if c == ""
+        return ""
+    "; did you mean \"{c}\"?"
+
+## The edit distance between `a` and `b`: the fewest single-character
+## insertions, deletions, substitutions and swaps of two neighbours that turn
+## `a` into `b` (optimal string alignment, so "brust" is one edit from
+## "burst").
+pub fn edit_distance(a str, b str) int
+    ca := a.chars()
+    cb := b.chars()
+    if ca.len() == 0
+        return cb.len()
+    if cb.len() == 0
+        return ca.len()
+    w := cb.len() + 1
+    mut d := [0 for _ in 0..(ca.len() + 1) * w]
+    for i in 0..ca.len() + 1
+        d[i * w] = i
+    for j in 0..w
+        d[j] = j
+    for i in 1..ca.len() + 1
+        for j in 1..w
+            cost := if ca[i - 1] == cb[j - 1] then 0 else 1
+            mut best := (d[(i - 1) * w + j] + 1).min((d[i * w + j - 1] + 1).min(d[(i - 1) * w + j - 1] + cost))
+            if i > 1 and j > 1 and ca[i - 1] == cb[j - 2] and ca[i - 2] == cb[j - 1]
+                best = best.min(d[(i - 2) * w + j - 2] + 1)
+            d[i * w + j] = best
+    d[ca.len() * w + cb.len()]
+
+@test fn problem_text_has_the_place()
+    p := Problem(
+        path: "allium.conf",
+        line: 9,
+        col: 5,
+        message: "unknown setting \"balence\"; did you mean \"balance\"?",
+    )
+    assert_eq(p.text(), "allium.conf:9:5: unknown setting \"balence\"; did you mean \"balance\"?")
+    q := Problem(path: "a.conf", line: 0, col: 0, message: "can't read the file")
+    assert_eq(q.text(), "a.conf: can't read the file")
+
+@test fn error_shows_every_problem()
+    mut ps := Problems()
+    ps.add("a.conf", 7, 1, "second")
+    ps.add_hint("a.conf", 2, 5, "first", "try this")
+    e := ps.error()
+    assert_eq(e.line, 2)
+    assert_eq("{e}", "a.conf:2:5: first\n    hint: try this\na.conf:7:1: second")
+
+@test fn suggests_close_names_only()
+    names := ["balance", "health", "retries", "root"]
+    assert_eq(closest("balence", names), "balance")
+    assert_eq(closest("rot", names), "root")
+    assert_eq(closest("xyz", names), "")
+    assert_eq(did_you_mean("helth", names), "; did you mean \"health\"?")
+    assert_eq(edit_distance("kitten", "sitting"), 3)
+    assert_eq(edit_distance("", "abc"), 3)
+    assert_eq(edit_distance("brust", "burst"), 1)

@@ -1,0 +1,67 @@
+## Tests of `allium import` on the five reference nginx configurations of
+## spec section 8 (tests/nginx/). The fuzz properties are in fuzz.ail at the
+## package root.
+
+use std.test
+
+REFERENCE := [
+    "1-static-https",
+    "2-spa-api",
+    "3-proxy-balance-ws",
+    "4-php-fpm",
+    "5-stream-ratelimit",
+]
+
+## The path of a reference nginx configuration.
+fn reference(name str) str
+    dir := env.get("AIL_TEST_DIR") else "."
+    path.join(dir, "tests/nginx/{name}.conf")
+
+## Each reference configuration converts with nothing left unmapped, the
+## result is a valid Allium configuration, and it matches the reviewed output
+## in config/testdata/ (AIL_UPDATE_GOLDEN=1 rewrites those after a change).
+@needs(fs) @test fn imports_the_reference_configs() !
+    for name in REFERENCE
+        r := import_nginx(reference(name))?
+        assert_eq([u.text() for u in r.unmapped], List[str]())
+        c := parse_with(r.text, "{name}.allium.conf", {}) else err
+            unreachable("{name}: the converted config is not valid:\n{err}\n{r.text}")
+        assert(c.sites.len() + c.streams.len() > 0)
+        test.golden("nginx-{name}", r.text)
+
+@test fn reports_what_it_cannot_convert() !
+    text := "http \{\n    server \{\n        listen 80;\n        if ($bad) \{ return 403; }\n        location @named \{ proxy_pass http://a:1; }\n    }\n}\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert_eq([u.line for u in r.unmapped], [4, 5])
+    assert(r.text.contains("# nginx line 4, not converted: if ($bad)"))
+
+@test fn plain_prefixes_keep_nginx_regex_order() !
+    text := "http \{\n    server \{\n        listen 80;\n        location /img/ \{ root /a; }\n        location ~ \\.png$ \{ expires 1d; }\n    }\n}\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    want := """
+        :80
+            /img/*
+                root /a
+                # nginx checks this regex location before the prefix /img/; copied here to keep that order
+                ~ \\.png$
+                    expires 1d
+            ~ \\.png$
+                expires 1d
+
+        """
+    assert(r.text.contains(want.trim()))
+
+@test fn proxy_without_a_host_header_keeps_nginx_behaviour() !
+    text := "http \{ server \{ listen 80; location /api/ \{ proxy_pass http://127.0.0.1:9000/; } } }\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert(r.text.contains("pass_host off"))
+    assert(r.text.contains("strip_prefix /api/"))
+
+@test fn reads_server_blocks_without_an_http_block() !
+    text := "upstream api \{ server 127.0.0.1:3000; }\nserver \{\n    listen 80;\n    server_name a.example.com;\n    location / \{ proxy_pass http://api; proxy_set_header Host $host; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    assert_eq(r.unmapped.len(), 0)
+    assert_eq(
+        r.text,
+        "upstream api\n    server 127.0.0.1:3000\n\nhttp://a.example.com\n    proxy -> api\n",
+    )

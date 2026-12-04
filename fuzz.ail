@@ -1,0 +1,48 @@
+## Fuzz properties for every parser in the config module. `ail test .` runs
+## each with generated inputs; `tools/fuzz.sh` runs each as a coverage-guided
+## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
+use config
+
+## Parsing never traps, whatever the input: it gives a config or problems.
+@test fn fuzz_parse(text str)
+    if c := config.parse_with(text, "f.conf", {"X": "1"})
+        assert(c.sites.len() >= 0)
+    else err
+        assert(err.problems.len() > 0)
+        for p in err.problems
+            assert(p.line >= 0 and p.message != "")
+
+## Formatting is idempotent, and never changes what a valid file means.
+@test fn fuzz_fmt(text str)
+    once := config.format(text, "f.conf") else return
+    assert_eq(config.format(once, "f.conf") else "", once)
+    before := config.parse_with(text, "f.conf", {}) else return
+    after := config.parse_with(once, "f.conf", {}) else err
+        unreachable("formatting broke a valid file: {err}")
+    assert_eq(positionless(after), positionless(before))
+
+## The nginx reader and converter never trap.
+@test fn fuzz_nginx(text str)
+    if r := config.convert_nginx(text, "f.conf", false)
+        assert(r.unmapped.len() >= 0)
+    else err
+        assert(err.problems.len() > 0)
+
+## Fuzzing from a real configuration's shape: lines of settings, routes and
+## values picked by the fuzzer.
+@test fn fuzz_parse_lines(words List[str], depths List[int])
+    mut lines := List[str]()
+    for i, w in words.enumerate()
+        d := if i < depths.len() then depths[i].abs() % 4 else 0
+        lines.push("{"    ".repeat(d)}{w}")
+    text := lines.join("\n")
+    _ := config.parse_with(text, "f.conf", {}) else return
+    _ := config.format(text, "f.conf") else return
+
+## The model with every position set to zero, to compare meanings.
+fn positionless(c config.Config) str
+    mut j := c.to_json().to_text()
+    for k in ["line", "col"]
+        re := regex.compile("\"{k}\":[0-9]+") else continue
+        j = re.replace(j, "\"{k}\":0")
+    j

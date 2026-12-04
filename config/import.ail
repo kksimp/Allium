@@ -1,0 +1,1267 @@
+## `allium import nginx.conf`: converts an nginx configuration to an
+## `allium.conf` (spec 4.6). Comments are kept; every directive that could not
+## be converted is reported with its line, and also left in the output as a
+## comment so nothing disappears without a trace. docs/nginx-import.md lists
+## what maps to what.
+
+## A directive that was not converted, or was dropped because Allium does the
+## same thing without it.
+pub struct Skipped
+    pub file str
+    pub line int
+    pub directive str
+    pub reason str
+
+## The `FILE:LINE: directive: reason` form `allium import` prints.
+pub fn Skipped.text(self) str
+    "{self.file}:{self.line}: {self.directive}: {self.reason}"
+
+## The result of an import.
+pub struct Imported
+    ## The `allium.conf` text, formatted.
+    pub text str
+    ## Directives that could not be converted. Non-empty means the result
+    ## does not yet behave like the nginx configuration.
+    pub unmapped List[Skipped] = []
+    ## Directives left out because Allium needs no setting for them.
+    pub dropped List[Skipped] = []
+
+## Directives Allium needs no setting for, and why.
+pub NOT_NEEDED := {
+    "sendfile": "Allium always sends files with the fastest system call",
+    "tcp_nopush": "Allium sets socket options itself",
+    "tcp_nodelay": "Allium sets socket options itself",
+    "types_hash_max_size": "Allium has no hash tables to size",
+    "types_hash_bucket_size": "Allium has no hash tables to size",
+    "server_names_hash_bucket_size": "Allium has no hash tables to size",
+    "server_names_hash_max_size": "Allium has no hash tables to size",
+    "variables_hash_max_size": "Allium has no hash tables to size",
+    "keepalive_requests": "Allium has no per-connection request limit",
+    "pid": "Allium manages its own process; `allium stop` and `allium reload` need no pid file",
+    "worker_connections": "Allium has no per-worker connection limit; use max_connections",
+    "worker_rlimit_nofile": "Allium raises its file limit itself",
+    "multi_accept": "Allium accepts connections as they arrive",
+    "use": "Allium picks the system's event mechanism itself",
+    "accept_mutex": "Allium accepts connections without a mutex",
+    "server_tokens": "Allium never sends its version",
+    "proxy_http_version": "Allium uses HTTP/1.1 to backends",
+    "ssl_session_cache": "Allium keeps a session cache and tickets by default",
+    "ssl_session_timeout": "Allium keeps a session cache and tickets by default",
+    "ssl_session_tickets": "Allium keeps a session cache and tickets by default",
+    "ssl_prefer_server_ciphers": "Allium prefers its own cipher order",
+    "ssl_dhparam": "Allium uses elliptic-curve key exchange only",
+    "ssl_ecdh_curve": "Allium picks the curves",
+    "ssl_buffer_size": "Allium sizes TLS records itself",
+    "ssl_stapling_verify": "Allium verifies stapled OCSP responses",
+    "ssl_trusted_certificate": "Allium builds the chain from the certificate file",
+    "open_file_cache": "Allium caches open files itself",
+    "open_file_cache_valid": "Allium caches open files itself",
+    "open_file_cache_min_uses": "Allium caches open files itself",
+    "open_file_cache_errors": "Allium caches open files itself",
+    "gzip_vary": "Allium always sends Vary: Accept-Encoding when it compresses",
+    "gzip_proxied": "Allium compresses proxied responses that allow it",
+    "gzip_http_version": "Allium compresses for HTTP/1.0 too",
+    "gzip_disable": "Allium only compresses for clients that accept it",
+    "gzip_buffers": "Allium sizes its buffers itself",
+    "proxy_buffers": "Allium sizes its buffers itself",
+    "proxy_buffer_size": "Allium sizes its buffers itself",
+    "proxy_busy_buffers_size": "Allium sizes its buffers itself",
+    "client_body_buffer_size": "Allium sizes its buffers itself",
+    "client_header_buffer_size": "Allium sizes its buffers itself",
+    "large_client_header_buffers": "Allium sizes its buffers itself",
+    "proxy_redirect": "Allium rewrites backend Location headers that name the backend",
+    "zone": "Allium shares upstream state between workers without a zone",
+    "reset_timedout_connection": "Allium resets timed-out connections",
+    "lingering_close": "Allium closes connections itself",
+}
+
+## Standard nginx include files and what Allium does instead.
+pub STANDARD_INCLUDES := {
+    "mime.types": "Allium has the MIME types built in",
+    "fastcgi_params": "Allium sends the standard FastCGI parameters",
+    "fastcgi.conf": "Allium sends the standard FastCGI parameters",
+    "snippets/fastcgi-php.conf": "Allium sends the standard FastCGI parameters and splits PATH_INFO",
+    "proxy_params": "converted to header_up lines",
+    "uwsgi_params": "Allium sends the standard uwsgi parameters",
+    "scgi_params": "Allium sends the standard SCGI parameters",
+}
+
+## Converts the nginx configuration at `path`, following its includes.
+pub fn import_nginx(path str) Imported ! ConfigError
+    text := fs.read_text(path) else err
+        return file_error(path, "can't read the file: {why(err.kind)}")
+    convert_nginx(text, path, true)
+
+## Converts nginx configuration text. With `follow`, `include` lines are read
+## from disk (relative to `path`'s directory); without, they are reported.
+pub fn convert_nginx(text str, file str, follow bool) Imported ! ConfigError
+    mut ps := Problems()
+    dirs := parse_nginx(text, file, mut ps)
+    if ps.any()
+        return ps.error()
+    mut cv := Converter(follow: follow, base: path.dir(file))
+    mut files := [file]
+    all := cv.expand(dirs, mut files, 0, mut ps)
+    if ps.any()
+        return ps.error()
+    nodes := cv.top(all)
+    Imported(
+        text: write_tree(Tree(path: "", nodes: nodes)),
+        unmapped: cv.unmapped,
+        dropped: cv.dropped,
+    )
+
+## A `limit_req_zone`: what it is keyed by and its rate.
+struct Zone
+    by List[str]
+    rate str
+
+## The state of one conversion.
+struct Converter
+    follow bool
+    base str
+    unmapped List[Skipped] = []
+    dropped List[Skipped] = []
+    zones Map[str, Zone] = {}
+    log_formats Map[str, str] = {}
+    upstream_names Set[str] = Set[str]()
+    cache_paths Map[str, NDir] = {}
+
+fn Converter.skip(mut self, d NDir, reason str)
+    self.unmapped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
+
+fn Converter.drop(mut self, d NDir, reason str)
+    self.dropped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
+
+## The comment left in the output for a directive that was not converted.
+fn unmapped_node(d NDir, reason str) Node
+    mut n := node([word("#")], [])
+    n.tokens = []
+    n.lead = d.lead
+    n.lead.push("# nginx line {d.line}, not converted: {d.text()} ({reason})")
+    n
+
+## Follows `include` directives, splicing in the directives of the files they
+## name. Standard include files are left as they are; `top` explains them.
+fn Converter.expand(
+    mut self,
+    dirs List[NDir],
+    mut files List[str],
+    depth int,
+    mut ps Problems,
+) List[NDir]
+    mut out := List[NDir]()
+    for d in dirs
+        if d.name != "include"
+            mut e := d
+            e.block = self.expand(d.block, mut files, depth, mut ps)
+            out.push(e)
+            continue
+        if d.args.len() != 1 or STANDARD_INCLUDES.contains(d.args[0]) or not self.follow
+            out.push(d)
+            continue
+        pattern := path.join(self.base, d.args[0])
+        matches := if pattern.contains("*")
+            or pattern.contains("?") then fs.glob(pattern) else [pattern]
+        if depth > 16
+            ps.add(d.file, d.line, 1, "includes are nested too deep")
+            continue
+        for f in matches
+            if files.contains(f)
+                continue
+            text := fs.read_text(f) else
+                out.push(d)
+                continue
+            files.push(f)
+            mut sub := parse_nginx(text, f, mut ps)
+            if sub.len() > 0
+                sub[0].lead = cat(d.lead, sub[0].lead)
+            out.extend(self.expand(sub, mut files, depth + 1, mut ps))
+    out
+
+## The whole file: a global block, upstreams, sites, then streams.
+fn Converter.top(mut self, dirs List[NDir]) List[Node]
+    mut global := List[Node]()
+    mut upstreams := List[Node]()
+    mut sites := List[Node]()
+    mut streams := List[Node]()
+    mut ds := dirs
+    mut loose := List[NDir]()
+    mut head := List[str]()
+    if ds.len() > 0
+        # Comments above the first directive belong to the file, not to it.
+        head = ds[0].lead
+        ds[0].lead = []
+    for d in ds
+        match d.name
+            "user" => global.push(self.mapped(d, cat(["user", d.args[0]], d.args[1..])))
+            "worker_processes" =>
+                v := if d.args.len() > 0 then d.args[0] else "auto"
+                global.push(self.mapped(d, ["workers", v]))
+            "error_log" => global.extend(self.error_log(d))
+            "events" =>
+                for e in d.block
+                    self.drop(e, NOT_NEEDED.get(e.name) else "Allium has no events block")
+            "http" =>
+                h := self.http(d.block)
+                global.extend(h.0)
+                upstreams.extend(h.1)
+                sites.extend(h.2)
+            "stream" =>
+                st := self.stream(d.block)
+                upstreams.extend(st.0)
+                streams.extend(st.1)
+            "include" => self.include_note(d, mut global)
+            "load_module" => self.drop(d, "Allium's features are compiled in")
+            "server" | "upstream" | "limit_req_zone" | "log_format" | "proxy_cache_path" | "map" =>
+                # A file of server blocks with no http block around them, as
+                # in sites-available/: read as if it were inside one.
+                loose.push(d)
+            _ => self.generic_top(d, mut global)
+    if loose.len() > 0
+        h := self.http(loose)
+        global.extend(h.0)
+        upstreams.extend(h.1)
+        sites.extend(h.2)
+    mut out := List[Node]()
+    if global.len() > 0
+        out.push(node([word("global")], global))
+    out.extend(upstreams)
+    out.extend(sites)
+    out.extend(streams)
+    if out.len() > 0
+        out[0].lead = cat(head, out[0].lead)
+    out
+
+fn Converter.generic_top(mut self, d NDir, mut into List[Node])
+    if reason := NOT_NEEDED.get(d.name)
+        self.drop(d, reason)
+        return
+    self.skip(d, "no Allium equivalent at the top level")
+    into.push(unmapped_node(d, "no Allium equivalent at the top level"))
+
+fn Converter.include_note(mut self, d NDir, mut into List[Node])
+    name := if d.args.len() > 0 then d.args[0] else ""
+    if reason := STANDARD_INCLUDES.get(name)
+        self.drop(d, reason)
+        return
+    self.skip(d, "the file could not be read")
+    into.push(unmapped_node(d, "the file could not be read"))
+
+## A node for converted words, carrying the directive's comments.
+fn Converter.mapped(self, d NDir, words List[str]) Node
+    mut n := node(toks(words), [])
+    n.lead = d.lead
+    n.comment = d.comment
+    n
+
+## Tokens for words: "->" is the arrow, "," a comma, others words or strings.
+fn toks(words List[str]) List[Token]
+    mut out := List[Token]()
+    for w in words
+        if w == "->"
+            out.push(arrow())
+        elif w == ","
+            out.push(comma())
+        else
+            out.push(value_token(w))
+    out
+
+## `a` followed by `b`.
+fn cat[T](a List[T], b List[T]) List[T]
+    mut out := a
+    out.extend(b)
+    out
+
+## `a, b, c` as words for `toks`.
+fn commas(items List[str]) List[str]
+    mut out := List[str]()
+    for i, x in items.enumerate()
+        if i > 0
+            out.push(",")
+        out.push(x)
+    out
+
+fn Converter.error_log(mut self, d NDir) List[Node]
+    if d.args.len() == 0
+        self.skip(d, "no file given")
+        return [unmapped_node(d, "no file given")]
+    to := if d.args[0] == "/dev/null" then "off" else d.args[0]
+    if d.args.len() > 1
+        level := match d.args[1]
+            "debug" => "debug"
+            "info" | "notice" => "info"
+            "warn" => "warn"
+            _ => "error"
+        return [self.mapped(d, ["error_log", to, "level", level])]
+    [self.mapped(d, ["error_log", to])]
+
+## The `http` block: global settings, upstreams and sites. Settings at the
+## http level that sites inherit are copied into every site.
+fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
+    mut global := List[Node]()
+    mut upstreams := List[Node]()
+    mut sites := List[Node]()
+    mut inherited := List[NDir]()
+    # First pass: what servers refer to by name.
+    for d in dirs
+        match d.name
+            "limit_req_zone" => self.zone(d)
+            "log_format" =>
+                if d.args.len() >= 2
+                    self.log_formats[d.args[0]] = d.args[1..].join("")
+                    self.drop(d, "used by the access_log lines that name it")
+            "upstream" =>
+                if d.args.len() > 0
+                    self.upstream_names.add(d.args[0])
+            "proxy_cache_path" =>
+                zone := d.args.find(|a| a.starts_with("keys_zone=")) else ""
+                name := (zone.strip_prefix("keys_zone=") else "").split(":")[0]
+                self.cache_paths[name] = d
+                self.drop(d, "converted into the cache blocks that use zone {name}")
+            _ => nothing()
+    for d in dirs
+        match d.name
+            "server" => sites.extend(self.server(d, inherited))
+            "upstream" => upstreams.push(self.upstream(d))
+            "limit_req_zone" | "log_format" | "proxy_cache_path" => nothing()
+            "error_log" => global.extend(self.error_log(d))
+            "include" => self.include_note(d, mut global)
+            "keepalive_timeout" => global.push(self.time_setting(d, "idle_timeout"))
+            "client_header_timeout" => global.push(self.time_setting(d, "header_timeout"))
+            "client_body_timeout" => global.push(self.time_setting(d, "read_timeout"))
+            "send_timeout" => global.push(self.time_setting(d, "write_timeout"))
+            "client_max_body_size" => global.push(self.body_size(d))
+            "access_log" =>
+                if n := self.access_log(d)
+                    global.push(n)
+            "default_type" =>
+                if d.args.len() > 0 and d.args[0] == "application/octet-stream"
+                    self.drop(d, "Allium's default type is application/octet-stream")
+                else
+                    self.skip(d, "Allium has no default_type setting")
+                    global.push(unmapped_node(d, "Allium has no default_type setting"))
+            "map" if d.args.len() == 2 and d.args[0] == "$http_upgrade" =>
+                self.drop(d, "Allium proxies WebSocket upgrades by default")
+            "map" | "geo" | "split_clients" | "perl_set" | "js_set" =>
+                self.skip(d, "Allium has no variables to define")
+                global.push(unmapped_node(d, "Allium has no variables to define"))
+            "types" => self.drop(d, "Allium has the MIME types built in")
+            _ =>
+                if reason := NOT_NEEDED.get(d.name)
+                    self.drop(d, reason)
+                else
+                    inherited.push(d)
+    (global, upstreams, sites)
+
+fn Converter.zone(mut self, d NDir)
+    mut by := List[str]()
+    mut name := ""
+    mut rate := ""
+    for a in d.args
+        if a.starts_with("zone=")
+            name = (a.strip_prefix("zone=") else "").split(":")[0]
+        elif a.starts_with("rate=")
+            rate = a.strip_prefix("rate=") else ""
+        elif a.starts_with("$")
+            by = limit_key(a)
+    self.zones[name] = Zone(by: by, rate: rate)
+    self.drop(d, "converted into the limit lines that use zone {name}")
+
+## The `per` part of a limit for an nginx key variable, or [] if it has none.
+fn limit_key(v str) List[str]
+    match v
+        "$binary_remote_addr" | "$remote_addr" => ["ip"]
+        "$server_name" | "$host" | "$http_host" => ["host"]
+        _ =>
+            if h := v.strip_prefix("$http_")
+                return ["header", header_name(h)]
+            []
+
+## `x_api_key` as the header name `X-Api-Key`.
+fn header_name(var str) str
+    [title(p) for p in var.split("_")].join("-")
+
+fn title(p str) str
+    cs := p.chars()
+    if cs.len() == 0
+        return ""
+    "{cs[0].to_upper()}{cs[1..].join("")}"
+
+## An nginx rate (`10r/s`, `30r/m`) as an Allium rate, or "".
+fn rate_of(r str) str
+    if n := r.strip_suffix("r/s")
+        return "{n}/s"
+    if n := r.strip_suffix("r/m")
+        return "{n}/min"
+    ""
+
+## An nginx upstream block.
+fn Converter.upstream(mut self, d NDir) Node
+    name := if d.args.len() > 0 then d.args[0] else "upstream"
+    mut kids := List[Node]()
+    mut fail_timeout := ""
+    for e in d.block
+        match e.name
+            "server" =>
+                if e.args.len() == 0
+                    self.skip(e, "no address")
+                    continue
+                mut words := ["server", target_text(e.args[0], self.upstream_names)]
+                for a in e.args[1..]
+                    if w := a.strip_prefix("weight=")
+                        words.extend(["weight", w])
+                    elif m := a.strip_prefix("max_fails=")
+                        words.extend(["max_fails", m])
+                    elif t := a.strip_prefix("fail_timeout=")
+                        fail_timeout = t
+                    elif a == "backup" or a == "down"
+                        words.push(a)
+                    else
+                        self.skip(e, "the server option {a} has no Allium equivalent")
+                kids.push(self.mapped(e, words))
+            "least_conn" => kids.push(self.mapped(e, ["balance", "least-conn"]))
+            "ip_hash" => kids.push(self.mapped(e, ["balance", "ip-hash"]))
+            "random" => kids.push(self.mapped(e, ["balance", "random"]))
+            "hash" =>
+                if v := vars_text(e.args[0])
+                    kids.push(self.mapped(e, ["balance", "hash", v]))
+                else
+                    self.skip(e, "the hash key uses a variable Allium doesn't have")
+                    kids.push(unmapped_node(e, "the hash key uses a variable Allium doesn't have"))
+            "keepalive" => kids.push(self.mapped(e, ["keepalive", e.args[0]]))
+            _ =>
+                if reason := NOT_NEEDED.get(e.name)
+                    self.drop(e, reason)
+                else
+                    self.skip(e, "no Allium equivalent in an upstream")
+                    kids.push(unmapped_node(e, "no Allium equivalent in an upstream"))
+    if fail_timeout != ""
+        kids.push(node(toks(["fail_timeout", duration_of(fail_timeout)]), []))
+    mut n := node(toks(["upstream", name]), kids)
+    n.lead = d.lead
+    n
+
+## An nginx address or upstream name as an Allium target.
+fn target_text(a str, upstreams Set[str]) str
+    if upstreams.contains(a) or a.starts_with("unix:")
+        return a
+    if a.contains(":") or a.contains("://")
+        return a
+    "{a}:80"
+
+## A `server` block: one site, with routes for its locations.
+fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
+    mut listens := List[NDir]()
+    mut names := List[str]()
+    mut body := List[NDir]()
+    # Settings from the http level that this server doesn't set itself.
+    for h in inherited
+        if not d.block.any(|e| e.name == h.name)
+            body.push(h)
+    for e in d.block
+        match e.name
+            "listen" => listens.push(e)
+            "server_name" =>
+                for n in e.args
+                    if n == "_" or n == "\"\"" or n == ""
+                        continue
+                    if n.starts_with("~")
+                        self.skip(e, "regular-expression server names have no Allium equivalent")
+                        continue
+                    names.push(if n.starts_with(".") then "*{n}" else n)
+            _ => body.push(e)
+    # `location /` is the site's own settings.
+    mut site_body := List[NDir]()
+    mut locations := List[NDir]()
+    for e in body
+        if e.name == "location" and e.args.len() == 1 and e.args[0] == "/"
+            for x in e.block
+                site_body.push(x)
+        elif e.name == "location"
+            locations.push(e)
+        else
+            site_body.push(e)
+    site_body = override(site_body)
+    addrs, ssl := self.addresses(listens, names, d)
+    mut kids := self.body(site_body, "S", "", ssl)
+    regexes := locations.filter(|l| l.args.len() > 0 and (l.args[0] == "~" or l.args[0] == "~*"))
+    for l in locations
+        kids.push(self.location(l, regexes))
+    if not kids.any(
+        |k| ["proxy", "files", "fastcgi", "respond", "redirect"].contains(k.head()),
+    ) and has_root(site_body)
+        kids.push(node([word("files")], []))
+    mut site := node(toks(commas(addrs)), kids)
+    site.lead = d.lead
+    site.comment = d.comment
+    [site]
+
+## Directives with later ones of the same name winning (location / over the
+## server's own), except the ones nginx allows many of.
+fn override(dirs List[NDir]) List[NDir]
+    repeatable := {
+        "add_header",
+        "proxy_set_header",
+        "fastcgi_param",
+        "allow",
+        "deny",
+        "error_page",
+        "rewrite",
+        "limit_req",
+        "include",
+        "location",
+    }
+    mut out := List[NDir]()
+    for d in dirs
+        if not repeatable.contains(d.name)
+            if i := index_by_name(out, d.name)
+                out[i] = d
+                continue
+        out.push(d)
+    out
+
+fn index_by_name(dirs List[NDir], name str) int?
+    for i, d in dirs.enumerate()
+        if d.name == name
+            return i
+    none
+
+fn has_root(dirs List[NDir]) bool
+    dirs.any(|d| d.name == "root")
+
+## The site's addresses from its listen and server_name lines, and whether
+## any listener uses TLS.
+fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDir)(List[str], bool)
+    mut ports := List[(int, bool)]()
+    for l in listens
+        if l.args.len() == 0
+            continue
+        a := l.args[0]
+        mut port_text := a
+        if a.contains("]:")
+            port_text = a.split("]:")[1]
+        elif a.contains(":")
+            port_text = a.split(":")[a.split(":").len() - 1]
+        elif a.contains(".") or a.starts_with("[")
+            port_text = "80"
+        if a.starts_with("unix:")
+            self.skip(l, "Allium sites don't listen on Unix sockets yet")
+            continue
+        port := port_text.to_int() else 80
+        ssl := l.args[1..].contains("ssl") or l.args[1..].contains("quic")
+        for opt in l.args[1..]
+            if not [
+                "ssl",
+                "http2",
+                "default_server",
+                "default",
+                "reuseport",
+                "ipv6only=on",
+                "ipv6only=off",
+                "quic",
+                "deferred",
+                "fastopen",
+                "so_keepalive=on",
+            ].contains(opt) and not opt.starts_with("backlog=")
+                self.skip(l, "the listen option {opt} has no Allium equivalent")
+            if opt == "proxy_protocol"
+                self.skip(l, "PROXY protocol on HTTP listeners is not converted yet")
+        if not ports.contains((port, ssl))
+            ports.push((port, ssl))
+    if ports.len() == 0
+        ports.push((80, false))
+    mut out := List[str]()
+    mut any_ssl := false
+    for p in ports
+        port, ssl := p
+        if ssl
+            any_ssl = true
+        if names.len() == 0
+            out.push(":{port}")
+            continue
+        for n in names
+            scheme := if ssl then "https" else "http"
+            default := if ssl then 443 else 80
+            text := if port == default then "{scheme}://{n}" else "{scheme}://{n}:{port}"
+            if not out.contains(text)
+                out.push(text)
+    (out, any_ssl)
+
+## The settings of a server or location body. `ctx` is "S" or "R"; `prefix`
+## is the location's path prefix ("" for a site or a pattern).
+fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List[Node]
+    mut out := List[Node]()
+    mut proxy_kids := List[Node]()
+    mut proxy_line := -1
+    mut fastcgi_kids := List[Node]()
+    mut fastcgi_line := -1
+    mut tls_kids := List[Node]()
+    mut tls_cert := ""
+    mut tls_key := ""
+    mut tls_lead := List[str]()
+    mut compress := List[str]()
+    mut compress_kids := List[Node]()
+    mut files_kids := List[Node]()
+    mut cache_kids := List[Node]()
+    mut cache_on := false
+    mut host_set := false
+    mut auth_realm := ""
+    mut auth_file := ""
+    for d in dirs
+        a := d.args
+        match d.name
+            "root" => out.push(self.mapped(d, ["root", a[0]]))
+            "alias" => files_kids.push(self.mapped(
+                d,
+                ["# alias: files serves this directory with the route's prefix removed"],
+            ))
+            "index" => out.push(self.mapped(d, cat(["index"], commas(a))))
+            "try_files" =>
+                mut parts := List[str]()
+                mut ok := true
+                for x in a
+                    if x.starts_with("@")
+                        ok = false
+                    elif v := vars_text(x)
+                        parts.push(v)
+                    else
+                        ok = false
+                if ok
+                    out.push(self.mapped(d, cat(["try"], commas(parts))))
+                else
+                    self.skip(d, "named locations and these variables have no Allium equivalent")
+                    out.push(unmapped_node(
+                        d,
+                        "named locations and these variables have no Allium equivalent",
+                    ))
+            "autoindex" =>
+                if a.len() > 0 and a[0] == "on"
+                    files_kids.push(self.mapped(d, ["browse", "on"]))
+                else
+                    self.drop(d, "directory listings are off by default")
+            "proxy_pass" | "grpc_pass" =>
+                if t := self.proxy_target(d, prefix, mut proxy_kids)
+                    out.push(self.mapped(d, ["proxy", "->", t]))
+                    proxy_line = out.len() - 1
+                else
+                    out.push(unmapped_node(d, "the target uses variables"))
+            "fastcgi_pass" =>
+                out.push(self.mapped(d, ["fastcgi", "->", target_text(a[0], self.upstream_names)]))
+                fastcgi_line = out.len() - 1
+            "fastcgi_param" =>
+                if a.len() >= 2 and (a[0] == "SCRIPT_FILENAME" or a[0] == "PATH_INFO")
+                    self.drop(d, "Allium sets {a[0]} from root and the request path")
+                elif a.len() >= 2
+                    if v := vars_text(a[1..].join(" "))
+                        fastcgi_kids.push(self.mapped(d, ["param", a[0], v]))
+                    else
+                        self.skip(d, "the value uses a variable Allium doesn't have")
+                        fastcgi_kids.push(unmapped_node(
+                            d,
+                            "the value uses a variable Allium doesn't have",
+                        ))
+            "fastcgi_index" => fastcgi_kids.push(self.mapped(d, ["index", a[0]]))
+            "fastcgi_split_path_info" =>
+                suffix := if a[0].contains("\\.php") then ".php" else ""
+                if suffix != ""
+                    fastcgi_kids.push(self.mapped(d, ["split", suffix]))
+                else
+                    self.skip(d, "only the .php split is converted")
+            "fastcgi_read_timeout" => fastcgi_kids.push(self.time_setting(d, "read_timeout"))
+            "fastcgi_intercept_errors" | "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
+                d,
+                "Allium handles FastCGI buffering and errors itself",
+            )
+            "proxy_set_header" =>
+                if a.len() < 2
+                    continue
+                name := a[0]
+                value := a[1..].join(" ")
+                lower := name.to_lower()
+                if lower == "host" and (value == "$host" or value == "$http_host")
+                    host_set = true
+                    self.drop(d, "Allium passes the client's Host header by default")
+                elif lower == "upgrade"
+                    or (lower == "connection" and (value.to_lower() == "upgrade" or value == "$connection_upgrade"))
+                    self.drop(d, "Allium proxies WebSocket upgrades by default")
+                elif v := vars_text(value)
+                    if lower == "host"
+                        host_set = true
+                    proxy_kids.push(self.mapped(d, ["header_up", name, v]))
+                else
+                    self.skip(d, "the value uses a variable Allium doesn't have")
+                    proxy_kids.push(unmapped_node(
+                        d,
+                        "the value uses a variable Allium doesn't have",
+                    ))
+            "proxy_hide_header" => proxy_kids.push(self.mapped(d, ["header_down", "-{a[0]}"]))
+            "proxy_connect_timeout" => proxy_kids.push(self.time_setting(d, "connect_timeout"))
+            "proxy_read_timeout" | "grpc_read_timeout" => proxy_kids.push(
+                self.time_setting(d, "read_timeout"),
+            )
+            "proxy_send_timeout" => self.drop(
+                d,
+                "Allium's read_timeout covers sending to the backend",
+            )
+            "proxy_next_upstream_tries" => proxy_kids.push(self.mapped(d, ["retries", a[0]]))
+            "proxy_ssl_verify" => proxy_kids.push(self.mapped(d, ["tls_verify", a[0]]))
+            "proxy_buffering" =>
+                if a.len() > 0 and a[0] == "off"
+                    proxy_kids.push(self.mapped(d, ["stream", "on"]))
+                else
+                    self.drop(d, "buffering is on by default")
+            "proxy_cache" =>
+                if a.len() > 0 and a[0] == "off"
+                    self.drop(d, "caching is off by default")
+                else
+                    cache_on = true
+                    if p := self.cache_paths.get(a[0])
+                        mut words := ["disk", p.args[0]]
+                        if m := p.args.find(|x| x.starts_with("max_size="))
+                            words.extend(["max", size_of(m.strip_prefix("max_size=") else "")])
+                        cache_kids.push(self.mapped(p, words))
+            "proxy_cache_valid" =>
+                cache_kids.push(self.mapped(d, ["ttl", duration_of(a[a.len() - 1])]))
+            "proxy_cache_key" =>
+                if v := vars_text(a.join(" "))
+                    cache_kids.push(self.mapped(d, ["key", v]))
+                else
+                    self.skip(d, "the key uses a variable Allium doesn't have")
+            "proxy_cache_lock" => cache_kids.push(self.mapped(d, ["coalesce", a[0]]))
+            "proxy_cache_use_stale" => cache_kids.push(self.mapped(d, ["stale", "1m"]))
+            "health_check" =>
+                mut uri := "/"
+                mut every := "5s"
+                for x in a
+                    if u := x.strip_prefix("uri=")
+                        uri = u
+                    elif iv := x.strip_prefix("interval=")
+                        every = duration_of(iv)
+                proxy_kids.push(self.mapped(d, ["health", uri, "every", every]))
+            "return" => out.push(self.return_node(d))
+            "rewrite" => out.push(self.rewrite_node(d))
+            "add_header" =>
+                if a.len() >= 2
+                    if v := vars_text(a[1])
+                        out.push(self.mapped(d, ["header", a[0], v]))
+                    else
+                        self.skip(d, "the value uses a variable Allium doesn't have")
+                        out.push(unmapped_node(d, "the value uses a variable Allium doesn't have"))
+            "expires" =>
+                if a.len() > 0 and a[0] == "off"
+                    out.push(self.mapped(d, ["expires", "off"]))
+                elif a.len() > 0 and a[0] == "max"
+                    out.push(self.mapped(d, ["expires", "3650d"]))
+                elif a.len() > 0
+                    and not a[0].starts_with("-")
+                    and a[0] != "epoch"
+                    and not a[0].starts_with("@")
+                    and a[0] != "modified"
+                    out.push(self.mapped(d, ["expires", duration_of(a[0])]))
+                else
+                    self.skip(d, "only positive times, max and off are converted")
+                    out.push(unmapped_node(d, "only positive times, max and off are converted"))
+            "gzip" =>
+                if a.len() > 0 and a[0] == "on"
+                    compress.push("gzip")
+                else
+                    self.drop(d, "compression is off unless compress is set")
+            "brotli" =>
+                if a.len() > 0 and a[0] == "on"
+                    compress.insert(0, "br")
+            "gzip_types" | "brotli_types" =>
+                mut ts := a.filter(|t| t != "text/html")
+                if ts.len() > 0 and not compress_kids.any(|k| k.head() == "types")
+                    ts.insert(0, "text/html")
+                    compress_kids.push(self.mapped(d, cat(["types"], commas(ts))))
+            "gzip_comp_level" => compress_kids.push(self.mapped(d, ["level", a[0]]))
+            "gzip_min_length" => compress_kids.push(self.mapped(d, ["min_size", size_of(a[0])]))
+            "gzip_static" | "brotli_static" =>
+                if a.len() > 0 and a[0] == "on"
+                    files_kids.push(self.mapped(d, ["precompressed", "on"]))
+            "client_max_body_size" => out.push(self.body_size(d))
+            "access_log" =>
+                if n := self.access_log(d)
+                    out.push(n)
+            "error_page" => out.push(self.error_page(d))
+            "allow" | "deny" =>
+                out.push(self.mapped(d, [d.name, a[0]]))
+            "auth_basic" =>
+                if a.len() > 0 and a[0] != "off"
+                    auth_realm = a[0]
+                else
+                    self.drop(d, "authentication is off by default")
+            "auth_basic_user_file" =>
+                auth_file = a[0]
+            "limit_req" => out.push(self.limit_req(d))
+            "ssl_certificate" => tls_cert = a[0]
+            "ssl_certificate_key" => tls_key = a[0]
+            "ssl_protocols" =>
+                mut vs := List[str]()
+                for p in a
+                    if p == "TLSv1.2"
+                        vs.push("tls1.2")
+                    elif p == "TLSv1.3"
+                        vs.push("tls1.3")
+                    else
+                        self.drop(d, "Allium does not offer {p}, which is insecure")
+                if vs.len() > 0
+                    tls_kids.push(self.mapped(d, cat(["protocols"], commas(vs))))
+            "ssl_ciphers" => tls_kids.push(self.mapped(d, cat(
+                ["ciphers"],
+                commas(a[0].split(":").filter(|c| c != "" and not c.starts_with("!"))),
+            )))
+            "ssl_stapling" => tls_kids.push(self.mapped(d, ["ocsp", a[0]]))
+            "ssl_client_certificate" => tls_kids.push(self.mapped(d, ["client_ca", a[0]]))
+            "ssl_verify_client" =>
+                if a.len() > 0 and a[0] == "optional"
+                    # Marks the client_ca line as optional.
+                    for mut k in tls_kids
+                        if k.head() == "client_ca"
+                            k.tokens.push(word("optional"))
+            "ssl" =>
+                if a.len() > 0 and a[0] == "on"
+                    self.drop(d, "TLS follows from the listen line")
+            "http2" => out.push(self.mapped(d, ["http2", a[0]]))
+            "http3" => out.push(self.mapped(d, ["http3", a[0]]))
+            "add_trailer" | "if" | "set" | "map" | "sub_filter" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
+                self.skip(d, "no Allium equivalent")
+                out.push(unmapped_node(d, "no Allium equivalent"))
+            "include" =>
+                name := if a.len() > 0 then a[0] else ""
+                if name == "proxy_params"
+                    host_set = true
+                    proxy_kids.push(self.mapped(d, ["header_up", "X-Real-IP", "\{remote_ip}"]))
+                    proxy_kids.push(node(
+                        toks(["header_up", "X-Forwarded-For", "\{forwarded_for}"]),
+                        [],
+                    ))
+                    proxy_kids.push(node(toks(["header_up", "X-Forwarded-Proto", "\{scheme}"]), []))
+                else
+                    self.include_note(d, mut out)
+            "keepalive_timeout" => out.push(self.time_setting(d, "idle_timeout"))
+            "client_header_timeout" => out.push(self.time_setting(d, "header_timeout"))
+            "client_body_timeout" => out.push(self.time_setting(d, "read_timeout"))
+            "send_timeout" => out.push(self.time_setting(d, "write_timeout"))
+            "location" => nothing()
+            _ =>
+                if reason := NOT_NEEDED.get(d.name)
+                    self.drop(d, reason)
+                else
+                    self.skip(d, "no Allium equivalent")
+                    out.push(unmapped_node(d, "no Allium equivalent"))
+    if proxy_line >= 0
+        if not host_set
+            proxy_kids.insert(0, node(toks(["pass_host", "off"]), []))
+        out[proxy_line].children = proxy_kids
+    if fastcgi_line >= 0
+        out[fastcgi_line].children = fastcgi_kids
+    if auth_file != ""
+        words := if auth_realm != "" then [
+            "auth",
+            "basic",
+            auth_file,
+            "realm",
+            auth_realm,
+        ] else ["auth", "basic", auth_file]
+        out.push(node(toks(words), []))
+    if compress.len() > 0
+        out.push(node(toks(cat(["compress"], commas(compress))), compress_kids))
+    if cache_on
+        out.push(node([word("cache")], cache_kids))
+    if files_kids.len() > 0
+        out.push(node(
+            [word("files")],
+            files_kids.filter(|k| k.tokens.len() > 0 and not k.head().starts_with("#")),
+        ))
+    if tls_cert != "" or tls_key != ""
+        tls := if tls_kids.len() == 0 then node(toks(["tls", tls_cert, tls_key]), []) else node(
+            [word("tls")],
+            cat([node(toks(["cert", tls_cert]), []), node(toks(["key", tls_key]), [])], tls_kids),
+        )
+        out.insert(0, tls)
+    elif ssl and ctx == "S"
+        self.unmapped.push(Skipped(
+            file: "",
+            line: 0,
+            directive: "ssl_certificate",
+            reason: "a TLS listener has no certificate; Allium will get one automatically",
+        ))
+    out
+
+## The target of `proxy_pass`, adding strip_prefix and add_prefix when the URL
+## has a path. None when it uses variables.
+fn Converter.proxy_target(mut self, d NDir, prefix str, mut kids List[Node]) str?
+    url := d.args[0]
+    if url.contains("$")
+        self.skip(d, "proxy_pass with variables has no Allium equivalent")
+        return none
+    mut scheme := "http"
+    mut rest := url
+    if url.contains("://")
+        parts := url.split("://", 2)
+        scheme = parts[0]
+        rest = parts[1]
+    slash := rest.find("/") else rest.len()
+    host := rest.slice(0, slash)
+    path := rest.slice(slash, rest.len())
+    if path != "" and prefix != ""
+        kids.push(node(toks(["strip_prefix", prefix]), []))
+        trimmed := if path.ends_with("/") then path.slice(0, path.len() - 1) else path
+        if trimmed != ""
+            kids.push(node(toks(["add_prefix", trimmed]), []))
+    elif path != "" and path != "/"
+        kids.push(node(toks(["add_prefix", path]), []))
+    if self.upstream_names.contains(host)
+        if scheme != "http"
+            return "{scheme}://{host}"
+        return host
+    if scheme == "grpc"
+        return "grpc://{host}"
+    if host.contains(":")
+        return "{scheme}://{host}"
+    "{scheme}://{host}"
+
+fn Converter.return_node(mut self, d NDir) Node
+    a := d.args
+    if a.len() == 1 and (a[0].starts_with("http") or a[0].starts_with("/") or a[0].starts_with("$"))
+        if v := vars_text(a[0])
+            return self.mapped(d, ["redirect", "->", v, "302"])
+    code := a[0].to_int() else 0
+    if code == 0
+        self.skip(d, "the status is not a number")
+        return unmapped_node(d, "the status is not a number")
+    if [301, 302, 303, 307, 308].contains(code) and a.len() > 1
+        if v := vars_text(a[1])
+            return self.mapped(d, ["redirect", "->", v, "{code}"])
+        self.skip(d, "the URL uses a variable Allium doesn't have")
+        return unmapped_node(d, "the URL uses a variable Allium doesn't have")
+    if a.len() > 1
+        if v := vars_text(a[1])
+            return self.mapped(d, ["respond", "{code}", v])
+        self.skip(d, "the text uses a variable Allium doesn't have")
+        return unmapped_node(d, "the text uses a variable Allium doesn't have")
+    if code == 444
+        self.skip(d, "444 closes the connection in nginx; Allium has no equivalent yet")
+        return unmapped_node(d, "444 closes the connection in nginx; Allium has no equivalent yet")
+    self.mapped(d, ["respond", "{code}"])
+
+fn Converter.rewrite_node(mut self, d NDir) Node
+    a := d.args
+    if a.len() < 2
+        self.skip(d, "a rewrite needs a pattern and a replacement")
+        return unmapped_node(d, "a rewrite needs a pattern and a replacement")
+    to := vars_text(a[1]) else
+        self.skip(d, "the replacement uses a variable Allium doesn't have")
+        return unmapped_node(d, "the replacement uses a variable Allium doesn't have")
+    flag := if a.len() > 2 then a[2] else ""
+    if flag == "permanent"
+        return self.mapped(d, ["redirect", "~", a[0], "->", to, "301"])
+    if flag == "redirect" or to.starts_with("http://") or to.starts_with("https://")
+        return self.mapped(d, ["redirect", "~", a[0], "->", to, "302"])
+    self.mapped(d, ["rewrite", "~", a[0], "->", to])
+
+fn Converter.error_page(mut self, d NDir) Node
+    a := d.args
+    page := a[a.len() - 1]
+    codes := a[..a.len() - 1]
+    if codes.any(|c| c.starts_with("="))
+        self.skip(d, "changing the status with =CODE is not converted")
+        return unmapped_node(d, "changing the status with =CODE is not converted")
+    if page.starts_with("@")
+        self.skip(d, "named locations have no Allium equivalent")
+        return unmapped_node(d, "named locations have no Allium equivalent")
+    self.mapped(d, cat(cat(["errors"], commas(codes)), ["->", page]))
+
+fn Converter.limit_req(mut self, d NDir) Node
+    mut zone := ""
+    mut burst := ""
+    mut nodelay := false
+    for x in d.args
+        if z := x.strip_prefix("zone=")
+            zone = z
+        elif b := x.strip_prefix("burst=")
+            burst = b
+        elif x == "nodelay"
+            nodelay = true
+    z := self.zones.get(zone) else
+        self.skip(d, "the zone {zone} is not defined")
+        return unmapped_node(d, "the zone {zone} is not defined")
+    rate := rate_of(z.rate)
+    if rate == "" or z.by.len() == 0
+        self.skip(d, "the zone's key or rate has no Allium equivalent")
+        return unmapped_node(d, "the zone's key or rate has no Allium equivalent")
+    mut words := cat(["limit", rate, "per"], z.by)
+    if burst != ""
+        words.extend(["burst", burst])
+    if nodelay
+        words.push("nodelay")
+    self.mapped(d, words)
+
+fn Converter.access_log(mut self, d NDir) Node?
+    a := d.args
+    if a.len() == 0
+        return none
+    if a[0] == "off"
+        return self.mapped(d, ["log", "off"])
+    if a.len() == 1 or a[1] == "combined"
+        return self.mapped(d, ["log", a[0], "format", "combined"])
+    if a[1] == "main" and not self.log_formats.contains("main")
+        return self.mapped(d, ["log", a[0], "format", "combined"])
+    if f := self.log_formats.get(a[1])
+        if t := vars_text(f)
+            return self.mapped(d, ["log", a[0], "template", t])
+    self.skip(d, "the log format {a[1]} uses variables Allium doesn't have")
+    some(unmapped_node(d, "the log format {a[1]} uses variables Allium doesn't have"))
+
+fn some(n Node) Node?
+    n
+
+fn Converter.time_setting(self, d NDir, name str) Node
+    self.mapped(d, [name, duration_of(d.args[0])])
+
+fn Converter.body_size(mut self, d NDir) Node
+    s := size_of(d.args[0])
+    if s == "0b"
+        self.skip(d, "Allium has no unlimited body size; set max_body to the largest you accept")
+        return unmapped_node(
+            d,
+            "Allium has no unlimited body size; set max_body to the largest you accept",
+        )
+    self.mapped(d, ["max_body", s])
+
+## A location block as a route. Plain prefix locations get a copy of the
+## server's regex locations nested inside, because nginx checks those before
+## a plain prefix, while Allium checks the prefix first.
+fn Converter.location(mut self, d NDir, regexes List[NDir]) Node
+    a := d.args
+    mut matcher := List[str]()
+    mut prefix := ""
+    mut plain := false
+    if a.len() == 2 and a[0] == "="
+        matcher = [a[1]]
+    elif a.len() == 2 and (a[0] == "~" or a[0] == "~*")
+        matcher = [a[0], a[1]]
+    elif a.len() == 2 and a[0] == "^~"
+        matcher = ["{a[1]}*"]
+        prefix = a[1]
+    elif a.len() == 1 and a[0].starts_with("@")
+        self.skip(d, "named locations have no Allium equivalent")
+        return unmapped_node(d, "named locations have no Allium equivalent")
+    elif a.len() == 1
+        matcher = ["{a[0]}*"]
+        prefix = a[0]
+        plain = true
+    else
+        self.skip(d, "this location form is not converted")
+        return unmapped_node(d, "this location form is not converted")
+    mut inner := List[NDir]()
+    mut nested := List[NDir]()
+    for x in d.block
+        if x.name == "location"
+            nested.push(x)
+        else
+            inner.push(x)
+    mut kids := self.body(inner, "R", prefix, false)
+    for n in nested
+        kids.push(self.location(n, []))
+    if plain
+        for r in regexes
+            mut copy := self.location(r, [])
+            copy.lead = ["# nginx checks this regex location before the prefix {prefix}; copied here to keep that order"]
+            kids.push(copy)
+    mut n := node(toks(matcher), kids)
+    n.lead = d.lead
+    n.comment = d.comment
+    n
+
+## The `stream` block: upstreams and TCP proxies.
+fn Converter.stream(mut self, dirs List[NDir])(List[Node], List[Node])
+    mut ups := List[Node]()
+    mut out := List[Node]()
+    for d in dirs
+        if d.name == "upstream" and d.args.len() > 0
+            self.upstream_names.add(d.args[0])
+    for d in dirs
+        match d.name
+            "upstream" => ups.push(self.upstream(d))
+            "server" => out.push(self.stream_server(d))
+            _ =>
+                if reason := NOT_NEEDED.get(d.name)
+                    self.drop(d, reason)
+                else
+                    self.skip(d, "no Allium equivalent in a stream block")
+                    out.push(unmapped_node(d, "no Allium equivalent in a stream block"))
+    (ups, out)
+
+fn Converter.stream_server(mut self, d NDir) Node
+    mut addrs := List[str]()
+    mut kids := List[Node]()
+    mut proxy_kids := List[Node]()
+    mut proxy_idx := -1
+    mut cert := ""
+    mut key := ""
+    for e in d.block
+        a := e.args
+        match e.name
+            "listen" =>
+                port := a[0].split(":")[a[0].split(":").len() - 1]
+                text := ":{port}"
+                if not addrs.contains(text)
+                    addrs.push(text)
+                if a[1..].contains("proxy_protocol")
+                    kids.push(node(toks(["proxy_protocol", "on"]), []))
+                if a[1..].contains("udp")
+                    self.skip(e, "UDP stream proxying is not in Allium v1")
+            "proxy_pass" =>
+                kids.push(self.mapped(e, ["proxy", "->", target_text(a[0], self.upstream_names)]))
+                proxy_idx = kids.len() - 1
+            "proxy_timeout" => kids.push(self.time_setting(e, "idle_timeout"))
+            "proxy_connect_timeout" => proxy_kids.push(self.time_setting(e, "connect_timeout"))
+            "proxy_protocol" => proxy_kids.push(self.mapped(e, ["proxy_protocol", a[0]]))
+            "ssl_certificate" => cert = a[0]
+            "ssl_certificate_key" => key = a[0]
+            "allow" | "deny" => kids.push(self.mapped(e, [e.name, a[0]]))
+            _ =>
+                if reason := NOT_NEEDED.get(e.name)
+                    self.drop(e, reason)
+                else
+                    self.skip(e, "no Allium equivalent in a stream server")
+                    kids.push(unmapped_node(e, "no Allium equivalent in a stream server"))
+    if proxy_idx >= 0
+        kids[proxy_idx].children = proxy_kids
+    if cert != ""
+        kids.insert(0, node(toks(["tls", cert, key]), []))
+    mut n := node(toks(cat(["stream"], commas(addrs))), kids)
+    n.lead = d.lead
+    n
+
+## An nginx time (`30s`, `10m`, `1h`, `65`, `1M`) as an Allium duration.
+fn duration_of(t str) str
+    if t.chars().all(|c| c.is_digit())
+        return "{t}s"
+    if n := t.strip_suffix("M")
+        return "{(n.to_int() else 1) * 30}d"
+    if n := t.strip_suffix("y")
+        return "{(n.to_int() else 1) * 365}d"
+    t.replace(" ", "")
+
+## An nginx size (`10m`, `512k`, `1g`, `4096`) as an Allium size.
+fn size_of(t str) str
+    lower := t.to_lower()
+    if n := lower.strip_suffix("k")
+        return "{n}kb"
+    if n := lower.strip_suffix("m")
+        return "{n}mb"
+    if n := lower.strip_suffix("g")
+        return "{n}gb"
+    "{t}b"
+
+## nginx variables and their Allium placeholders.
+pub VARS := {
+    "host": "host",
+    "http_host": "host",
+    "server_name": "host",
+    "request_uri": "uri",
+    "uri": "path",
+    "document_uri": "path",
+    "args": "query",
+    "query_string": "query",
+    "scheme": "scheme",
+    "remote_addr": "remote_ip",
+    "binary_remote_addr": "remote_ip",
+    "realip_remote_addr": "remote_ip",
+    "remote_port": "remote_port",
+    "remote_user": "remote_user",
+    "server_port": "server_port",
+    "request_method": "method",
+    "proxy_add_x_forwarded_for": "forwarded_for",
+    "request_id": "request_id",
+    "document_root": "root",
+    "realpath_root": "root",
+    "time_local": "time",
+    "time_iso8601": "time_iso",
+    "msec": "time_ms",
+    "status": "status",
+    "body_bytes_sent": "bytes_sent",
+    "bytes_sent": "bytes_sent",
+    "request_time": "duration",
+    "request": "request_line",
+    "upstream_addr": "upstream",
+    "upstream_response_time": "upstream_duration",
+    "ssl_protocol": "tls_version",
+    "server_protocol": "protocol",
+    "fastcgi_script_name": "fastcgi.script_name",
+    "fastcgi_path_info": "fastcgi.path_info",
+}
+
+## `text` with nginx `$variables` turned into Allium `{placeholders}`, or none
+## when it uses a variable Allium doesn't have. `{` and `}` in the text are
+## doubled, as Allium's literal braces.
+pub fn vars_text(text str) str?
+    cs := text.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '{' or c == '}'
+            out.push("{c}{c}")
+            i += 1
+            continue
+        if c != '$'
+            out.push("{c}")
+            i += 1
+            continue
+        i += 1
+        mut name := ""
+        if i < cs.len() and cs[i] == '{'
+            close := cs[i..].index_of('}') else return none
+            name = cs[i + 1..i + close].join("")
+            i += close + 1
+        else
+            start := i
+            while i < cs.len() and (cs[i].is_alpha() or cs[i].is_digit() or cs[i] == '_')
+                i += 1
+            name = cs[start..i].join("")
+        if name == ""
+            out.push("$")
+            continue
+        if name == "is_args"
+            # `$is_args$args` is the query with its `?`, or nothing.
+            if i + 5 <= cs.len() and cs[i..i + 5].join("") == "$args"
+                i += 5
+                out.push("\{query_suffix}")
+                continue
+            return none
+        if name.chars().all(|d| d.is_digit())
+            out.push("\{{name}}")
+        elif p := VARS.get(name)
+            out.push("\{{p}}")
+        elif h := name.strip_prefix("http_")
+            out.push("\{header.{header_name(h)}}")
+        elif k := name.strip_prefix("cookie_")
+            out.push("\{cookie.{k}}")
+        elif k := name.strip_prefix("arg_")
+            out.push("\{arg.{k}}")
+        else
+            return none
+    out.join("")
+
+@test fn turns_variables_into_placeholders()
+    assert_eq(vars_text("https://$host$request_uri") else "", "https://\{host}\{uri}")
+    assert_eq(vars_text("$uri$is_args$args") else "", "\{path}\{query_suffix}")
+    assert_eq(vars_text("$http_x_api_key") else "", "\{header.X-Api-Key}")
+    assert_eq(vars_text("/new/$1") else "", "/new/\{1}")
+    assert_eq(vars_text("$geoip_country") else "none", "none")
+    assert_eq(vars_text("a\{b}") else "", "a\{\{b}}")
+
+@test fn converts_times_and_sizes()
+    assert_eq(duration_of("65"), "65s")
+    assert_eq(duration_of("1M"), "30d")
+    assert_eq(duration_of("10m"), "10m")
+    assert_eq(size_of("10m"), "10mb")
+    assert_eq(size_of("512K"), "512kb")
+    assert_eq(size_of("4096"), "4096b")
+    assert_eq(rate_of("10r/s"), "10/s")
+    assert_eq(rate_of("30r/m"), "30/min")

@@ -6,6 +6,8 @@ Start with the [README](../README.md) for what Allium is and where it stands.
 |---|---|
 | [v1-spec.md](v1-spec.md) | learn what v1 contains, how it is configured and built, and the performance bar it must clear |
 | [cli.md](cli.md) | use the `allium` command: its commands, options and exit codes |
+| [config.md](config.md) | write `allium.conf`: sites, routes, automatic HTTPS, values, and every setting |
+| [nginx-import.md](nginx-import.md) | move from nginx with `allium import`, and see what maps to what |
 | [development.md](development.md) | build Allium, run its tests, find your way around the code, and contribute |
 | [benchmarks.md](benchmarks.md) | see how Allium is compared with nginx and the other servers, run the comparison, and read the results |
 

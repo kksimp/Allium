@@ -1,0 +1,82 @@
+## `allium fmt`: one canonical layout for every configuration (spec 4.4).
+##
+## - Four spaces per level of indentation.
+## - One space between tokens, none before a comma: `a, b`, `x -> y`.
+## - Strings quoted only as written; words left as written.
+## - A continued line (ending in a comma) is joined into one line.
+## - Comments kept where they are, indented with the line below them.
+## - At most one blank line in a row; none at the start of a block or the
+##   file; one between top-level blocks.
+## - The file ends with exactly one newline.
+##
+## Formatting is idempotent: formatting its own output changes nothing.
+
+pub INDENT := "    "
+
+## The canonical text of a parsed file.
+pub fn write_tree(tree Tree) str
+    mut out := List[str]()
+    write_nodes(tree.nodes, 0, true, mut out)
+    write_comments(tree.tail, 0, mut out)
+    while out.len() > 0 and out[out.len() - 1] == ""
+        _ := out.pop()
+    if out.len() == 0
+        return ""
+    "{out.join("\n")}\n"
+
+fn write_nodes(nodes List[Node], depth int, top bool, mut out List[str])
+    pad := INDENT.repeat(depth)
+    for i, n in nodes.enumerate()
+        mut lead := n.lead
+        if top and i > 0 and (n.children.len() > 0 or nodes[i - 1].children.len() > 0)
+            # One blank line between top-level blocks.
+            if lead.len() == 0 or lead[0] != ""
+                lead.insert(0, "")
+        if i == 0 or (out.len() > 0 and out[out.len() - 1] == "")
+            while lead.len() > 0 and lead[0] == ""
+                _ := lead.remove_at(0)
+        write_comments(lead, depth, mut out)
+        line := n.text()
+        if n.tokens.len() == 0
+            # A comment-only entry (from `allium import`): its lead is all it has.
+            continue
+        if n.comment != ""
+            out.push("{pad}{line} {n.comment}")
+        else
+            out.push("{pad}{line}")
+        write_nodes(n.children, depth + 1, false, mut out)
+        write_comments(n.tail, depth + 1, mut out)
+
+## Comment and blank lines, at most one blank in a row.
+fn write_comments(lines List[str], depth int, mut out List[str])
+    pad := INDENT.repeat(depth)
+    for l in lines
+        if l == ""
+            if out.len() > 0 and out[out.len() - 1] != ""
+                out.push("")
+        else
+            out.push("{pad}{l}")
+
+fn fmt_text(text str) str
+    format(text, "t.conf") else err
+        unreachable("{err}")
+
+@test fn formats_to_the_canonical_layout()
+    text := "\n\n# site\nexample.com,www.example.com\n  root   /srv/site\n\n\n  proxy /v1/*->app:1 , app:2  #  pool\n      balance least-conn\n:8080\n  files\n"
+    want := "# site\nexample.com, www.example.com\n    root /srv/site\n\n    proxy /v1/*->app:1, app:2 #  pool\n        balance least-conn\n\n:8080\n    files\n"
+    assert_eq(fmt_text(text), want)
+
+@test fn formatting_is_idempotent()
+    text := "a.com\n    # one\n\n    root /x\n    /api/*,\n      /v2/*\n        proxy -> b:1\n        # tail\n# end\n"
+    once := fmt_text(text)
+    assert_eq(fmt_text(once), once)
+    assert_eq(
+        once,
+        "a.com\n    # one\n\n    root /x\n    /api/*, /v2/*\n        proxy -> b:1\n        # tail\n# end\n",
+    )
+
+@test fn keeps_strings_quoted()
+    assert_eq(
+        fmt_text("a.com\n    respond 200 \"hi \\\"you\\\"\"\n"),
+        "a.com\n    respond 200 \"hi \\\"you\\\"\"\n",
+    )

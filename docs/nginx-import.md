@@ -1,0 +1,150 @@
+# Moving from nginx
+
+`allium import` converts an nginx configuration into an `allium.conf` that
+behaves the same way:
+
+```sh
+allium import /etc/nginx/nginx.conf -o allium.conf
+allium check allium.conf
+```
+
+It follows `include` lines, keeps your comments next to the settings they
+describe, and lists on standard error every directive it could not convert,
+with its file and line. Each of those also stays in the output as a comment,
+so nothing disappears without a trace:
+
+```
+not converted: nginx.conf:41: if ($http_user_agent ~ bot): no Allium equivalent
+allium import: 1 directive was not converted; the output marks each with a comment
+```
+
+The exit code says how it went: 0 when everything converted, 4 when some
+directives need your attention, 1 when the nginx file can't be read or parsed.
+`--all` also lists the directives that were left out because Allium needs no
+setting for them, such as `sendfile on`.
+
+## An example
+
+```nginx
+upstream api {
+    server 127.0.0.1:3000;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    server_name app.example.com;
+    root /srv/app/dist;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /api/ {
+        proxy_pass http://api/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+becomes
+
+```
+upstream api
+    server 127.0.0.1:3000
+    keepalive 16
+
+http://app.example.com
+    root /srv/app/dist
+    try {path}, {path}/, /index.html
+    /api/*
+        proxy -> api
+            strip_prefix /api/
+            header_up X-Forwarded-For {forwarded_for}
+    files
+```
+
+The five reference configurations of the v1 acceptance suite, and what each
+converts to, are in [tests/nginx/](../tests/nginx/) and
+[testdata/](../testdata/) (`nginx-*.golden`).
+
+## How the conversion keeps nginx's behaviour
+
+The converted file says what nginx did, even where Allium's defaults differ.
+
+- **Addresses are explicit.** A server listening on 80 becomes
+  `http://example.com`, one listening on 443 with `ssl` becomes
+  `https://example.com` with its certificate, so the converted site doesn't
+  start redirecting to HTTPS on its own. Once it works, you can replace both
+  with a plain `example.com` and let Allium manage the certificate.
+- **`location /` is the site itself.** Its settings become the site's own,
+  which every other route inherits.
+- **Regex locations keep their priority.** nginx checks regex locations before
+  a plain prefix location, while Allium checks the longest prefix first. So
+  each regex location is also copied inside every plain prefix route of the
+  same server, with a comment saying why. `^~` locations need no copies.
+- **The Host header.** nginx sends the backend's own name as `Host` unless
+  told otherwise; Allium sends the client's. A `proxy_pass` with no
+  `proxy_set_header Host` therefore gets `pass_host off`.
+- **Path rewriting in `proxy_pass`.** `location /api/ { proxy_pass
+  http://app/; }` removes `/api/` before proxying; the conversion writes
+  `strip_prefix /api/` (and `add_prefix` when the URL has a longer path).
+- **Settings in the `http` block** that apply to every server, such as
+  `gzip` or `add_header`, are copied into each site that doesn't set its own.
+  Timeouts, body size and logs go to the `global` block.
+- **Static files.** A server with a `root` and no other handler serves files,
+  as nginx does; the conversion adds `files` to make that explicit.
+
+## What maps to what
+
+| nginx | Allium |
+|---|---|
+| `listen`, `server_name` | the site's addresses |
+| `root`, `index`, `try_files` | `root`, `index`, `try` |
+| `location = /x`, `location /x/`, `location ^~ /x/` | routes `/x`, `/x/*` |
+| `location ~ re`, `location ~* re` | routes `~ re`, `~* re` |
+| `proxy_pass`, `grpc_pass` | `proxy ->` (an upstream name, or the URL) |
+| `proxy_set_header` | `header_up` (Host, Upgrade and Connection are handled for you) |
+| `proxy_hide_header` | `header_down -NAME` |
+| `proxy_connect_timeout`, `proxy_read_timeout` | `connect_timeout`, `read_timeout` in the proxy block |
+| `proxy_buffering off` | `stream on` |
+| `proxy_next_upstream_tries`, `proxy_ssl_verify` | `retries`, `tls_verify` |
+| `proxy_cache`, `proxy_cache_path`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_lock` | a `cache` block: `disk`, `ttl`, `key`, `coalesce` |
+| `upstream { server ...; least_conn; ip_hash; hash; keepalive; }` | `upstream` with `server`, `balance`, `keepalive` |
+| `server ... weight= max_fails= fail_timeout= backup down` | `server ... weight max_fails backup down`, `fail_timeout` |
+| `health_check` (nginx Plus) | `health PATH every DURATION` |
+| `fastcgi_pass`, `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info` | `fastcgi ->` with `param`, `index`, `split` |
+| `return 301 URL`, `return 200 "text"` | `redirect -> URL 301`, `respond 200 text` |
+| `rewrite re to permanent`, `redirect`, `last`, `break` | `redirect ~ re -> to 301`, `302`, or `rewrite ~ re -> to` |
+| `add_header`, `expires` | `header`, `expires` |
+| `gzip`, `gzip_types`, `gzip_comp_level`, `gzip_min_length`, `gzip_static` | `compress gzip` with `types`, `level`, `min_size`; `precompressed` |
+| `limit_req_zone` and `limit_req` | `limit RATE per ip burst N nodelay` |
+| `allow`, `deny` | `allow`, `deny` |
+| `auth_basic`, `auth_basic_user_file` | `auth basic FILE realm "..."` |
+| `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols`, `ciphers`, `ocsp`, `client_ca` |
+| `client_max_body_size` | `max_body` |
+| `keepalive_timeout`, `client_header_timeout`, `client_body_timeout`, `send_timeout` | `idle_timeout`, `header_timeout`, `read_timeout`, `write_timeout` |
+| `access_log`, `log_format`, `error_log` | `log` (with a `template` for custom formats), `error_log` |
+| `error_page 404 /404.html` | `errors 404 -> /404.html` |
+| `autoindex on` | `files` with `browse on` |
+| `user`, `worker_processes` | `user`, `workers` in `global` |
+| `stream { server { listen; proxy_pass; ssl_certificate; } }` | `stream :PORT` with `proxy` and `tls` |
+
+nginx variables become placeholders: `$host` is `{host}`, `$request_uri`
+`{uri}`, `$uri` `{path}`, `$args` `{query}`, `$remote_addr` `{remote_ip}`,
+`$http_x_name` `{header.X-Name}`, `$1` `{1}`, and so on (the full list is in
+[config.md](config.md#placeholders)).
+
+## What is left out
+
+Directives that tune nginx's own machinery are dropped, because Allium does
+the work without being told: `sendfile`, `tcp_nopush`, `worker_connections`,
+`pid`, buffer sizes, hash table sizes, `ssl_session_cache` and the like.
+`--all` lists each one with the reason.
+
+These are reported as not converted, because Allium has no equivalent yet or
+they change behaviour in ways a converter shouldn't guess: `if`, `set`, `map`
+(except the usual WebSocket `$connection_upgrade` map), `geo`, named locations
+(`@name`), `limit_conn`, `sub_filter`, `ssi`, `return 444`, regular-expression
+server names, variables in `proxy_pass`, and TLS versions older than 1.2.
