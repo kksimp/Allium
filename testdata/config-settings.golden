@@ -15,7 +15,7 @@
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
 | `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
 | `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
-| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: http reads sites from a URL every 10s (or every). |
+| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [key VALUE] [every DURATION]` | the global block | A dynamic configuration source: sites from a URL (http) or a key in Consul, etcd or Redis, read every 10s (or every). |
 | `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |

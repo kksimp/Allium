@@ -1,9 +1,11 @@
-## Dynamic configuration from an HTTP endpoint (spec 3.8):
-## `provider http URL [every DURATION]` in the global block.
+## Dynamic configuration from an HTTP endpoint or a key-value store
+## (spec 3.8): `provider http URL`, `provider consul URL`, `provider etcd
+## URL` or `provider redis ADDRESS`, each with `[key NAME]` (stores; default
+## `allium/config`) and `[every DURATION]`, in the global block.
 ##
-## The endpoint serves sites, routes, upstreams, chains and stream blocks,
-## either as `allium.conf` text or as the JSON model that `GET /config`
-## gives. They are added to the file's own: the file keeps the global block
+## The endpoint, or the value at the key, holds sites, routes, upstreams,
+## chains and stream blocks, either as `allium.conf` text or as the JSON
+## model that `GET /config` gives. A missing key is an empty configuration. They are added to the file's own: the file keeps the global block
 ## (so an endpoint can't change who Allium runs as or where the admin API
 ## listens), and the endpoint is read once before the ports open and then
 ## every `every` (10 seconds). A changed answer goes in force the way a
@@ -15,27 +17,95 @@ use route
 
 PROVIDER_EVERY_MS := 10000
 
-## The `provider http` lines of a global block: (URL, interval in ms).
-fn http_providers(g List[config.Setting]) List[(str, int)]
-    mut out := List[(str, int)]()
+## The kinds of provider that are built.
+pub PROVIDER_KINDS := ["http", "consul", "etcd", "redis"]
+
+## One `provider` line.
+struct Source
+    kind str
+    endpoint str
+    key str
+    every int
+
+## The built `provider` lines of a global block.
+fn http_providers(g List[config.Setting]) List[Source]
+    mut out := List[Source]()
     for p in config.find_all(g, "provider")
-        if p.text("kind", "") == "http"
-            out.push((p.text("endpoint", ""), p.duration("every", PROVIDER_EVERY_MS)))
+        kind := p.text("kind", "")
+        if PROVIDER_KINDS.contains(kind)
+            out.push(Source(
+                kind: kind,
+                endpoint: p.text("endpoint", ""),
+                key: p.text("key", "allium/config"),
+                every: p.duration("every", PROVIDER_EVERY_MS),
+            ))
     out
 
-## What the endpoint at `url` serves, as a configuration with no global
-## block.
-pub fn fetch_provided(url str) config.Config ! str
+## How a source is named in messages.
+fn Source.name(self) str
+    if self.kind == "http" then self.endpoint else "{self.kind} {self.endpoint} key {self.key}"
+
+## What source `p` serves, as a configuration with no global block.
+fn fetch_provided(p Source) config.Config ! str
+    body := provider_value(p) else err
+        return "{err.msg}"
+    mut c := provided_from(body, p.name())?
+    c.global = []
+    c
+
+fn provider_value(p Source) str ! Fail
+    match p.kind
+        "consul" => consul_value(p.endpoint, p.key)
+        "etcd" => etcd_value(p.endpoint, p.key)
+        "redis" => redis_value(p.endpoint, p.key)
+        _ => http_value(p.endpoint)
+
+fn http_value(url str) str ! Fail
     mut o := net.options()
     o.timeout_ms = 10000
     o.headers["accept"] = "application/json, text/plain"
     got := net.request("GET", url, o) else err
-        return "can't reach {url}: {err}"
+        return Fail(msg: "can't reach {url}: {err}")
     if got.status != 200
-        return "{url} answered {got.status}"
-    mut c := provided_from(got.body, url)?
-    c.global = []
-    c
+        return Fail(msg: "{url} answered {got.status}")
+    got.body
+
+## Consul's KV store: `GET /v1/kv/KEY?raw` gives the value as it is.
+fn consul_value(base str, key str) str ! Fail
+    url := "{no_slash(base)}/v1/kv/{key}?raw"
+    mut o := net.options()
+    o.timeout_ms = 10000
+    got := net.request("GET", url, o) else err
+        return Fail(msg: "can't reach consul at {base}: {err}")
+    if got.status == 404
+        return ""
+    if got.status != 200
+        return Fail(msg: "consul at {base} answered {got.status} for key {key}")
+    got.body
+
+## etcd v3 through its JSON gateway: `POST /v3/kv/range` with the key in
+## base64; the value comes back in base64.
+fn etcd_value(base str, key str) str ! Fail
+    mut o := net.options()
+    o.timeout_ms = 10000
+    o.headers["content-type"] = "application/json"
+    mut q := Json.Obj([])
+    q.set("key", Json.Str(key.to_bytes().base64()))
+    o.body = q.to_text()
+    got := net.request("POST", "{no_slash(base)}/v3/kv/range", o) else err
+        return Fail(msg: "can't reach etcd at {base}: {err}")
+    if got.status != 200
+        return Fail(msg: "etcd at {base} answered {got.status}")
+    doc := parse_json(got.body) else return Fail(msg: "etcd at {base} did not answer JSON")
+    kvs := doc.arr("kvs") else return ""
+    if kvs.len() == 0
+        return ""
+    value := kvs[0].str("value") else return ""
+    raw := bytes.from_base64(value) else return Fail(msg: "etcd at {base}: the value is not base64")
+    raw.to_str() else return Fail(msg: "etcd at {base}: the value is not UTF-8")
+
+fn no_slash(u str) str
+    u.strip_suffix("/") else u
 
 ## Reads an endpoint's answer: JSON (the model) or `allium.conf` text.
 fn provided_from(body str, url str) config.Config ! str
@@ -62,41 +132,52 @@ fn merged(base config.Config, extra List[config.Config]) config.Config
 fn first_provided(g List[config.Setting]) List[config.Config]
     mut out := List[config.Config]()
     for p in http_providers(g)
-        got := fetch_provided(p.0) else err
+        got := fetch_provided(p) else err
             io.eprint("allium: provider: {err}; starting without it")
             out.push(config.Config())
             continue
         out.push(got)
     out
 
-## Polls provider `i` and puts a changed answer in force.
-fn provider_loop(i int, url str, every int, sh Shared, started route.Plan)
-    mut last := (sh.provided.get())[i].to_json().to_text()
+## Polls every provider, each on its own interval, from one task (so the
+## providers hold one thread between them), and puts a changed answer in
+## force.
+fn providers_loop(sources List[Source], sh Shared, started route.Plan)
+    mut last := [c.to_json().to_text() for c in sh.provided.get()]
+    mut due := [p.every for p in sources]
+    mut now_ms := 0
     while not sh.stopping.load()
-        mut waited := 0
-        while waited < every and not sh.stopping.load()
-            time.sleep_ms(100)
-            waited += 100
-        if sh.stopping.load()
-            break
-        got := fetch_provided(url) else err
-            io.eprint("allium: provider: {err}; keeping its last answer")
-            continue
-        now := got.to_json().to_text()
-        if now == last
-            continue
-        mut before := List[config.Config]()
-        with sh.provided as mut ps
-            before = ps
-            ps[i] = got
-        base := sh.base.get()
-        _ := apply(base, sh.base_text.get(), "provider {url}", sh, started) else err
-            io.eprint("allium: provider {url}: refused:\n{err}")
-            sh.provided.set(before)
-            last = now
-            continue
-        io.eprint("allium: provider {url}: applied")
-        last = now
+        time.sleep_ms(100)
+        now_ms += 100
+        for i, p in sources.enumerate()
+            if sh.stopping.load()
+                return
+            if now_ms < due[i]
+                continue
+            due[i] = now_ms + p.every
+            if changed := poll(i, p, last[i], sh, started)
+                last[i] = changed
+
+## Reads provider `i` once; the new answer's text when it changed.
+fn poll(i int, p Source, last str, sh Shared, started route.Plan) str?
+    url := p.name()
+    got := fetch_provided(p) else err
+        io.eprint("allium: provider: {err}; keeping its last answer")
+        return none
+    now := got.to_json().to_text()
+    if now == last
+        return none
+    mut before := List[config.Config]()
+    with sh.provided as mut ps
+        before = ps
+        ps[i] = got
+    base := sh.base.get()
+    _ := apply(base, sh.base_text.get(), "provider {url}", sh, started) else err
+        io.eprint("allium: provider {url}: refused:\n{err}")
+        sh.provided.set(before)
+        return now
+    io.eprint("allium: provider {url}: applied")
+    now
 
 @test fn reads_text_and_json()
     c := provided_from("api.example.com\n    respond 200 \"hi\"\n", "http://p/") else err

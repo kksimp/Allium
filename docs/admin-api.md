@@ -108,7 +108,7 @@ and routes in force. It updates every two seconds from `/status`,
 tab. It may run only its own script, reach only the admin listener, and
 can't be framed by another site.
 
-## Configuration from an HTTP endpoint
+## Configuration from an HTTP endpoint or a key-value store
 
 Sites can also come from a service that knows what should be served, as
 with Traefik's providers:
@@ -116,16 +116,29 @@ with Traefik's providers:
 ```
 global
     provider http https://config.internal/allium every 10s
+    provider consul http://127.0.0.1:8500 key allium/config
+    provider etcd http://127.0.0.1:2379 key allium/config
+    provider redis redis://:PASSWORD@10.0.0.9:6379/0 key allium/config
 ```
 
-The endpoint answers with sites, routes, upstreams, chains and stream blocks,
+| Provider | Address | What is read |
+|---|---|---|
+| `http` | a URL | the body of a `GET` |
+| `consul` | Consul's HTTP API | the value at `key` (`GET /v1/kv/KEY?raw`) |
+| `etcd` | etcd's HTTP gateway (v3) | the value at `key` (`POST /v3/kv/range`) |
+| `redis` | `HOST:PORT` or `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]` | the string at `key` (`GET`) |
+
+`key` is `allium/config` unless set. A key that is not set is an empty
+configuration.
+
+The endpoint, or the value at the key, holds sites, routes, upstreams, chains and stream blocks,
 as `allium.conf` text or as the JSON model `GET /config` gives. They are
 added to the file's own; the file keeps the global block, so an endpoint
 can't change who Allium runs as or where this API listens. Allium reads the
 endpoint once before it opens its ports, then every `every` (10 seconds).
 A changed answer goes in force the way a reload does: checked in full,
 refused and logged when it has a problem, applied without dropping a
-connection. When the endpoint can't be reached, its last good answer stays.
+connection. When a provider can't be reached, its last good answer stays.
 The history above records the configurations Allium was given; each one is
 served with the providers' current answers added. Adding or removing a
 `provider` line needs a restart.
@@ -133,4 +146,6 @@ served with the providers' current answers added. Adding or removing a
 ## Not built yet
 
 - Patching part of the configuration, and sending it as JSON instead of text.
-- The Docker, Kubernetes and key-value providers (spec 3.8); `run` refuses them by name.
+- The Docker and Kubernetes providers (spec 3.8); `run` refuses them by name.
+- TLS to Redis (`rediss://`), and watching a key instead of reading it on a
+  timer.

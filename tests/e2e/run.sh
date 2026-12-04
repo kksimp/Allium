@@ -26,9 +26,12 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
+mkdir -p "$work/v1/kv/allium"
+printf 'http://consul.test:%s\n    respond 200 "from consul"\n' "$http" > "$work/v1/kv/allium/consul"
+printf 'http://etcd.test:%s\n    respond 200 "from etcd"\n' "$http" > "$work/etcd.conf"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
@@ -65,6 +68,9 @@ global
     trusted_proxies 127.0.0.1
     geoip $root/testdata/tiny.mmdb
     provider http http://127.0.0.1:$http/provided/p.conf every 1s
+    provider consul http://127.0.0.1:$http key allium/consul every 1s
+    provider etcd http://127.0.0.1:$b1 key $work/etcd.conf every 1s
+    provider redis redis://:pw@127.0.0.1:$rds/1 key allium/redis every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
@@ -130,6 +136,8 @@ chain tiny_limit
     /old
         redirect -> /new 302
     /provided/*
+        root $work
+    /v1/kv/*
         root $work
         files
     /rolled
@@ -267,6 +275,12 @@ CONF
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
+# Redis, for the redis provider, when it is installed.
+if command -v redis-server > /dev/null; then
+    redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw > /dev/null & pids+=($!)
+    for _ in $(seq 50); do redis-cli -p "$rds" -a pw --no-auth-warning ping > /dev/null 2>&1 && break; sleep 0.1; done
+    printf 'http://redis.test:%s\n    respond 200 "from redis"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/redis > /dev/null
+fi
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
@@ -396,6 +410,11 @@ expect "provider site" "$(curl_ -H 'Host: provided.test' "$H/")" "from provider"
 printf 'http://provided.test:%s\n    respond 200 "changed"\n' "$http" > "$work/provided/p.conf"
 for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "changed" ] && break; sleep 0.1; done
 expect "provider change" "$(curl_ -H 'Host: provided.test' "$H/")" "changed"
+expect "consul provider" "$(curl_ -H 'Host: consul.test' "$H/")" "from consul"
+expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
+if command -v redis-server > /dev/null; then
+    expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
+fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
 expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "

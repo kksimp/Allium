@@ -16,6 +16,8 @@
 ##     /.well-known/openid-configuration, /authorize, /token
 ##                  an OpenID provider: the code is the nonce, and the ID
 ##                  token names alice@test
+##     /v3/kv/range an etcd v3 gateway whose keys are file paths: the value
+##                  is that file
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -225,6 +227,13 @@ fn idp(c net.Conn, path str, host str, body str) bool ! net.NetError
         code := url.encode_form(q.get("nonce") else "")
         state := url.encode_form(q.get("state") else "")
         c.write("HTTP/1.1 302 Found\r\nlocation: {back}?code={code}&state={state}\r\ncontent-length: 0\r\n\r\n")?
+        return true
+    if path == "/v3/kv/range"
+        doc := parse_json(body) else return false
+        key := bytes.from_base64(doc.str("key") else "") else b""
+        text := fs.read_text(key.text()) else ""
+        reply := "\{\"kvs\":[\{\"value\":\"{text.to_bytes().base64()}\"}]}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {reply.byte_len()}\r\n\r\n{reply}")?
         return true
     if path == "/token"
         q := url.query_map(body)

@@ -31,7 +31,7 @@ and none of them is a release.
 | M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket, FastCGI (PHP-FPM), SCGI and uwsgi; h2c and gRPC backends to come |
 | M5 Middleware | authentication, rate limits, CORS, error pages, compression | in review: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; semantic caching to come |
 | M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review, with cluster storage locks; on-demand TLS to come |
-| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP provider; Docker, Kubernetes and key-value providers to come |
+| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd and Redis providers; Docker and Kubernetes providers to come |
 | M8 to M9 | HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
