@@ -286,7 +286,16 @@ kong_tokens_conf() {
 
 # Row 17 for LiteLLM: the 10,000 keys, each with a token limit no key reaches.
 litellm_keys() {
-    seq 0 9999 | xargs -P 16 -I{} curl -sf -o /dev/null -X POST http://127.0.0.1:8080/key/generate \
+    # The first key alone, so that a refusal is shown rather than counted.
+    local code
+    code="$(curl -s -o "$work/key.tmp" -w '%{http_code}' -X POST http://127.0.0.1:8080/key/generate \
+        -H 'Authorization: Bearer sk-bench-master' -H 'Content-Type: application/json' \
+        -d '{"key": "sk-bench-0", "tpm_limit": 1000000000, "models": ["mock"]}')"
+    if [ "$code" != 200 ]; then
+        echo "bench: LiteLLM refused the first row key ($code): $(head -c 400 "$work/key.tmp")" >&2
+        return 0
+    fi
+    seq 1 9999 | xargs -P 16 -I{} curl -sf -o /dev/null -X POST http://127.0.0.1:8080/key/generate \
         -H 'Authorization: Bearer sk-bench-master' -H 'Content-Type: application/json' \
         -d '{"key": "sk-bench-{}", "tpm_limit": 1000000000, "models": ["mock"]}' \
         || echo "bench: LiteLLM refused some of the row's keys; their requests will fail and count as errors" >&2
@@ -459,6 +468,8 @@ for row in $rows; do
         why="$(tool_check "$row" "$kind" "$turl")"; mv "$work/headers.tmp" "$dir/headers.txt" 2>/dev/null || true
         if [ -n "$why" ]; then
             echo "invalid: $why" > "$dir/status.txt"; echo "   $tool: invalid ($why)" >&2
+            cp "$work/body.tmp" "$dir/body.txt" 2>/dev/null || true
+            docker logs "$PREFIX-server" > "$dir/log.txt" 2>&1 || true
             stop_server; continue
         fi
         load "$row" "$warmup" /dev/null "$turl"
