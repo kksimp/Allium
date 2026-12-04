@@ -18,6 +18,18 @@ cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work
 trap cleanup EXIT
 export NO_PROXY='*' no_proxy='*'
 curl_() { curl --noproxy '*' -s --max-time 10 "$@"; }
+# Admin changes put a whole configuration in force, which takes longer on a
+# loaded machine; a failure shows curl's own error.
+admin_() { curl --noproxy '*' -sS --max-time 30 "$@"; }
+# A python3 whose ssl module speaks TLS 1.3 (macOS's own is built on
+# LibreSSL 2.8, which doesn't); empty when there is none.
+tls_python=""
+for p in python3.13 python3.12 python3.11 python3.10 python3; do
+    if command -v "$p" >/dev/null && "$p" -c 'import ssl, sys; sys.exit(0 if ssl.HAS_TLSv1_3 else 1)' 2>/dev/null; then
+        tls_python="$p"
+        break
+    fi
+done
 
 mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
@@ -553,8 +565,8 @@ expect "unknown host" "$(code -k --resolve "nope.test:$https:127.0.0.1" "https:/
 expect "hsts" "$(curl_ -k -I "$S/" | tr -d '\r' | grep -i '^strict-transport-security:' | cut -d' ' -f2)" "max-age=2592000"
 
 # A WebSocket over TLS (the tunnel that polls), with a raw client.
-if command -v python3 >/dev/null; then
-    got="$(python3 - "$https" <<'PY'
+if [ -n "$tls_python" ]; then
+    got="$("$tls_python" - "$https" <<'PY'
 import base64, os, socket, ssl, struct, sys
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5), server_hostname="localhost")
@@ -576,6 +588,8 @@ print(" | ".join(out))
 PY
 )"
     expect "websocket over tls" "$got" "HTTP/1.1 101 Switching Protocols | one: t0 | one: t1"
+else
+    echo "e2e: skipped websocket over tls (no python3 with TLS 1.3)"
 fi
 
 # FastCGI: scripts, PATH_INFO, a front controller, static files.
@@ -640,7 +654,9 @@ expect "proxy protocol v2" "$(curl_ "$H/pp2/proxied" | cut -d' ' -f1-3)" "PROXY 
 
 # Stream blocks: TCP proxying, TLS termination, PROXY protocol both ways.
 expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
-got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; timeout 5 cat <&3 | tail -n 1)"
+# The last line of the answer, read with bash's own time limit (macOS has
+# no `timeout` command).
+got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; last=""; while IFS= read -r -t 5 line <&3 || { [ -n "$line" ] && last="$line"; false; }; do last="$line"; done; printf '%s\n' "$last")"
 expect "stream proxy protocol" "$(echo "$got" | cut -d' ' -f1-3,5)" "PROXY TCP4 198.51.100.7 40000"
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
@@ -680,18 +696,18 @@ expect "admin origin check" "$(code -H 'Origin: http://evil.example' "$A/status"
 sed 's/short and stout/tall and wide/' "$work/allium.conf" > "$work/new.conf"
 expect "admin dry run" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config?dry_run=1" | grep -o '"applied":false.*"+ *respond 418 \\"tall and wide\\""' | wc -l | tr -d ' ')" "1"
 expect "admin dry run changes nothing" "$(curl_ "$H/teapot")" "short and stout"
-expect "admin apply" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config" | grep -o '"id":2')" '"id":2'
+expect "admin apply" "$(admin_ -X POST --data-binary @"$work/new.conf" "$A/config" | grep -o '"id":2')" '"id":2'
 expect "admin applied" "$(curl_ "$H/teapot")" "tall and wide"
 expect "admin bad config" "$(printf 'example.com\n    nonsense 1\n' | code -X POST --data-binary @- "$A/config")" "400"
 expect "admin history" "$(curl_ "$A/history" | grep -o '"source":"[a-z]*"' | paste -sd, -)" '"source":"start","source":"api"'
-expect "admin rollback" "$(curl_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
+expect "admin rollback" "$(admin_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
 expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
 # The configuration as JSON: the whole model, sent back as a dry run, is
 # written out and read again without a problem.
 curl_ "$A/config" > "$work/model.json"
 expect "admin json config" "$(curl_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
 # One block at a time: a site added, read back, changed and removed.
-expect "admin put site" "$(printf 'http://patched.test:%s\n    respond 200 "patched"\n' "$http" | curl_ -X PUT --data-binary @- "$A/config/sites/patched.test" | grep -o '"applied":true')" '"applied":true'
+expect "admin put site" "$(printf 'http://patched.test:%s\n    respond 200 "patched"\n' "$http" | admin_ -X PUT --data-binary @- "$A/config/sites/patched.test" | grep -o '"applied":true')" '"applied":true'
 expect "admin put served" "$(curl_ -H 'Host: patched.test' "$H/")" "patched"
 expect "admin get block" "$(curl_ "$A/config/sites/patched.test" | grep -o '"respond"')" '"respond"'
 expect "admin put wrong key" "$(printf 'http://other.test:%s\n    respond 200\n' "$http" | code -X PUT --data-binary @- "$A/config/sites/patched.test")" "400"
