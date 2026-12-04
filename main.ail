@@ -6,6 +6,10 @@ use msg
 use http1
 use route
 use files
+use proxy
+use server
+
+
 
 fn main()
     io.exit(cli.run(env.args()))

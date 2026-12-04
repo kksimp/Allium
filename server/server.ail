@@ -1,0 +1,493 @@
+## `allium run`: opens the listeners a configuration needs, serves each
+## connection in a task of its own (HTTP/1.1, or HTTP/2 when TLS
+## negotiates it), reloads on SIGHUP and stops gracefully on SIGINT or
+## SIGTERM.
+##
+## Connections are plain AIL tasks with straight-line code (spec 5.1); the
+## runtime decides how they share threads.
+use config
+use http1
+use msg
+use proxy
+use route
+use std.net.http2
+
+## What every connection task shares. Copies share the same cells.
+pub struct Shared
+    ## The plan and pool in force; replaced whole by a reload.
+    live Mutex[Live]
+    ## Bumped by each reload, so a connection knows to fetch the new plan.
+    version Atomic[int]
+    stopping Atomic[bool]
+    ## Requests being answered now (for a graceful stop).
+    inflight Atomic[int]
+    pub logs Logs
+    ## ACME HTTP-01 answers: challenge path to key authorization.
+    pub challenges Mutex[Map[str, str]]
+
+struct Live
+    plan route.Plan
+    pool proxy.Pool
+    limits http1.Limits
+    idle_ms int
+    header_ms int
+
+## How many tasks wait in `accept` on each listener, so a slow TLS
+## handshake (which runs inside `accept`) does not hold up the others.
+ACCEPTORS := 4
+
+## The settings every implemented feature reads. Anything else in a
+## configuration stops `allium run` with its line, so a setting that is
+## parsed but not built yet can never be silently ignored (spec 1,
+## anti-goals).
+pub BUILT := {
+    "log", "read_timeout", "write_timeout", "idle_timeout", "header_timeout", "max_body", "grace", "storage", "email", "acme_ca",
+    "tls", "http2", "hsts", "cert", "key", "protocols",
+    "root", "files", "index", "try", "respond", "redirect", "expires", "header", "allow", "deny", "compress",
+    "proxy", "balance", "health", "retries", "connect_timeout", "header_up", "header_down", "keepalive", "pass_host",
+    "fail_after", "fail_timeout", "strip_prefix", "add_prefix", "server",
+    "browse", "hide", "precompressed", "etag", "types", "level", "min_size",
+}
+
+## Every setting in `c` that is not built yet, as `FILE:LINE:COL: message`.
+pub fn not_built(c config.Config) List[str]
+    mut out := List[str]()
+    unbuilt(c.global, mut out)
+    for s in c.sites
+        unbuilt(s.settings, mut out)
+        unbuilt_routes(s.routes, mut out)
+    for u in c.upstreams
+        unbuilt(u.settings, mut out)
+    for ch in c.chains
+        out.push("{ch.at.file}:{ch.at.line}:{ch.at.col}: chain blocks are not built yet (milestone M5)")
+    for st in c.streams
+        out.push("{st.at.file}:{st.at.line}:{st.at.col}: stream blocks are not built yet (milestone M4)")
+    out
+
+fn unbuilt_routes(rs List[config.Route], mut out List[str])
+    for r in rs
+        unbuilt(r.settings, mut out)
+        unbuilt_routes(r.routes, mut out)
+
+fn unbuilt(ss List[config.Setting], mut out List[str])
+    for s in ss
+        if not BUILT.contains(s.name)
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
+        elif s.name == "tls" and s.text("mode", "") == "internal"
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
+        elif s.name == "protocols" and s.texts("versions").contains("tls1.2") == false
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 alone is the default; \"protocols\" only adds tls1.2")
+        unbuilt(s.children, mut out)
+
+## Loads `path` and serves it until stopped. Returns the exit code.
+pub fn run(path str) int
+    c := config.load(path) else err
+        io.eprint("{err}")
+        return 1
+    problems := not_built(c)
+    if problems.len() > 0
+        for p in problems
+            io.eprint(p)
+        io.eprint("allium: {path} uses settings this build of Allium can't serve yet")
+        return 1
+    plan := route.build_plan(c) else err
+        io.eprint("allium: {path}: {err}")
+        return 1
+    serve(c, plan, path)
+
+fn live_of(c config.Config, plan route.Plan) Live
+    g := c.global
+    mut lim := http1.Limits()
+    Live(
+        plan: plan,
+        pool: proxy.new_pool(plan),
+        limits: lim,
+        idle_ms: ms_of(g, "idle_timeout", 75000),
+        header_ms: ms_of(g, "header_timeout", 60000),
+    )
+
+fn ms_of(g List[config.Setting], name str, fallback int) int
+    st := config.find(g, name) else return fallback
+    st.duration("duration", fallback)
+
+## An open listener and the port entry it serves.
+struct Open
+    l net.Listener
+    index int
+
+fn serve(c config.Config, plan route.Plan, path str) int
+    mut logs := Logs()
+    for p in paths_of(c)
+        logs.files.push(LogFile(path: p, ch: Channel[str](4096)))
+    sh := Shared(
+        live: Mutex(live_of(c, plan)),
+        version: Atomic(0),
+        stopping: Atomic(false),
+        inflight: Atomic(0),
+        logs: logs,
+        challenges: Mutex(Map[str, str]()),
+    )
+    mut opened := List[Open]()
+    auto := auto_certs(c, plan)
+    for i in 0..plan.ports.len()
+        port := plan.ports[i]
+        l := open_port(c, port, auto) else err
+            io.eprint("allium: port {port.port}: {err}")
+            for o in opened
+                o.l.close()
+            return 1
+        opened.push(Open(l: l, index: i))
+    signals := os.signals(["INT", "TERM", "HUP"])
+    g := TaskGroup()
+    for f in logs.files
+        g.add(spawn writer(f.path, f.ch))
+    for o in opened
+        for _ in 0..ACCEPTORS
+            g.add(spawn accept_loop(o.l, o.index, sh))
+    first := sh.live.get()
+    for chk in proxy.checks_of(first.plan, first.pool)
+        g.add(spawn proxy.run_check(first.pool, chk))
+    if auto.len() > 0
+        g.add(spawn acme_loop(auto, [o.l for o in opened], [plan.ports[o.index] for o in opened], sh))
+    ports := [o.l.addr() for o in opened].join(", ")
+    io.eprint("allium: serving {path} on {ports}")
+    while true
+        sig := signals.recv() else break
+        if sig == "HUP"
+            reload(path, sh, plan)
+            continue
+        break
+    io.eprint("allium: stopping")
+    sh.stopping.store(true)
+    for o in opened
+        o.l.close()
+    grace := ms_of(c.global, "grace", 10000)
+    mut waited := 0
+    while waited < grace and sh.inflight.load() > 0
+        time.sleep_ms(50)
+        waited += 50
+    if sh.inflight.load() > 0
+        io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
+    (sh.live.get()).pool.stop.store(true)
+    for f in logs.files
+        f.ch.close()
+    io.exit(0)
+    g.wait_all() else return 0
+    0
+
+## Loads the configuration again and, if it is valid and needs no new
+## listener, puts it in force. Connections pick it up at their next request.
+fn reload(path str, sh Shared, started route.Plan)
+    c := config.load(path) else err
+        io.eprint("allium: reload refused: {err}")
+        return
+    problems := not_built(c)
+    if problems.len() > 0
+        for p in problems
+            io.eprint(p)
+        io.eprint("allium: reload refused")
+        return
+    plan := route.build_plan(c) else err
+        io.eprint("allium: reload refused: {err}")
+        return
+    want := ["{p.port}/{p.tls}" for p in plan.ports].sorted()
+    have := ["{p.port}/{p.tls}" for p in started.ports].sorted()
+    if want != have
+        io.eprint("allium: reload refused: the listening ports changed; restart Allium to change them")
+        return
+    old := sh.live.get()
+    mut nl := live_of(c, plan)
+    nl.pool = proxy.Pool(idle: old.pool.idle, stats: old.pool.stats, upstreams: nl.pool.upstreams, keep: nl.pool.keep, stop: Atomic(false))
+    old.pool.stop.store(true)
+    sh.live.set(nl)
+    sh.version.add(1)
+    for chk in proxy.checks_of(nl.plan, nl.pool)
+        spawn_check(nl.pool, chk)
+    io.eprint("allium: reloaded {path}")
+
+## Health checks started by a reload run in a group of their own, which
+## ends when the pool they check is stopped.
+fn spawn_check(pool proxy.Pool, chk proxy.Check)
+    proxy.run_check(pool, chk)
+
+## Opens the listener for one port: plain, or TLS with every certificate
+## its sites have.
+fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener ! str
+    addr := "0.0.0.0:{port.port}"
+    if not port.tls
+        l := net.listen(addr) else err
+            return "can't listen on {addr}: {err}"
+        return l
+    certs := tls_certs(port, auto)?
+    if certs.len() == 0
+        return "no certificate is available yet for {port_names(port)}"
+    l := net.listen_tls_certs(addr, certs, ["h2", "http/1.1"]) else err
+        return "can't listen with TLS on {addr}: {err}"
+    if wants_tls12(c)
+        l.allow_tls12(true) else err
+            return "can't allow TLS 1.2: {err}"
+    l
+
+fn port_names(port route.Port) str
+    [c.names.join(", ") for c in port.certs].join(", ")
+
+## Whether any `tls` block lists `tls1.2` in `protocols`.
+fn wants_tls12(c config.Config) bool
+    for s in c.sites
+        if t := s.setting("tls")
+            if p := config.find(t.children, "protocols")
+                if p.texts("versions").contains("tls1.2")
+                    return true
+    false
+
+## The certificates of a TLS port: files read from disk, and automatic ones
+## from the ACME store when they have been obtained.
+fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
+    mut out := List[net.TlsCert]()
+    for c in port.certs
+        if c.mode == "files"
+            cert := fs.read_text(c.cert) else err
+                return "can't read the certificate {c.cert}: {err.kind}"
+            key := fs.read_text(c.key) else err
+                return "can't read the key {c.key}: {err.kind}"
+            out.push(net.TlsCert(cert: cert, key: key))
+        else
+            for a in auto
+                if a.names == c.names
+                    if got := a.load()
+                        out.push(got)
+    out
+
+## Accepts connections on `l` until it is closed, serving each in a task.
+fn accept_loop(l net.Listener, index int, sh Shared)
+    g := TaskGroup()
+    while true
+        conn := l.accept() else err
+            if sh.stopping.load()
+                break
+            if err.kind == net.NetKind.Closed
+                break
+            continue
+        g.add(spawn serve_conn(conn, index, sh))
+    g.wait_all() else return
+
+## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
+fn serve_conn(conn net.Conn, index int, sh Shared)
+    if conn.alpn() == "h2"
+        serve_h2(conn, index, sh)
+        return
+    serve_h1(conn, index, sh)
+
+## The HTTP/1.x loop: one request at a time, until the client or a reply
+## closes the connection.
+fn serve_h1(conn net.Conn, index int, sh Shared)
+    mut live := sh.live.get()
+    mut ver := sh.version.load()
+    mut rd := http1.reader(conn)
+    rd.idle_ms = live.idle_ms
+    rd.read_ms = live.header_ms
+    peer := conn.peer()
+    tls_ver := conn.tls_version()
+    while not sh.stopping.load()
+        got := rd.next_head(live.limits) else err
+            refuse(conn, err, sh, live, peer, index)
+            break
+        h := got else break
+        if sh.version.load() != ver
+            ver = sh.version.load()
+            live = sh.live.get()
+        port := live.plan.ports[index]
+        ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+        mut req := h.req
+        req.peer = peer
+        req.tls = port.tls
+        req.port = port.port
+        req.tls_version = tls_ver
+        req.start_ns = time.mono_ns()
+        t := target_of(ctx, req)
+        if h.framing != http1.Framing.NoBody
+            if h.expect_continue
+                http1.send_continue(conn) else break
+            req.body = rd.read_body(h.framing, max_body(t)) else err
+                refuse(conn, err, sh, live, peer, index)
+                break
+        sh.inflight.add(1)
+        reply := challenge(sh, req) else answer(ctx, req, t)
+        mut keep := h.keep_alive and not sh.stopping.load()
+        if reply.length < 0 and req.version == "HTTP/1.0"
+            keep = false
+        x := http1.Exchange(method: req.method, version: req.version, keep_alive: keep, date: msg.http_date(time.now_ms()))
+        sent := http1.write_reply(conn, reply, x) else err
+            sh.inflight.add(-1)
+            log_one(sh, live, t, req, reply.status, 0, reply.upstream)
+            break
+        sh.inflight.add(-1)
+        log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+        if not keep
+            break
+    conn.close()
+
+## Answers a request that could not be read with its error status (when
+## there is one), then the connection closes.
+fn refuse(conn net.Conn, err http1.Bad, sh Shared, live Live, peer str, index int)
+    if err.status == 0
+        return
+    r := msg.error_page(err.status)
+    x := http1.Exchange(method: "GET", version: "HTTP/1.1", keep_alive: false, date: msg.http_date(time.now_ms()))
+    _ := http1.write_reply(conn, r, x) else 0
+
+## The answer to an ACME HTTP-01 challenge, when `req` is one Allium is
+## waiting for.
+fn challenge(sh Shared, req msg.Request) msg.Reply?
+    if req.tls or not req.path.starts_with("/.well-known/acme-challenge/")
+        return none
+    m := sh.challenges.get()
+    ka := m.get(req.path)?
+    msg.data(200, "text/plain", ka.to_bytes())
+
+fn log_one(sh Shared, live Live, t Target, req msg.Request, status int, bytes int, upstream str)
+    ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
+    record(sh.logs, t.chosen.settings, live.plan.global, Entry(req: req, status: status, bytes: bytes, ms: ms, upstream: upstream))
+
+## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
+## request, answered by the same code as HTTP/1.1.
+fn serve_h2(conn net.Conn, index int, sh Shared)
+    peer := conn.peer()
+    tls_ver := conn.tls_version()
+    http2.serve_streams(conn, |s| h2_stream(s, index, sh, peer, tls_ver)) else err
+        return
+
+fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
+    live := sh.live.get()
+    port := live.plan.ports[index]
+    ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+    mut method := ""
+    mut target := "/"
+    mut authority := ""
+    mut headers := List[msg.Header]()
+    for f in s.fields
+        if f.name == ":method"
+            method = f.value
+        elif f.name == ":path"
+            target = f.value
+        elif f.name == ":authority"
+            authority = f.value
+        elif not f.name.starts_with(":")
+            headers.push(msg.Header(name: f.name, value: f.value))
+    if authority != "" and not headers.any(|h| h.name == "host")
+        headers.push(msg.Header(name: "host", value: authority))
+    q := target.find("?")
+    raw_path := if q == none then target else target.slice(0, q else 0)
+    path := http1.normalize(raw_path) else err
+        h2_send(s, method, msg.error_page(400))
+        return
+    host := http1.host_name(if authority != "" then authority else (headers.find(|h| h.name == "host") else msg.Header(name: "", value: "")).value) else err
+        h2_send(s, method, msg.error_page(400))
+        return
+    mut req := msg.Request(
+        method: method,
+        target: target,
+        path: path,
+        query: if q == none then "" else target.slice((q else 0) + 1, target.len()),
+        version: "HTTP/2",
+        headers: headers,
+        host: host,
+        peer: peer,
+        tls: port.tls,
+        port: port.port,
+        tls_version: tls_ver,
+        start_ns: time.mono_ns(),
+    )
+    t := target_of(ctx, req)
+    body := s.read_all() else err
+        return
+    if body.len() > max_body(t)
+        h2_send(s, method, msg.error_page(413))
+        return
+    req.body = body
+    sh.inflight.add(1)
+    reply := answer(ctx, req, t)
+    sent := h2_send(s, method, reply)
+    sh.inflight.add(-1)
+    log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+
+## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
+fn h2_send(s http2.Stream, method str, r msg.Reply) int
+    mut hs := Map[str, str]()
+    for h in r.headers
+        if h.name == "connection" or h.name == "transfer-encoding" or h.name == "keep-alive"
+            continue
+        if prior := hs.get(h.name)
+            sep := if h.name == "set-cookie" then "\n" else ", "
+            hs[h.name] = "{prior}{sep}{h.value}"
+        else
+            hs[h.name] = h.value
+    if r.length >= 0 and not msg.bodiless(method, r.status)
+        hs["content-length"] = "{r.length}"
+    s.respond(r.status, hs) else return 0
+    sent := h2_body(s, r.body, msg.bodiless(method, r.status))
+    s.finish(Map[str, str]()) else return sent
+    sent
+
+fn h2_body(s http2.Stream, body msg.Body, skip bool) int
+    match body
+        msg.Body.Empty => return 0
+        msg.Body.Data(b) =>
+            if skip
+                return 0
+            s.write(b) else return 0
+            return b.len()
+        msg.Body.File(fd, p, off, n) => return h2_file(s, fd, p, off, n, skip)
+        msg.Body.Ranges(fd, p, parts, tail) => return h2_ranges(s, fd, p, parts, tail, skip)
+        msg.Body.Stream(src) => return h2_pump(s, src, skip)
+    0
+
+fn h2_file(s http2.Stream, fd int, p str, off int, n int, skip bool) int
+    defer fs.fd_close(fd)
+    if skip
+        return 0
+    h2_copy(s, fd, p, off, n)
+
+fn h2_copy(s http2.Stream, fd int, p str, off int, n int) int
+    mut at := off
+    mut left := n
+    while left > 0
+        want := if left < 65536 then left else 65536
+        b := fs.fd_read(fd, p, at, want) else return n - left
+        if b.len() == 0
+            break
+        s.write(b) else return n - left
+        at += b.len()
+        left -= b.len()
+    n - left
+
+fn h2_ranges(s http2.Stream, fd int, p str, parts List[msg.Part], tail str, skip bool) int
+    defer fs.fd_close(fd)
+    if skip
+        return 0
+    mut sent := 0
+    for part in parts
+        s.write(part.head.to_bytes()) else return sent
+        sent += part.head.byte_len() + h2_copy(s, fd, p, part.offset, part.length)
+    s.write(tail.to_bytes()) else return sent
+    sent + tail.byte_len()
+
+fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
+    next := src.next
+    done := src.done
+    if skip
+        done(false)
+        return 0
+    mut sent := 0
+    while true
+        piece := next() else err
+            done(false)
+            return sent
+        if piece.len() == 0
+            break
+        s.write(piece) else err
+            done(false)
+            return sent
+        sent += piece.len()
+    done(true)
+    sent

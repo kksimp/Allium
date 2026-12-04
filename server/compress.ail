@@ -1,0 +1,74 @@
+## Compression on the fly (spec 3.5): gzip, brotli or zstd, the first the
+## client accepts in the order the `compress` setting lists them.
+use config
+use files
+use msg
+
+## Responses smaller than this are sent as they are, unless `min_size`
+## says otherwise: compressing them saves less than the headers cost.
+DEFAULT_MIN := 512
+
+## Files larger than this are not compressed on the fly (they are read into
+## memory to compress); precompressed neighbours serve them instead.
+MAX_FILE := 16777216
+
+## Compresses `r` in place when the settings, the client and the reply
+## allow it.
+@allow("expr.match.3") pub fn compress_reply(req msg.Request, c config.Setting, mut r msg.Reply)
+    if r.status != 200 or msg.bodiless(req.method, r.status)
+        return
+    if r.header("content-encoding") != none or r.header("content-range") != none
+        return
+    algos := [config.text_of(v) for v in config.many_of(c.get("algorithms"))]
+    if algos.len() == 0 or algos[0] == "off"
+        return
+    ctype := r.header("content-type") else return
+    mut types := List[str]()
+    mut min := DEFAULT_MIN
+    mut level := -1
+    for ch in c.children
+        match ch.name
+            "types" => types = [config.text_of(v) for v in config.many_of(ch.get("names"))]
+            "min_size" => min = ch.size("size", min)
+            "level" => level = ch.int("int", level)
+            _ => continue
+    base := ctype.split(";")[0].trim().to_lower()
+    ok_type := if types.len() > 0 then types.contains(base) else files.compressible(ctype)
+    if not ok_type
+        return
+    if r.length >= 0 and r.length < min
+        return
+    ae := req.header("accept-encoding") else return
+    mut pick := ""
+    for a in algos
+        coding := if a == "zstd" then "zstd" else a
+        if files.accepts(ae, coding)
+            pick = coding
+            break
+    r.add("vary", "Accept-Encoding")
+    if pick == ""
+        return
+    data := match r.body
+        msg.Body.Data(b) => b
+        msg.Body.File(fd, p, off, n) =>
+            if n > MAX_FILE
+                return
+            got := fs.fd_read(fd, p, off, n) else return
+            fs.fd_close(fd)
+            got
+        _ => return
+    out := encode(pick, data, level)
+    r.body = msg.Body.Data(out)
+    r.length = out.len()
+    r.set("content-encoding", pick)
+    r.remove("accept-ranges")
+    if et := r.header("etag")
+        if not et.starts_with("W/")
+            r.set("etag", "W/{et}")
+
+## `data` compressed with `coding` (`gzip`, `br` or `zstd`).
+fn encode(coding str, data bytes, level int) bytes
+    match coding
+        "br" => compress.brotli(data, if level >= 0 then level else 4)
+        "zstd" => compress.zstd(data, if level >= 0 then level else 3)
+        _ => compress.gzip(data)

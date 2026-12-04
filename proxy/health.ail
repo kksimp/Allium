@@ -1,0 +1,89 @@
+## Active health checks (spec 3.3): a task per backend requests the
+## `health` path on a schedule and marks the backend down while it fails.
+use config
+use http1
+use msg
+use route
+
+## One backend to check.
+pub struct Check
+    pub key str
+    pub target config.Target
+    pub path str
+    pub every_ms int
+    pub timeout_ms int
+    ## The status expected, or 0 for any 2xx or 3xx.
+    pub expect int
+
+## Every check the plan asks for, once per backend.
+pub fn checks_of(plan route.Plan, pool Pool) List[Check]
+    mut out := List[Check]()
+    mut seen := Set[str]()
+    for s in plan.sites
+        collect(s.root, pool, mut out, mut seen)
+    out
+
+fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
+    for st in n.settings
+        if st.name == "proxy"
+            g := group_of(pool, st)
+            if h := config.find(g.opts, "health")
+                for b in g.backends
+                    if seen.add(b.key)
+                        out.push(check_for(b, h))
+    for c in n.children
+        collect(c, pool, mut out, mut seen)
+
+fn check_for(b Backend, h config.Setting) Check
+    Check(
+        key: b.key,
+        target: b.target,
+        path: h.text("path", "/"),
+        every_ms: h.duration("every", 10000),
+        timeout_ms: h.duration("timeout", 5000),
+        expect: h.status("expect", 0),
+    )
+
+## Runs `c` until the pool is stopped.
+pub fn run_check(pool Pool, c Check)
+    while not pool.stop.load()
+        ok := probe(c)
+        with pool.stats as mut m
+            mut s := m.get(c.key) else Stat()
+            s.healthy = ok
+            m[c.key] = s
+        mut waited := 0
+        while waited < c.every_ms and not pool.stop.load()
+            step := if c.every_ms - waited < 200 then c.every_ms - waited else 200
+            time.sleep_ms(step)
+            waited += step
+
+## Whether one request to the backend's health path succeeds.
+fn probe(c Check) bool
+    t := c.target
+    port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
+    conn := dial(t.scheme, t.host, port, c.timeout_ms) else return false
+    defer conn.close()
+    conn.set_timeout(c.timeout_ms)
+    head := http1.request_head("GET", c.path, [
+        msg.Header(name: "host", value: t.host),
+        msg.Header(name: "user-agent", value: "allium-health"),
+        msg.Header(name: "connection", value: "close"),
+    ])
+    conn.write_bytes(head) else return false
+    mut rd := http1.reader(conn)
+    rd.read_ms = c.timeout_ms
+    hb := rd.head_bytes(65536, false) else return false
+    got := hb else return false
+    r := http1.parse_response(got, "GET") else return false
+    if c.expect > 0
+        return r.status == c.expect
+    r.status >= 200 and r.status < 400
+
+## A connection to a backend: TLS for `https`, plain otherwise.
+pub fn dial(scheme str, host str, port int, ms int) net.Conn ! net.NetError
+    if scheme == "https"
+        c := net.connect_tls_within(host, port, ms)?
+        return c
+    c := net.connect_within(host, port, ms)?
+    c

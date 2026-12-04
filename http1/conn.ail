@@ -30,26 +30,87 @@ fn Reader.more(mut self) bool ! Bad
 ## The next request head, or none when the client closed the connection
 ## between requests.
 pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad
+    head := self.head_bytes(lim.max_head, true)? else return none
+    h := parse_head(head, lim)?
+    h
+
+## The bytes of the next head (up to and including its blank line), or none
+## when the peer closed the connection before sending any. Leading empty
+## lines are skipped when `skip_blank`.
+pub fn Reader.head_bytes(mut self, max int, skip_blank bool) bytes? ! Bad
     mut started := self.buf.len() > 0
     while true
-        skip := leading_blank(self.buf)
-        if skip > 0
-            self.buf = self.buf[skip..]
+        if skip_blank
+            skip := leading_blank(self.buf)
+            if skip > 0
+                self.buf = self.buf[skip..]
         if end := head_end(self.buf)
-            h := parse_head(self.buf[0..end], lim)?
+            h := self.buf[0..end]
             self.buf = self.buf[end..]
             return h
-        if self.buf.len() > lim.max_head
+        if self.buf.len() > max
             if self.buf.find(b"\n") == none
                 return bad(414, "request line too long")
-            return bad(431, "request head too large")
+            return bad(431, "head too large")
         self.conn.set_timeout(if started then self.read_ms else self.idle_ms)
         if not self.more()?
             if self.buf.len() == 0
                 return none
-            return bad(0, "the client closed the connection inside a request head")
+            return bad(0, "the peer closed the connection inside a head")
         started = true
     none
+
+## Up to `max` bytes of what comes next: what is buffered, or else one read
+## from the connection. Empty when the peer has closed its side.
+pub fn Reader.piece(mut self, max int) bytes ! Bad
+    if self.buf.len() == 0
+        if not self.more()?
+            return b""
+    if self.buf.len() <= max
+        out := self.buf
+        self.buf = b""
+        return out
+    out := self.buf[0..max]
+    self.buf = self.buf[max..]
+    out
+
+## Exactly `n` bytes, or a failure when the peer closes first.
+pub fn Reader.exact(mut self, n int) bytes ! Bad
+    while self.buf.len() < n
+        if not self.more()?
+            return bad(0, "the peer closed the connection early")
+    out := self.buf[0..n]
+    self.buf = self.buf[n..]
+    out
+
+## Whether bytes are buffered and not yet used.
+pub fn Reader.pending(self) int
+    self.buf.len()
+
+## The size of the next chunk of a chunked body (RFC 9112 7.1); 0 is the
+## last, after which the trailers have been read too.
+pub fn Reader.chunk_start(mut self) int ! Bad
+    l := self.line(4096)?
+    mut hexpart := l
+    if semi := l.find(b";")
+        hexpart = l[0..semi]
+    size := chunk_size(hexpart) else return bad(400, "malformed chunk size")
+    if size == 0
+        mut total := 0
+        while true
+            t := self.line(8192)?
+            if t.len() == 0
+                break
+            total += t.len()
+            if total > 8192
+                return bad(431, "trailers too large")
+    size
+
+## The line end after a chunk's data.
+pub fn Reader.chunk_end(mut self) ! Bad
+    end := self.line(2)?
+    if end.len() != 0
+        return bad(400, "chunk data longer than its size")
 
 ## Reads a body framed as `f`, refusing one over `max` bytes with 413.
 pub fn Reader.read_body(mut self, f Framing, max int) bytes ! Bad

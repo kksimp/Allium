@@ -1,0 +1,96 @@
+## Automatic HTTPS in the running server (spec 3.4): gets the certificates
+## of `tls on` sites through the `acme` module, answers the HTTP-01
+## challenges on port 80, and swaps renewed certificates into the TLS
+## listeners without closing them.
+use acme
+use config
+use route
+use std.net.acme as stdacme
+
+## A certificate Allium gets by itself.
+pub struct AutoCert
+    pub names List[str]
+    pub directory str
+    pub root str
+    pub contacts List[str]
+
+## The automatic certificates a plan needs, one per set of names.
+pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
+    dir := text_of_global(c, "acme_ca", "url", stdacme.LETS_ENCRYPT)
+    root := storage_root(c)
+    email := text_of_global(c, "email", "str", "")
+    contacts := if email == "" then List[str]() else ["mailto:{email}"]
+    mut out := List[AutoCert]()
+    for p in plan.ports
+        for cert in p.certs
+            if cert.mode != "auto"
+                continue
+            names := cert.names.filter(|n| not n.starts_with("*."))
+            if names.len() == 0 or out.any(|a| a.names == names)
+                continue
+            out.push(AutoCert(names: names, directory: dir, root: root, contacts: contacts))
+    out
+
+fn text_of_global(c config.Config, name str, slot str, fallback str) str
+    st := c.setting(name) else return fallback
+    st.text(slot, fallback)
+
+## Where certificates and ACME state live: the `storage` setting, or
+## `$XDG_DATA_HOME/allium`, `~/.local/share/allium`, `./allium-data`.
+pub fn storage_root(c config.Config) str
+    if st := c.setting("storage")
+        return st.text("path", "allium-data")
+    if x := env.get("XDG_DATA_HOME")
+        return "{x}/allium"
+    if h := env.get("HOME")
+        return "{h}/.local/share/allium"
+    "allium-data"
+
+## The stored certificate, if one has been obtained.
+pub fn AutoCert.load(self) net.TlsCert?
+    st := acme.open(self.root)
+    got := st.load_cert(self.directory, self.names) else return none
+    chain, key := got?
+    net.TlsCert(cert: chain, key: key)
+
+## Keeps every automatic certificate current: checks each at start and
+## then hourly, and after a new one arrives replaces the certificates of
+## the listeners that serve its names.
+pub fn acme_loop(auto List[AutoCert], listeners List[net.Listener], ports List[route.Port], sh Shared)
+    solver := stdacme.Solver(kind: "http-01", present: |p| present(sh, p), cleanup: |p| cleanup(sh, p))
+    iss_of := |a AutoCert| acme.Issuer(directory: a.directory, contacts: a.contacts, eab_kid: "", eab_hmac: "", agree: true, options: stdacme.options())
+    while not sh.stopping.load()
+        mut changed := false
+        for a in auto
+            if sh.stopping.load()
+                break
+            r := acme.ensure(acme.open(a.root), iss_of(a), a.names, solver, time.now_ms() / 1000) else err
+                io.eprint("allium: certificate for {a.names.join(", ")}: {err}")
+                continue
+            if r.decision == acme.Decision.Obtain or r.decision == acme.Decision.Renew
+                io.eprint("allium: certificate for {a.names.join(", ")} {if r.decision == acme.Decision.Obtain then "obtained" else "renewed"}")
+                changed = true
+        if changed
+            for i in 0..listeners.len()
+                if not ports[i].tls
+                    continue
+                certs := tls_certs(ports[i], auto) else err
+                    io.eprint("allium: port {ports[i].port}: {err}")
+                    continue
+                if certs.len() > 0
+                    listeners[i].set_certs(certs) else err
+                        io.eprint("allium: port {ports[i].port}: can't load the new certificates: {err}")
+        mut waited := 0
+        while waited < 3600000 and not sh.stopping.load()
+            time.sleep_ms(1000)
+            waited += 1000
+
+fn present(sh Shared, p stdacme.Pending) ! Fail
+    if p.kind != "http-01"
+        return Fail(msg: "only HTTP-01 challenges are answered")
+    with sh.challenges as mut m
+        m[p.http_path] = p.key_authorization
+
+fn cleanup(sh Shared, p stdacme.Pending)
+    with sh.challenges as mut m
+        _ := m.remove(p.http_path)

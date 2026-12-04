@@ -1,0 +1,170 @@
+## Access logs (spec 3.7): common, combined and JSON formats or a template,
+## per site or route, written by one task per file so requests never wait
+## on the disk.
+use config
+use msg
+use route
+
+## Lines waiting to be written, per file. Requests send; the writer task
+## for the file receives.
+pub struct Logs
+    pub files List[LogFile] = []
+
+## One access log file and the lines waiting for it.
+pub struct LogFile
+    pub path str
+    pub ch Channel[str]
+
+## What one finished request is logged with.
+pub struct Entry
+    pub req msg.Request
+    pub status int
+    pub bytes int
+    pub ms float
+    pub upstream str = ""
+
+MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+## Every log file a configuration names, so a writer can be started for
+## each before serving.
+pub fn paths_of(c config.Config) List[str]
+    mut out := List[str]()
+    add_paths(c.global, mut out)
+    for s in c.sites
+        add_paths(s.settings, mut out)
+        add_route_paths(s.routes, mut out)
+    out
+
+fn add_route_paths(rs List[config.Route], mut out List[str])
+    for r in rs
+        add_paths(r.settings, mut out)
+        add_route_paths(r.routes, mut out)
+
+fn add_paths(ss List[config.Setting], mut out List[str])
+    for s in ss
+        if s.name == "log"
+            p := s.text("to", "off")
+            if p != "off" and p != "stdout" and p != "stderr" and not out.contains(p)
+                out.push(p)
+
+## Writes the lines sent to `ch` to `path` until the channel is closed,
+## flushing whenever no more lines are waiting.
+pub fn writer(path str, ch Channel[str])
+    mut w := file.append(path) else err
+        io.eprint("allium: can't open the access log {path}: {err}")
+        for _ in ch
+            continue
+        return
+    while true
+        line := ch.recv() else break
+        w.write_line(line) else err
+            io.eprint("allium: can't write the access log {path}: {err}")
+        while true
+            more := ch.try_recv() else break
+            w.write_line(more) else err
+                io.eprint("allium: can't write the access log {path}: {err}")
+        w.flush() else err
+            io.eprint("allium: can't write the access log {path}: {err}")
+    w.close() else err
+        io.eprint("allium: can't close the access log {path}: {err}")
+
+## Logs `e` as the `log` setting in force says (with the global one as the
+## fallback).
+pub fn record(logs Logs, s List[config.Setting], global List[config.Setting], e Entry)
+    mut found := config.find(s, "log")
+    if found == none
+        found = config.find(global, "log")
+    st := found else return
+    to := st.text("to", "off")
+    if to == "off"
+        return
+    l := line_of(st, e)
+    if to == "stdout"
+        print(l)
+    elif to == "stderr"
+        io.eprint(l)
+    else
+        for f in logs.files
+            if f.path == to
+                f.ch.send(l)
+                return
+        fs.append_text(to, "{l}\n") else err
+            io.eprint("allium: can't write the access log {to}: {err}")
+
+## One log line.
+pub fn line_of(st config.Setting, e Entry) str
+    if st.has("template")
+        return template(st.text("template", ""), e)
+    match st.text("format", "combined")
+        "common" => common(e)
+        "json" => json_line(e)
+        _ => "{common(e)} \"{q(e.req.header("referer") else "-")}\" \"{q(e.req.header("user-agent") else "-")}\""
+
+fn common(e Entry) str
+    r := e.req
+    "{r.remote_ip()} - - [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {e.status} {e.bytes}"
+
+fn request_line(r msg.Request) str
+    "{r.method} {r.target} {r.version}"
+
+## Quotes and backslashes escaped, control characters as `\xHH`, as nginx
+## escapes log fields.
+fn q(s str) str
+    mut out := List[str]()
+    for c in s.chars()
+        code := c.code()
+        if c == '"' or c == '\\'
+            out.push("\\{c}")
+        elif code < 32 or code == 127
+            out.push("\\x{code.to_hex().pad_left(2, '0')}")
+        else
+            out.push(c.to_str())
+    out.join("")
+
+## `10/Oct/2000:13:55:36 +0000`, in UTC.
+fn clf_time(ms int) str
+    d := msg.http_date(ms).split(" ")
+    # d is ["Tue,", "10", "Oct", "2000", "13:55:36", "GMT"].
+    "{d[1]}/{d[2]}/{d[3]}:{d[4]} +0000"
+
+fn json_line(e Entry) str
+    r := e.req
+    mut o := Json.Obj([])
+    o.set("time", Json.Str(iso(time.now_ms())))
+    o.set("remote_ip", Json.Str(r.remote_ip()))
+    o.set("host", Json.Str(r.host))
+    o.set("method", Json.Str(r.method))
+    o.set("uri", Json.Str(r.target))
+    o.set("protocol", Json.Str(r.version))
+    o.set("status", Json.Num(e.status.to_float()))
+    o.set("bytes", Json.Num(e.bytes.to_float()))
+    o.set("duration_ms", Json.Num(e.ms))
+    o.set("tls", Json.Bool(r.tls))
+    o.set("referer", Json.Str(r.header("referer") else ""))
+    o.set("user_agent", Json.Str(r.header("user-agent") else ""))
+    if e.upstream != ""
+        o.set("upstream", Json.Str(e.upstream))
+    o.to_text()
+
+fn iso(ms int) str
+    "{date.utc(ms).format("%Y-%m-%dT%H:%M:%S")}.{(ms % 1000).to_str().pad_left(3, '0')}Z"
+
+## A custom template: request placeholders plus the log-only ones.
+fn template(t str, e Entry) str
+    with_log := t.replace("\{status}", "{e.status}").replace("\{bytes_sent}", "{e.bytes}").replace("\{duration}", "{e.ms}").replace("\{request_line}", request_line(e.req)).replace("\{upstream}", e.upstream).replace("\{time}", clf_time(time.now_ms())).replace("\{time_iso}", iso(time.now_ms())).replace("\{time_ms}", "{time.now_ms()}")
+    route.expand(with_log, route.Vars(req: e.req))
+
+@test fn log_formats()
+    req := msg.Request(method: "GET", target: "/a\"b", path: "/a\"b", query: "", version: "HTTP/1.1", host: "h", peer: "1.2.3.4:9", headers: [msg.Header(name: "user-agent", value: "curl")])
+    e := Entry(req: req, status: 200, bytes: 12, ms: 1.5)
+    st := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "format": config.Value.Text("combined")}, at: config.Pos())
+    l := line_of(st, e)
+    assert(l.starts_with("1.2.3.4 - - ["))
+    assert(l.ends_with("] \"GET /a\\\"b HTTP/1.1\" 200 12 \"-\" \"curl\""))
+    js := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "format": config.Value.Text("json")}, at: config.Pos())
+    j := parse_json(line_of(js, e))?
+    assert_eq(j.str("method"), "GET")
+    assert_eq(j.num("status"), 200.0)
+    tpl := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "template": config.Value.Text("\{remote_ip} \{status} \{method}")}, at: config.Pos())
+    assert_eq(line_of(tpl, e), "1.2.3.4 200 GET")
+    assert_eq(clf_time(784111777000), "06/Nov/1994:08:49:37 +0000")

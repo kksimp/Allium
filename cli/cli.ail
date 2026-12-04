@@ -12,6 +12,7 @@
 ## | 4 | `import` finished, but some directives could not be converted |
 ## | 5 | `fmt --check` found a file that is not formatted |
 use config
+use server
 use version
 
 pub OK := 0
@@ -130,11 +131,7 @@ fn import(a args.Args) int
     OK
 
 fn serve(path str) int
-    c := config.load(path) else err
-        io.eprint("{err}")
-        return BAD_CONFIG
-    io.eprint("allium: {c.path} is readable, but serving is not built yet (milestone M2 of docs/v1-spec.md)")
-    NOT_YET
+    server.run(path)
 
 fn show_version() int
     print(version.line())

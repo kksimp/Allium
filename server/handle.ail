@@ -1,0 +1,160 @@
+## From a request to a reply: pick the site and route, run the middleware
+## in order (access rules, redirects, the handler, headers, compression),
+## and fall back to error pages. Protocol-independent: HTTP/1.1 and HTTP/2
+## both call `answer`.
+use config
+use files
+use msg
+use proxy
+use route
+
+## Everything a request may need besides itself.
+pub struct Ctx
+    pub plan route.Plan
+    pub port route.Port
+    pub ups proxy.Pool
+
+## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
+## none) and, for a site, the route chosen.
+pub struct Target
+    pub site int
+    pub chosen route.Chosen
+
+## Picks the site and route for `req` (its head is enough).
+pub fn target_of(ctx Ctx, req msg.Request) Target
+    si := ctx.port.site_for(req.host)
+    if si < 0
+        return Target(site: si, chosen: route.Chosen(settings: []))
+    Target(site: si, chosen: ctx.plan.sites[si].root.choose(req))
+
+## The largest body the route accepts (`max_body`; 1 MiB by default, as
+## nginx).
+pub fn max_body(t Target) int
+    st := config.find(t.chosen.settings, "max_body") else return DEFAULT_MAX_BODY
+    st.size("size", DEFAULT_MAX_BODY)
+
+pub DEFAULT_MAX_BODY := 1048576
+
+## The reply to `req` (body read), which arrived on `ctx.port`.
+pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
+    if t.site == route.REDIRECT
+        return to_https(req)
+    if t.site < 0
+        return msg.error_page(if ctx.port.tls then 421 else 404)
+    v := route.Vars(req: req, captures: t.chosen.captures, root: text_setting(t.chosen.settings, "root", "path", ""))
+    mut r := run_chain(ctx, req, t.chosen, v)
+    finish(req, t.chosen.settings, mut r)
+    r
+
+## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
+fn to_https(req msg.Request) msg.Reply
+    if req.method == "GET" or req.method == "HEAD"
+        return msg.redirect(301, "https://{req.host}{req.target}")
+    msg.redirect(308, "https://{req.host}{req.target}")
+
+## Access rules, host redirects, then the handler.
+fn run_chain(ctx Ctx, req msg.Request, ch route.Chosen, v route.Vars) msg.Reply
+    s := ch.settings
+    if not allowed(s, req)
+        return msg.error_page(403)
+    # A redirect from a host (or path) is middleware: it applies first.
+    for rd in config.find_all(s, "redirect")
+        if rd.has("from")
+            from := rd.text("from", "")
+            hit := if from.starts_with("/") then req.path == from else req.host == from.to_lower()
+            if hit
+                return redirect_to(rd, req, v, from.starts_with("/"))
+    handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    match handler.name
+        "respond" => respond(handler)
+        "redirect" => redirect_to(handler, req, v, true)
+        "files" => files.serve(req, files_options(s, handler), v)
+        "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
+        _ => msg.error_page(501)
+
+## Whether the client may in: `deny` ranges refuse; once any `allow` is
+## set, only its ranges get in.
+fn allowed(s List[config.Setting], req msg.Request) bool
+    denies := config.find_all(s, "deny")
+    allows := config.find_all(s, "allow")
+    if denies.len() == 0 and allows.len() == 0
+        return true
+    ip := route.parse_ip(req.remote_ip()) else return false
+    for d in denies
+        if in_ranges(d, ip)
+            return false
+    if allows.len() == 0
+        return true
+    allows.any(|a| in_ranges(a, ip))
+
+fn in_ranges(st config.Setting, ip List[u8]) bool
+    for v in config.many_of(st.get("from"))
+        c := route.parse_cidr(config.text_of(v)) else continue
+        if c.contains(ip)
+            return true
+    false
+
+## `respond STATUS [BODY]`.
+fn respond(st config.Setting) msg.Reply
+    code := st.status("status", 200)
+    if st.has("body")
+        return msg.text(code, st.text("body", ""))
+    if code >= 400
+        return msg.error_page(code)
+    msg.empty(code)
+
+## A redirect setting's reply. A target without a scheme or leading `/` is
+## a host: the request's path and query are kept (`redirect www.a -> a`).
+fn redirect_to(st config.Setting, req msg.Request, v route.Vars, keep bool) msg.Reply
+    code := st.status("status", 301)
+    to := route.expand(st.text("to", "/"), v)
+    if to.starts_with("/") or to.contains("://")
+        return msg.redirect(code, to)
+    msg.redirect(code, "{req.scheme()}://{to}{req.target}")
+
+## The options of a `files` handler from the settings in force.
+fn files_options(s List[config.Setting], h config.Setting) files.Options
+    mut root := text_setting(s, "root", "path", ".")
+    if h.has("path")
+        root = h.text("path", root)
+    mut o := files.Options(root: root)
+    if idx := config.find(s, "index")
+        o.index = idx.texts("names")
+    if t := config.find(s, "try")
+        o.try = t.texts("paths")
+    for c in h.children
+        match c.name
+            "browse" => o.browse = c.on("bool", false)
+            "precompressed" => o.precompressed = c.on("bool", false)
+            "etag" => o.etag = c.on("bool", true)
+            "hide" => o.hide = c.texts("patterns")
+            "index" => o.index = c.texts("names")
+            _ => continue
+    o
+
+## Headers, `expires`, HSTS and compression on the way out.
+fn finish(req msg.Request, s List[config.Setting], mut r msg.Reply)
+    if exp := config.find(s, "expires")
+        ms := exp.duration("max_age", -1)
+        if ms >= 0 and (r.status == 200 or r.status == 206 or r.status == 304)
+            r.set("cache-control", "max-age={ms / 1000}")
+            r.set("expires", msg.http_date(time.now_ms() + ms))
+    if req.tls
+        if h := config.find(s, "hsts")
+            ms := h.duration("max_age", -1)
+            if ms >= 0
+                r.set("strict-transport-security", "max-age={ms / 1000}")
+    for h in config.find_all(s, "header")
+        name := h.text("name", "")
+        if n := name.strip_prefix("-")
+            r.remove(n.to_lower())
+        else
+            r.set(name.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
+    if c := config.find(s, "compress")
+        compress_reply(req, c, mut r)
+
+## The text of `slot` of the setting `name`, or `fallback`.
+pub fn text_setting(s List[config.Setting], name str, slot str, fallback str) str
+    st := config.find(s, name) else return fallback
+    st.text(slot, fallback)
+

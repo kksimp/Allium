@@ -1,0 +1,110 @@
+## Choosing a backend (spec 3.3): round-robin (smooth and weighted),
+## least connections, IP hash, consistent hash on any key, random with two
+## choices, and first available. Backends that are down (passive or active
+## health) are skipped, and `backup` backends are used only when every
+## other one is down.
+use config
+use msg
+use route
+
+## The backend for `req`, skipping those in `tried`; none when every
+## backend is down or tried.
+pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
+    now := time.now_ms()
+    policy := policy_of(g.opts)
+    stats := pool.stats.get()
+    mut live := List[int]()
+    for i in 0..g.backends.len()
+        b := g.backends[i]
+        if tried.contains(b.key) or b.backup
+            continue
+        if up(stats.get(b.key) else Stat(), now)
+            live.push(i)
+    if live.len() == 0
+        for i in 0..g.backends.len()
+            b := g.backends[i]
+            if not tried.contains(b.key) and b.backup and up(stats.get(b.key) else Stat(), now)
+                live.push(i)
+    if live.len() == 0
+        return none
+    i := match policy.0
+        "least-conn" => least(g, live, stats)
+        "first" => live[0]
+        "random" => two_choices(g, live, stats)
+        "ip-hash" => hashed(g, live, req.remote_ip())
+        "hash" => hashed(g, live, route.expand(policy.1, route.Vars(req: req)))
+        _ => smooth(pool, g, live)
+    g.backends[i]
+
+fn up(s Stat, now int) bool
+    s.healthy and s.down_until <= now
+
+## The policy name and, for `hash`, its key.
+fn policy_of(opts List[config.Setting]) (str, str)
+    st := config.find(opts, "balance") else return ("round-robin", "")
+    (st.text("policy", "round-robin"), st.text("key", ""))
+
+## Smooth weighted round-robin (as nginx): each pick adds every weight to
+## its backend's running total, takes the largest, and subtracts the sum.
+fn smooth(pool Pool, g Group, live List[int]) int
+    mut best := live[0]
+    with pool.stats as mut m
+        mut total := 0
+        mut best_cur := -1
+        for i in live
+            b := g.backends[i]
+            mut s := m.get(b.key) else Stat()
+            s.current += b.weight
+            total += b.weight
+            if best_cur < 0 or s.current > best_cur
+                best_cur = s.current
+                best = i
+            m[b.key] = s
+        k := g.backends[best].key
+        mut s := m.get(k) else Stat()
+        s.current -= total
+        m[k] = s
+    best
+
+## The live backend with the fewest requests in flight per unit of weight;
+## ties go round the list.
+fn least(g Group, live List[int], stats Map[str, Stat]) int
+    mut best := live[0]
+    mut best_load := -1.0
+    for i in live
+        b := g.backends[i]
+        a := (stats.get(b.key) else Stat()).active
+        load := a.to_float() / b.weight.to_float()
+        if best_load < 0.0 or load < best_load
+            best_load = load
+            best = i
+    best
+
+## Two random live backends; the one with fewer in flight wins.
+fn two_choices(g Group, live List[int], stats Map[str, Stat]) int
+    a := live[random.int(0, live.len() - 1)]
+    b := live[random.int(0, live.len() - 1)]
+    la := (stats.get(g.backends[a].key) else Stat()).active
+    lb := (stats.get(g.backends[b].key) else Stat()).active
+    if lb < la then b else a
+
+## Rendezvous hashing on `key`: each backend's score is a hash of the key
+## and the backend, and the highest live score wins, so a backend going
+## down only moves its own keys.
+fn hashed(g Group, live List[int], key str) int
+    mut best := live[0]
+    mut best_score := -1
+    for i in live
+        b := g.backends[i]
+        score := fnv("{key}|{b.key}") % 1000003 * b.weight
+        if score > best_score
+            best_score = score
+            best = i
+    best
+
+## 64-bit FNV-1a, folded to a non-negative int.
+fn fnv(s str) int
+    mut h := -3750763034362895579
+    for c in s.to_bytes()
+        h = (h ^ c.to_int()).wrapping_mul(1099511628211)
+    h & 9223372036854775807
