@@ -396,36 +396,49 @@ rows it affects. None is a release.
 
 ### 7.1 Rule
 
-**v1 ships only when Allium matches or beats tuned nginx on every row**, on
-Linux x86-64. "Matches" means Allium's median is within the measured
-run-to-run spread of nginx's median, and never more than 2% worse
+**v1 ships only when Allium matches or beats the fastest existing tool on
+every row**, on Linux x86-64 (designer, 2026-12-04). Each row is measured
+against every tool listed for it, and the best of them is the baseline: not
+only nginx, but whichever comparable server, proxy or gateway is fastest at
+that job. "Matches" means Allium's median is within the measured run-to-run
+spread of the baseline's median, and never more than 2% worse
 *(implementer's call on the tolerance)*. The same table is also run on macOS
-ARM64 and Windows and published, as information (nginx on Windows is not a
-fair baseline).
+ARM64 and Windows and published, as information.
 
 ### 7.2 Rows
 
-| # | Workload | Tool | Metric |
-|---|---|---|---|
-| 1 | 1 KB static file, HTTP/1.1 keep-alive, 256 connections | wrk | requests/s, p99 latency |
-| 2 | 100 MB static file | wrk | throughput |
-| 3 | Reverse proxy to a minimal upstream, HTTP/1.1 | wrk | requests/s, p99 |
-| 4 | New TLS 1.3 connections, ECDSA P-256 | h2load (one request per connection) | handshakes/s |
-| 5 | HTTP/2 over TLS, 100 streams per connection | h2load | requests/s, p99 |
-| 6 | 10,000 idle keep-alive connections | custom client | server memory (RSS) |
-| 7 | 1,000 slowloris clients plus row 1's load | custom client plus wrk | row 1's requests/s and p99 kept |
-| 8 | HTTP/3, 100 streams per connection | h2load (HTTP/3 build) | requests/s, p99 |
-| 9 | Proxy cache hit, 1 KB object | wrk | requests/s, p99 |
-| 10 | On-the-fly gzip of a 100 KB HTML file | wrk | requests/s |
+| # | Workload | Load tool | Metric | Compared with |
+|---|---|---|---|---|
+| 1 | 1 KB static file, HTTP/1.1 keep-alive, 256 connections | wrk | requests/s, p99 latency | nginx, H2O, OpenLiteSpeed, Caddy |
+| 2 | 100 MB static file | wrk | throughput | nginx, H2O, OpenLiteSpeed |
+| 3 | Reverse proxy to a minimal upstream, HTTP/1.1 | wrk | requests/s, p99 | HAProxy, nginx, Envoy, Traefik, Caddy |
+| 4 | New TLS 1.3 connections, ECDSA P-256 | h2load (one request per connection) | handshakes/s | HAProxy, nginx, H2O (each with its fastest supported TLS library) |
+| 5 | HTTP/2 over TLS, 100 streams per connection | h2load | requests/s, p99 | H2O, nginx, Envoy, HAProxy |
+| 6 | 10,000 idle keep-alive connections | custom client | server memory (RSS) | nginx, HAProxy, H2O |
+| 7 | 1,000 slowloris clients plus row 1's load | custom client plus wrk | row 1's requests/s and p99 kept | nginx, HAProxy |
+| 8 | HTTP/3, 100 streams per connection | h2load (HTTP/3 build) | requests/s, p99 | H2O, OpenLiteSpeed, nginx, Caddy |
+| 9 | Proxy cache hit, 1 KB object | wrk | requests/s, p99 | Varnish, nginx |
+| 10 | On-the-fly gzip and brotli of a 100 KB HTML file | wrk | requests/s | nginx, H2O, Caddy |
+| 11 | Load balancing across 8 upstreams, least connections | wrk | requests/s, p99 | HAProxy, Envoy, nginx |
+| 12 | TCP stream proxy, 1 MB transfers | custom client | throughput, connections/s | HAProxy, nginx |
+| 13 | WebSocket proxy, 10,000 connections echoing | custom client | messages/s, p99, RSS | HAProxy, nginx, Envoy |
+| 14 | gRPC proxy, unary and streaming | ghz | requests/s, p99 | Envoy, nginx |
+| 15 | Config change applied (1,000 routes) | custom client | time to apply, requests failed during it (must be 0) | Traefik, Caddy, Envoy, HAProxy |
+| 16 | LLM token-stream proxying, 1,000 concurrent streams | custom client against a mock model server | time to first byte added, p99 inter-token delay added | LiteLLM, Envoy AI Gateway, Kong AI Gateway |
+| 17 | Token rate limiting per key, 10,000 keys | wrk | requests/s, p99 | LiteLLM, Kong AI Gateway |
+| 18 | MCP gateway, tool calls proxied | custom client | calls/s, p99 | the fastest open-source MCP gateway at M10 |
+| 19 | Rate limiting per IP, 100,000 IPs | wrk | requests/s, p99 | nginx, HAProxy, Envoy |
 
-Rows 8 to 10 compare with nginx built with QUIC, `proxy_cache` and `gzip`
-on *(implementer's call: added because v1 includes those features)*.
+The tool list per row is a starting point *(implementer's call)*. Before
+the gate run (M10), each row is re-checked for a faster open-source tool,
+and one is added if it exists. A tool is configured per its own tuning
+guide, by someone reading its documentation, and its config is committed.
 
 ### 7.3 Method
 
 - **Server:** the ail-linux VM (4 vCPU, 9 GB), reached only through the
   lease broker (`vmlease.py request linux --project allium`), released when
-  the run ends. Allium and nginx run one after the other on the same lease.
+  the run ends. Every tool runs one after the other on the same lease.
 - **Load:** Evas-PC (Ryzen 9 5900X, Windows 11; wrk and h2load run in WSL2).
   Allium lanes have the designer's standing access to it. Gigabit Ethernet
   caps near 115 MB/s, which a 1 KB row can fill, so the gate numbers come
@@ -434,13 +447,27 @@ on *(implementer's call: added because v1 includes those features)*.
   the bottleneck. The LAN setup (ail-linux server, Evas-PC load) is run as a
   cross-check *(implementer's call)*. A row whose result is capped by the
   network or the load generator is invalid and re-run.
-- **nginx:** the current stable release, configured per its tuning guide
-  (`worker_processes auto`, `sendfile`, `tcp_nopush`, `keepalive`,
-  `open_file_cache`, `ssl_session_cache`), the same logging setting as
-  Allium. Its config is committed next to Allium's.
+- **Same conditions:** every tool gets the same cores, the same logging
+  setting, the same files and upstreams, and current stable releases.
 - **Runs:** warm-up, then 5 runs of 30 s per row; medians and spread
   reported; raw output committed under `bench/results/DATE/`.
-- **Harness:** one script, `bench/run.sh`, that sets itself up.
+- **Harness:** one script, `bench/run.sh`, that sets itself up and installs
+  each compared tool in a container.
+
+### 7.4 When a row cannot pass
+
+The gate does not bend. If a row fails because of the AIL compiler or
+runtime (for example code generation for AES, carry-less multiply or vector
+compression loops, garbage-collection pauses at p99), the gap is filed as an
+issue on kksimp/ail with the measurement, and v1 waits for it. AIL's runtime
+already has hardware AES and SHA paths (`tls_aes_hw.ail`, `hash_sha_hw.ail`)
+and a pool that uses every core; each row's profile names the AIL piece
+that limits it.
+
+### 7.5 Benchmarks during development
+
+Each milestone runs the rows its features touch, against the same tools, so
+regressions and losing rows show up early rather than at M10.
 
 ## 8. Acceptance: "replaces nginx on day one"
 
@@ -457,15 +484,10 @@ v1 passes when, for each: `allium import` converts the nginx config with no
 unmapped directives, and the converted config passes the same suite that
 nginx passes. Hand-written Allium configs for the five go in `examples/`.
 
-### 7.4 When a row cannot pass
-
-The gate does not bend. If a row fails because of the AIL compiler or
-runtime (for example code generation for AES, carry-less multiply or vector
-compression loops, garbage-collection pauses at p99), the gap is filed as an
-issue on kksimp/ail with the measurement, and v1 waits for it. AIL's runtime
-already has hardware AES and SHA paths (`tls_aes_hw.ail`, `hash_sha_hw.ail`)
-and a pool that uses every core; each row's profile names the AIL piece
-that limits it.
+The reference configs target open-source nginx, so the suite needs no paid
+licence. nginx Plus features (active health checks, the API) are tested by
+Allium's own suites, and `allium import` maps their Plus directives where it
+can *(implementer's call)*.
 
 ## 9. Left to the implementer
 
@@ -475,22 +497,16 @@ that limits it.
 - Which DNS providers DNS-01 supports first (at least Cloudflare and
   RFC 2136).
 
-## 10. Open questions
+## 10. Decisions and open questions
 
-- If AIL issue #2224 is not resolved, rows 6 and 7 cannot pass and v1 cannot
-  ship. Re-check its status at the start of each milestone.
-- The five reference configs target open-source nginx, so the acceptance
-  suite runs without a paid licence. Features that are nginx Plus only
-  (active health checks, the API) are tested by Allium's own suites, and
-  `allium import` maps their Plus directives where it can *(implementer's
-  call)*.
-- Who builds #2224 and when is the AIL project's call; Allium milestones
-  M1 to M9 do not wait for it, only the gate does.
-- **Security review (designer to decide):** AIL's TLS signing is marked
-  unaudited in AIL's status. Whether v1 needs an external audit of the TLS,
-  QUIC and ACME paths before the README recommends production use is a
-  money decision for the designer.
-- **AIL pins during development (designer to decide):** about seven std PRs
-  to kksimp/ail are needed. Whether Allium may pin an unmerged kksimp/ail
-  branch commit while those PRs wait for the AIL gate, or only seeds and
-  `main` commits.
+- **Security review** (designer, 2026-12-04): yes, an external review of
+  the TLS, QUIC and ACME code before the README recommends Allium for
+  production. Choosing and paying a reviewer needs the designer's approval
+  when that milestone comes.
+- **AIL pins** (designer, 2026-12-04): during development Allium may pin an
+  unmerged kksimp/ail branch commit while its std PRs wait for the AIL gate.
+  Any release pins a published seed or a `main` commit.
+- **Open:** if AIL issue #2224 is not resolved, rows 6, 7 and 13 cannot pass
+  and v1 cannot ship. Who builds it and when is the AIL project's call;
+  milestones M1 to M9 do not wait for it, only the gate does. Re-check its
+  status at the start of each milestone.
