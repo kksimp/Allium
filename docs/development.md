@@ -101,6 +101,7 @@ bench/
   tools/TOOL/         each compared tool's configuration, per row
   images/             images built from source (H2O)
   report/             turns raw results into summary.md
+  aiload/             the load client for the token-stream and MCP rows
   results/            committed results, one directory per run
 docs/                 the documentation (docs/README.md)
 ```

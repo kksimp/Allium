@@ -13,7 +13,8 @@ No baseline has been published yet. The first baseline of the compared tools
 will be measured on the designer's machines and committed under
 [`bench/results/`](../bench/results/); this section will then link it. Allium
 joins each row as the milestone that builds its feature lands: static files in
-M2, TLS and HTTP/2 in M3, proxying in M4, caching and compression in M5.
+M2, TLS and HTTP/2 in M3, proxying in M4, caching, compression and the AI
+gateway in M5.
 
 ## Running the benchmarks
 
@@ -62,12 +63,14 @@ own handshakes there.
 | 9 | Proxy cache hit, 1 KB object | wrk, 256 connections | requests/s, p99 | Varnish, nginx |
 | 10 | On-the-fly gzip (level 6) of a 100 KB HTML file | wrk, 256 connections | requests/s | nginx, H2O, Caddy |
 | 11 | Least-connections balancing over 8 origins | wrk, 256 connections | requests/s, p99 | HAProxy, Envoy, nginx |
+| 16 | LLM token streams: 1,000 concurrent streams of 64 tokens, 20 ms apart | bench/aiload | first-token time and p99 gap between tokens, each minus the no-gateway baseline | LiteLLM, Envoy AI Gateway, Kong |
+| 17 | Token limit per API key, 10,000 keys, no key at its limit | wrk with a key-spreading script, 256 connections | requests/s, p99 | LiteLLM, Kong (Enterprise, see below) |
+| 18 | MCP gateway: `tools/call` in 256 sessions | bench/aiload | calls/s, p99 | agentgateway |
 
 The other rows of the spec join the harness with the features they measure:
-6, 7, 12, 13, 15, 16 and 18 need custom clients (idle connections, slowloris,
-TCP stream, WebSocket, configuration changes, LLM streaming, MCP), 8 needs an
-HTTP/3 build of h2load, 14 needs ghz, and 17 and 19 need key- and
-address-spreading load scripts. Brotli joins row 10 with them; the official
+6, 7, 12, 13 and 15 need custom clients (idle connections, slowloris, TCP
+stream, WebSocket, configuration changes), 8 needs an HTTP/3 build of h2load,
+14 needs ghz, and 19 needs an address-spreading load script. Brotli joins row 10 with them; the official
 nginx image has no brotli module.
 
 Notes on method:
@@ -89,3 +92,28 @@ Notes on method:
   percentiles itself.
 - **The origin** for proxy rows is nginx on its own cores, the same for every
   proxy.
+- **The AI rows (16 to 18)** put the mock model and tool server of the tests
+  ([`tests/e2e/model.ail`](../tests/e2e/model.ail)) on the origin cores. It
+  answers in the OpenAI Chat Completions format and as an MCP server, so no
+  real model is called and nothing is paid for. Every gateway is configured
+  as an OpenAI-compatible provider pointing at it.
+- **Row 16** is measured by [`bench/aiload`](../bench/aiload/aiload.ail),
+  which holds 1,000 keep-alive connections, each streaming one reply after
+  another, and times every event as its bytes arrive. The `direct` entry is
+  the mock model with no gateway; each gateway's row says what it adds to
+  the time to the first token and to the p99 gap between tokens. The tool
+  that adds least, both together, leads.
+- **Row 17** spreads requests over 10,000 API keys
+  ([`bench/tools/wrk/keys.lua`](../bench/tools/wrk/keys.lua)), each with a
+  token limit no key reaches, so the row measures what counting costs.
+  LiteLLM keeps its keys in PostgreSQL; the harness starts one and adds the
+  keys. Kong counts tokens per consumer only with its Enterprise plugin
+  (`ai-rate-limiting-advanced`), so Kong runs in this row only when
+  `KONG_LICENSE_DATA` holds a licence; otherwise it is listed as skipped.
+- **Row 18** opens one MCP session per connection and calls a tool in a loop.
+  The spec compares the fastest open-source MCP gateway at M10; agentgateway
+  is the candidate today, and others can join the row.
+- **Unconfirmed setups.** The Envoy AI Gateway, Kong and agentgateway
+  configurations follow those projects' documentation but have not yet run
+  on a benchmark host; the first run may need small corrections, which the
+  harness reports as a tool that did not start or answered wrongly.

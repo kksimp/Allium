@@ -9,11 +9,15 @@
 ## output). Spread is (max - min) / median of the main metric, in percent.
 
 ## One run's numbers. `rate` is the row's main metric (requests/s, or MB/s
-## for throughput rows); `p99_ms` is -1 when the tool printed none.
+## for throughput rows); `p99_ms` is -1 when the tool printed none. Token
+## stream runs (bench/aiload, row 16) fill `ttfb_ms` and `gap_ms` instead:
+## the median time to the first event and the p99 gap between events.
 struct Run
     rate float
     p99_ms float
     errors int
+    ttfb_ms float = -1.0
+    gap_ms float = -1.0
 
 ## One tool in one row.
 struct Entry
@@ -48,7 +52,7 @@ fn render(dir str) str ! fs.IoError
 
 fn render_row(dir str, n int) str ! fs.IoError
     title := (fs.read_text(path.join(dir, "title.txt")) else "").trim()
-    unit := if n == 2 then "MB/s" elif n == 4 then "handshakes/s" else "req/s"
+    unit := unit_of(n)
     mut entries := List[Entry]()
     for tool in fs.list_dir(dir)?.sorted()
         tdir := path.join(dir, tool)
@@ -58,6 +62,8 @@ fn render_row(dir str, n int) str ! fs.IoError
             r := fs.read_text(path.join(tdir, "run{i}.txt")) else break
             runs.push(parse_run(r, n == 2))
         entries.push(Entry(tool: tool, status: status.trim(), runs: runs))
+    if n == 16
+        return render_streams(title, entries)
     mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---|\n"
     mut best := ""
     mut best_rate := 0.0
@@ -81,6 +87,44 @@ fn render_row(dir str, n int) str ! fs.IoError
         out = "{out}\nLeads the row: **{best}** ({best_rate:,.0} {unit}).\n"
     out
 
+## Row 16: what each gateway adds to a token stream, against `direct` (the
+## mock model with no gateway). Lower is better.
+fn render_streams(title str, entries List[Entry]) str
+    mut base_first := 0.0
+    mut base_gap := 0.0
+    for e in entries
+        if e.tool == "direct" and not e.runs.is_empty()
+            base_first = median([r.ttfb_ms for r in e.runs])
+            base_gap = median([r.gap_ms for r in e.runs])
+    mut out := "## Row 16: {title}\n\nMilliseconds; \"added\" is the tool's median minus the no-gateway baseline (`direct`).\n\n"
+    out = "{out}| Tool | First token | Added | p99 between tokens | Added | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---:|---|\n"
+    mut best := ""
+    mut best_added := 0.0
+    for e in entries.sorted(by: |e| median([r.gap_ms for r in e.runs]))
+        if e.runs.is_empty()
+            out = "{out}| {e.tool} | | | | | 0 | | {e.status} |\n"
+            continue
+        first := median([r.ttfb_ms for r in e.runs])
+        gap := median([r.gap_ms for r in e.runs])
+        errs := e.runs.fold(0, |acc, r| acc + r.errors)
+        out = "{out}| {e.tool} | {first:.2} | {first - base_first:.2} | {gap:.2} | {gap - base_gap:.2} | {e.runs.len()} | {errs} | {e.status} |\n"
+        added := (first - base_first) + (gap - base_gap)
+        if e.tool != "direct" and errs == 0 and (best == "" or added < best_added)
+            best = e.tool
+            best_added = added
+    if best != ""
+        out = "{out}\nLeads the row: **{best}** (adds the least to the first token and the p99 gap together: {best_added:.2} ms).\n"
+    out
+
+fn unit_of(row int) str
+    if row == 2
+        return "MB/s"
+    if row == 4
+        return "handshakes/s"
+    if row == 18
+        return "calls/s"
+    "req/s"
+
 ## `key: value` lines.
 fn read_meta(text str) Map[str, str]
     mut m := Map[str, str]()
@@ -97,6 +141,8 @@ fn parse_run(text str, throughput bool) Run
     mut mbs := 0.0
     mut p99 := -1.0
     mut errors := 0
+    mut ttfb := -1.0
+    mut gap := -1.0
     for raw in text.lines()
         line := raw.trim()
         if v := line.strip_prefix("Requests/sec:")
@@ -108,6 +154,14 @@ fn parse_run(text str, throughput bool) Run
         elif v := line.strip_prefix("p99_us:")
             p99 = (v.trim().to_float() else -1000.0) / 1000.0
         elif v := line.strip_prefix("Non-2xx or 3xx responses:")
+            errors += v.trim().to_int() else 0
+        elif v := line.strip_prefix("ttfb_p50_ms:")
+            ttfb = v.trim().to_float() else -1.0
+        elif v := line.strip_prefix("gap_p99_ms:")
+            gap = v.trim().to_float() else -1.0
+        elif v := line.strip_prefix("streams:")
+            rate = v.trim().to_float() else 0.0
+        elif v := line.strip_prefix("errors:")
             errors += v.trim().to_int() else 0
         elif v := line.strip_prefix("Socket errors:")
             errors += socket_errors(v)
@@ -123,7 +177,13 @@ fn parse_run(text str, throughput bool) Run
                 w := part.trim().words()
                 if w.len() == 2 and (w[1] == "failed" or w[1] == "errored" or w[1] == "timeout")
                     errors += w[0].to_int() else 0
-    Run(rate: if throughput then mbs else rate, p99_ms: p99, errors: errors)
+    Run(
+        rate: if throughput then mbs else rate,
+        p99_ms: p99,
+        errors: errors,
+        ttfb_ms: ttfb,
+        gap_ms: gap,
+    )
 
 ## wrk's `connect 0, read 0, write 0, timeout 0` -> their sum.
 fn socket_errors(text str) int
@@ -204,3 +264,43 @@ fn median(xs List[float]) float
     assert_eq(megabytes("1.50GB"), 1536.0)
     assert_eq(median([3.0, 1.0, 2.0]), 2.0)
     assert_eq(median([4.0, 1.0, 2.0, 3.0]), 2.5)
+
+@test fn reads_aiload()
+    s := parse_run(
+        "streams: 412\nerrors: 1\nttfb_p50_ms: 1.250\nttfb_p99_ms: 4.000\ngap_p50_ms: 20.010\ngap_p99_ms: 20.900\n",
+        false,
+    )
+    assert_eq(s.ttfb_ms, 1.25)
+    assert_eq(s.gap_ms, 20.9)
+    assert_eq(s.errors, 1)
+    m := parse_run(
+        "calls: 900\nRequests/sec: 30.00\np99_us: 1500\nNon-2xx or 3xx responses: 0\n",
+        false,
+    )
+    assert_eq(m.rate, 30.0)
+    assert_eq(m.p99_ms, 1.5)
+    t := render_streams("streams", [
+        Entry(tool: "direct", status: "ok", runs: [Run(
+            rate: 1.0,
+            p99_ms: -1.0,
+            errors: 0,
+            ttfb_ms: 1.0,
+            gap_ms: 20.0,
+        )]),
+        Entry(tool: "a", status: "ok", runs: [Run(
+            rate: 1.0,
+            p99_ms: -1.0,
+            errors: 0,
+            ttfb_ms: 2.0,
+            gap_ms: 21.0,
+        )]),
+        Entry(tool: "b", status: "ok", runs: [Run(
+            rate: 1.0,
+            p99_ms: -1.0,
+            errors: 0,
+            ttfb_ms: 1.5,
+            gap_ms: 20.2,
+        )]),
+    ])
+    assert(t.contains("| b | 1.50 | 0.50 | 20.20 | 0.20 |"))
+    assert(t.contains("Leads the row: **b**"))
