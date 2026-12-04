@@ -1,0 +1,358 @@
+## The load client for the AI benchmark rows (bench/run.sh rows 16 and 18).
+## It holds CONNS keep-alive connections for SECONDS and reports what wrk
+## cannot: when each token of a stream arrives, and MCP tool calls inside a
+## session.
+##
+##     aiload stream URL CONNS SECONDS [TOKENS]
+##     aiload mcp URL CONNS SECONDS
+##
+## `stream` posts streamed Chat Completions requests (`max_tokens` TOKENS,
+## 64 by default) and times the first event of each reply from the moment
+## the request was written, then the gap between one event and the next:
+##
+##     streams: 41234
+##     errors: 0
+##     ttfb_p50_ms: 1.23
+##     ttfb_p99_ms: 4.56
+##     gap_p50_ms: 20.01
+##     gap_p99_ms: 20.90
+##
+## `mcp` opens one MCP session per connection (`initialize`, then
+## `notifications/initialized`) and calls the `echo` tool in a loop. It prints
+## the lines bench/report reads from wrk, so the row reads like any other:
+##
+##     calls: 812345
+##     Requests/sec: 27078.17
+##     p99_us: 1234
+##     Non-2xx or 3xx responses: 0
+##
+## HTTP/1.1 over plain TCP only. An answer that is not a 200, or a stream
+## with no events, counts as an error and the connection is opened again.
+
+## What one connection measured.
+struct Tally
+    ## Microseconds from writing a request to the first event, one per stream.
+    firsts List[int]
+    ## Microseconds between events of a stream.
+    gaps List[int]
+    ## Microseconds per MCP call.
+    calls List[int]
+    errors int
+
+## Where to send requests.
+struct Target
+    host str
+    port int
+    path str
+
+## Bytes read from one connection, and when the last of them arrived.
+struct Wire
+    conn net.Conn
+    buf bytes
+    at int
+
+## What a body is read into: the time each event ended (a blank line), and
+## with `keep`, the bytes themselves.
+struct Sink
+    tail bytes
+    times List[int]
+    keep bool
+    all bytes
+
+fn sink(keep bool) Sink
+    Sink(tail: b"", times: [], keep: keep, all: b"")
+
+fn Sink.take(mut self, piece bytes, at int)
+    if self.keep
+        self.all = self.all + piece
+        return
+    mut text := self.tail + piece
+    while true
+        i := text.find(b"\n\n") else break
+        text = text[i + 2..]
+        self.times.push(at)
+    self.tail = text
+
+## One reply's head.
+struct Head
+    status int
+    length int
+    chunked bool
+    session str
+
+fn main() !
+    a := env.args()
+    if a.len() < 4 or (a[0] != "stream" and a[0] != "mcp")
+        io.eprint("usage: aiload stream URL CONNS SECONDS [TOKENS] | aiload mcp URL CONNS SECONDS")
+        io.exit(2)
+    t := target_of(a[1]) else
+        io.eprint("aiload: {a[1]} is not an http://HOST:PORT/PATH address")
+        io.exit(2)
+        return
+    conns := a[2].to_int() else 1
+    secs := a[3].to_int() else 10
+    tokens := if a.len() > 4 then a[4].to_int() else 64 else 64
+    total := Mutex(Tally(firsts: [], gaps: [], calls: [], errors: 0))
+    start := time.mono_ns()
+    end := start + secs * 1000000000
+    g := TaskGroup()
+    for _ in 0..conns
+        if a[0] == "stream"
+            g.add(spawn streams(t, tokens, end, total))
+        else
+            g.add(spawn mcp_calls(t, end, total))
+    g.wait_all()?
+    took := (time.mono_ns() - start).to_float() / 1000000000.0
+    all := total.get()
+    if a[0] == "stream"
+        print("streams: {all.firsts.len()}")
+        print("errors: {all.errors}")
+        print("ttfb_p50_ms: {pct(all.firsts, 50) / 1000.0:.3}")
+        print("ttfb_p99_ms: {pct(all.firsts, 99) / 1000.0:.3}")
+        print("gap_p50_ms: {pct(all.gaps, 50) / 1000.0:.3}")
+        print("gap_p99_ms: {pct(all.gaps, 99) / 1000.0:.3}")
+    else
+        print("calls: {all.calls.len()}")
+        print("Requests/sec: {all.calls.len().to_float() / took:.2}")
+        print("p99_us: {pct(all.calls, 99).to_int()}")
+        print("Non-2xx or 3xx responses: {all.errors}")
+
+## `http://HOST:PORT/PATH`.
+fn target_of(url str) Target?
+    rest := url.strip_prefix("http://")?
+    hp := rest.split("/", 2)
+    p := if hp.len() == 2 then "/{hp[1]}" else "/"
+    parts := hp[0].split(":")
+    mut port := 80
+    if parts.len() == 2
+        port = parts[1].to_int() else 80
+    Target(host: parts[0], port: port, path: p)
+
+## The `p`th percentile of `xs`, or 0.
+fn pct(xs List[int], p int) float
+    if xs.is_empty()
+        return 0.0
+    s := xs.sorted()
+    mut i := (s.len() * p) / 100
+    if i >= s.len()
+        i = s.len() - 1
+    s[i].to_float()
+
+fn now_us() int
+    time.mono_ns() / 1000
+
+fn dial(t Target) Wire?
+    c := net.connect_within(t.host, t.port, 5000) else return none
+    c.set_timeout(60000)
+    Wire(conn: c, buf: b"", at: now_us())
+
+## Reads once more; false when the peer closed or the read failed.
+fn Wire.more(mut self) bool
+    got := self.conn.read_bytes(65536) else return false
+    if got.len() == 0
+        return false
+    self.buf = self.buf + got
+    self.at = now_us()
+    true
+
+## The next line, without its line end.
+fn Wire.line(mut self) bytes?
+    while true
+        if i := self.buf.find(b"\n")
+            mut end := i
+            if end > 0 and self.buf[end - 1] == 13
+                end -= 1
+            l := self.buf[0..end]
+            self.buf = self.buf[i + 1..]
+            return l
+        if not self.more()
+            return none
+    none
+
+fn Wire.head(mut self) Head?
+    first := self.line()?.text()
+    words := first.split(" ")
+    if words.len() < 2
+        return none
+    mut h := Head(status: words[1].to_int() else 0, length: -1, chunked: false, session: "")
+    while true
+        l := self.line()?.text()
+        if l == ""
+            break
+        kv := l.split(":", 2)
+        if kv.len() != 2
+            continue
+        k := kv[0].trim().to_lower()
+        v := kv[1].trim()
+        if k == "content-length"
+            h.length = v.to_int() else -1
+        elif k == "transfer-encoding" and v.to_lower().contains("chunked")
+            h.chunked = true
+        elif k == "mcp-session-id"
+            h.session = v
+    h
+
+## The body of a reply, handing each piece to `into` with the time it
+## arrived. False when the connection broke or the body has no end.
+fn Wire.body(mut self, h Head, mut into Sink) bool
+    if h.chunked
+        while true
+            l := self.line() else return false
+            mut hexpart := l
+            if semi := l.find(b";")
+                hexpart = l[0..semi]
+            size := hex_of(hexpart) else return false
+            if size == 0
+                # Trailers, up to the blank line.
+                while true
+                    t := self.line() else return false
+                    if t.len() == 0
+                        return true
+            # Hand over what has arrived so far, so events are timed when
+            # they come and not when their chunk is complete.
+            mut left := size
+            while left > 0
+                if self.buf.len() == 0 and not self.more()
+                    return false
+                n := if self.buf.len() < left then self.buf.len() else left
+                into.take(self.buf[0..n], self.at)
+                self.buf = self.buf[n..]
+                left -= n
+            _ := self.line() else return false
+        return true
+    if h.length < 0
+        return false
+    mut left := h.length
+    while left > 0
+        if self.buf.len() == 0 and not self.more()
+            return false
+        n := if self.buf.len() < left then self.buf.len() else left
+        into.take(self.buf[0..n], self.at)
+        self.buf = self.buf[n..]
+        left -= n
+    true
+
+fn hex_of(b bytes) int?
+    if b.len() == 0 or b.len() > 15
+        return none
+    mut n := 0
+    for c in b
+        k := c.to_int()
+        mut v := -1
+        if k >= 48 and k <= 57
+            v = k - 48
+        elif k >= 97 and k <= 102
+            v = k - 87
+        elif k >= 65 and k <= 70
+            v = k - 55
+        if v < 0
+            return none
+        n = n * 16 + v
+    n
+
+fn post(t Target, body str, extra str) str
+    "POST {t.path} HTTP/1.1\r\nhost: {t.host}:{t.port}\r\ncontent-type: application/json\r\n{extra}content-length: {body.byte_len()}\r\n\r\n{body}"
+
+## Streams until `end`, then adds what it timed to `total`.
+fn streams(t Target, tokens int, end int, total Mutex[Tally])
+    mut firsts := List[int]()
+    mut gaps := List[int]()
+    mut errors := 0
+    body := "\{\"model\":\"mock\",\"stream\":true,\"max_tokens\":{tokens},\"messages\":[\{\"role\":\"user\",\"content\":\"Write a short poem about load balancers.\"}]}"
+    req := post(t, body, "accept: text/event-stream\r\nauthorization: Bearer sk-bench-0\r\n")
+    mut w := dial(t)
+    while time.mono_ns() < end
+        mut wire := w else
+            errors += 1
+            time.sleep_ms(100)
+            w = dial(t)
+            continue
+        sent := now_us()
+        wire.conn.write(req) else
+            errors += 1
+            w = dial(t)
+            continue
+        h := wire.head() else
+            errors += 1
+            w = dial(t)
+            continue
+        # Events end with a blank line; they are timed as their bytes arrive.
+        mut got := sink(false)
+        ok := wire.body(h, mut got)
+        times := got.times
+        if not ok or h.status != 200 or times.is_empty()
+            errors += 1
+            w = dial(t)
+            continue
+        firsts.push(times[0] - sent)
+        for i in 1..times.len()
+            gaps.push(times[i] - times[i - 1])
+        w = wire
+    with total as mut all
+        all.firsts.extend(firsts)
+        all.gaps.extend(gaps)
+        all.errors += errors
+
+## Opens an MCP session and calls a tool until `end`.
+fn mcp_calls(t Target, end int, total Mutex[Tally])
+    mut calls := List[int]()
+    mut errors := 0
+    accept := "accept: application/json, text/event-stream\r\nmcp-protocol-version: 2025-06-18\r\n"
+    mut w := List[Wire]()
+    mut session := ""
+    mut id := 0
+    while time.mono_ns() < end
+        if w.is_empty()
+            fresh := dial(t) else
+                errors += 1
+                time.sleep_ms(100)
+                continue
+            mut s := fresh
+            init := "\{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":\{\"protocolVersion\":\"2025-06-18\",\"capabilities\":\{},\"clientInfo\":\{\"name\":\"aiload\",\"version\":\"1\"}}}"
+            h := exchange(mut s, post(t, init, accept)) else
+                errors += 1
+                continue
+            session = h.session
+            sid := if session == "" then "" else "mcp-session-id: {session}\r\n"
+            note := "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            _ := exchange(mut s, post(t, note, "{accept}{sid}")) else
+                errors += 1
+                continue
+            w = [s]
+        mut s := w[0]
+        id += 1
+        sid := if session == "" then "" else "mcp-session-id: {session}\r\n"
+        call := "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":\{\"name\":\"echo\",\"arguments\":\{\"text\":\"hello\"}}}"
+        sent := now_us()
+        mut got := sink(true)
+        h := exchange_body(mut s, post(t, call, "{accept}{sid}"), mut got) else
+            errors += 1
+            w = []
+            continue
+        if h.status != 200 or got.all.find(b"\"result\"") == none
+            errors += 1
+            w = []
+            continue
+        calls.push(now_us() - sent)
+        w = [s]
+    with total as mut all
+        all.calls.extend(calls)
+        all.errors += errors
+
+## Sends `req` and reads the whole reply; none when the connection broke or
+## the reply is not a success.
+fn exchange(mut w Wire, req str) Head?
+    mut got := sink(true)
+    h := exchange_body(mut w, req, mut got)?
+    if h.status >= 300
+        return none
+    h
+
+fn exchange_body(mut w Wire, req str, mut into Sink) Head?
+    w.conn.write(req) else return none
+    h := w.head()?
+    if h.status == 202 and h.length < 0 and not h.chunked
+        return h
+    if not w.body(h, mut into)
+        return none
+    h

@@ -152,9 +152,9 @@ fn quota_then(
     handler config.Setting,
     site str,
 ) msg.Reply
-    charges := ai.charges(s, req, site)
+    mut charges := ai.charges(s, req, site)
     if charges.len() > 0
-        if no := ai.refuse(ctx.ai.quotas, charges, time.now_ms())
+        if no := ai.refuse(ctx.ai.quotas, mut charges, time.now_ms())
             return no
     mut r := run_handler(ctx, req, s, v, handler)
     ai.count(ctx.ai.quotas, charges, mut r)

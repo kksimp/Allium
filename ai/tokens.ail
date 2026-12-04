@@ -5,11 +5,13 @@
 use config
 use msg
 
-## Sliding-window counts, in shards so that keys rarely share a lock.
+## Sliding-window counts, in shards so that keys rarely share a lock. There
+## are many shards because reading or changing a `Mutex[Map]` copies the
+## whole map today (kksimp/ail#2275); a few entries each keeps that cheap.
 pub struct Quotas
     shards List[Mutex[Map[str, Window]]]
 
-SHARDS := 64
+SHARDS := 512
 
 ## A key's tokens in the current fixed window and the one before it. The
 ## count over the last `per` milliseconds is estimated as the current
@@ -81,6 +83,8 @@ pub struct Charge
     pub id str
     pub limit int
     pub per int
+    ## The tokens used when the request was let in (set by `refuse`).
+    pub used int = 0
 
 ## The API key of a request: a bearer token, else `x-api-key`, `api-key`
 ## or `x-goog-api-key`, else the `key` query parameter. "" when it has none.
@@ -132,9 +136,13 @@ pub fn charges(s List[config.Setting], req msg.Request, site str) List[Charge]
     out
 
 ## The 429 reply for a spent quota, or none when every charge has room.
-pub fn refuse(q Quotas, cs List[Charge], now int) msg.Reply?
-    for c in cs
-        if q.used(c.id, c.per, now) >= c.limit
+## Records each charge's `used`, for the headers `count` adds.
+pub fn refuse(q Quotas, mut cs List[Charge], now int) msg.Reply?
+    for i in 0..cs.len()
+        c := cs[i]
+        used := q.used(c.id, c.per, now)
+        cs[i].used = used
+        if used >= c.limit
             wait := q.wait_ms(c.id, c.per, c.limit, now)
             mut r := msg.text(429, "token quota exceeded; retry later\n")
             r.set("retry-after", "{(wait + 999) / 1000}")
@@ -145,14 +153,13 @@ pub fn refuse(q Quotas, cs List[Charge], now int) msg.Reply?
 
 ## Counts the reply's tokens against `cs` once its body has been read, as
 ## it streams to the client. Adds the remaining-tokens headers.
-pub fn count(q Quotas, cs List[Charge], mut r msg.Reply)
+@allow("expr.match.3") pub fn count(q Quotas, cs List[Charge], mut r msg.Reply)
     if cs.len() == 0
         return
-    now := time.now_ms()
     mut left := -1
     mut lim := 0
     for c in cs
-        rem := c.limit - q.used(c.id, c.per, now)
+        rem := c.limit - c.used
         if left < 0 or rem < left
             left = if rem < 0 then 0 else rem
             lim = c.limit
@@ -160,7 +167,13 @@ pub fn count(q Quotas, cs List[Charge], mut r msg.Reply)
     r.set("x-ratelimit-remaining-tokens", "{left}")
     ctype := r.header("content-type") else ""
     notes := r.notes_cell()
-    watch(mut r, ctype, |u| charge_all(q, cs, u, notes))
+    # A body in memory is counted now, with no closure to build.
+    match r.body
+        msg.Body.Data(b) =>
+            u := usage_of(ctype, b)
+            if u.found
+                charge_all(q, cs, u, notes)
+        _ => watch(mut r, ctype, |u| charge_all(q, cs, u, notes))
 
 fn charge_all(q Quotas, cs List[Charge], u Usage, notes Mutex[List[msg.Header]])
     with notes as mut l
@@ -176,9 +189,7 @@ fn charge_all(q Quotas, cs List[Charge], u Usage, notes Mutex[List[msg.Header]])
 @allow("expr.match.3") pub fn watch(mut r msg.Reply, ctype str, seen fn(Usage))
     match r.body
         msg.Body.Data(b) =>
-            mut m := meter(ctype)
-            m.feed(b)
-            u := m.finish()
+            u := usage_of(ctype, b)
             if u.found
                 seen(u)
         msg.Body.Stream(src) =>
@@ -220,11 +231,11 @@ fn watch_done(st ref Watched, dn fn(bool), seen fn(Usage), ok bool)
 
 @test fn spent_quotas_refuse_with_retry_after()
     q := new_quotas()
-    cs := [Charge(id: "a", limit: 100, per: 60000)]
-    if got := refuse(q, cs, 1000)
+    mut cs := [Charge(id: "a", limit: 100, per: 60000)]
+    if got := refuse(q, mut cs, 1000)
         assert_eq(got.status, 0)
     q.add("a", 60000, 1000, 100)
-    r := refuse(q, cs, 2000) else
+    r := refuse(q, mut cs, 2000) else
         assert(false)
         return
     assert_eq(r.status, 429)

@@ -153,6 +153,17 @@ pub struct Meter
     pub usage Usage
 
 ## A meter for a body of content type `ctype`.
+## The usage in a whole body of type `ctype`.
+pub fn usage_of(ctype str, b bytes) Usage
+    if framing_of(ctype) == Framing.Whole
+        if b.len() > WHOLE_LIMIT
+            return Usage()
+        text := b.to_str() else return Usage()
+        return of_text(text)
+    mut m := meter(ctype)
+    m.feed(b)
+    m.finish()
+
 pub fn meter(ctype str) Meter
     Meter(framing: framing_of(ctype), dec: sse.decoder(), buf: List[u8](), usage: Usage())
 

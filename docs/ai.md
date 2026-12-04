@@ -183,7 +183,7 @@ What is cached, and for whom:
   stored.
 - A streamed reply is copied as it passes and stored once complete; a hit
   replays it whole. Entries last `ttl` (one hour by default). A reply larger
-  than an eighth of `size` is not stored.
+  than 1/256 of `size` (256 KiB at the default size) is not stored.
 - Replies say `X-Cache: MISS`, `X-Cache: HIT` (with `Age`) or
   `X-Cache: HIT; similar`.
 

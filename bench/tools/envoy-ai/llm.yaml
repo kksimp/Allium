@@ -1,0 +1,65 @@
+# Row 16: Envoy AI Gateway run standalone (`aigw run`), routing OpenAI-schema requests for model "mock" to
+# the mock model. Gateway API resources, as the project's standalone examples write them.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: bench
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: bench
+  namespace: default
+spec:
+  gatewayClassName: bench
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+---
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: AIGatewayRoute
+metadata:
+  name: bench
+  namespace: default
+spec:
+  parentRefs:
+    - name: bench
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: mock
+      backendRefs:
+        - name: mock
+      timeouts:
+        request: 600s
+---
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: AIServiceBackend
+metadata:
+  name: mock
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: mock
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: mock
+  namespace: default
+spec:
+  endpoints:
+    - ip:
+        address: 127.0.0.1
+        port: 9100

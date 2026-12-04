@@ -10,6 +10,9 @@
 # server cores; wrk and h2load run on the load cores. Raw output goes to bench/results/DATE-LABEL/, then
 # bench/report/report.ail writes summary.md there (medians, spread, and which tool leads each row).
 #
+# Rows 16 to 18 put a mock model and tool server (tests/e2e/model.ail) behind each AI gateway and load it with
+# bench/aiload (streams and MCP calls) or wrk (row 17). No real model is ever called.
+#
 # Options: --runs N (5), --duration SECONDS (30), --warmup SECONDS (5), --label NAME (hostname), --out DIR.
 # Cores: SERVER_CPUS, UPSTREAM_CPUS and LOAD_CPUS (taskset lists such as 0-1) override the default split.
 # Needs Docker and Linux (WSL2 works); installs wrk and h2load with apt when they are missing.
@@ -19,7 +22,7 @@ root="$(cd "$here/.." && pwd)"
 # shellcheck source=versions.env
 . "$here/versions.env"
 
-ALL_ROWS="1 2 3 4 5 9 10 11"
+ALL_ROWS="1 2 3 4 5 9 10 11 16 17 18"
 rows="$ALL_ROWS"; only_tools=""; runs=5; duration=30; warmup=5; label="$(hostname -s 2>/dev/null || hostname)"; out=""
 die() { echo "bench: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -33,7 +36,7 @@ while [ $# -gt 0 ]; do
         --out) out="$2"; shift 2 ;;
         --quick) runs=1; duration=5; warmup=1; shift ;;
         --list) list=1; shift ;;
-        -h | --help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option $1 (bench/run.sh --help)" ;;
     esac
 done
@@ -50,11 +53,15 @@ row_tools() {
         9) echo "varnish nginx allium" ;;
         10) echo "nginx h2o caddy allium" ;;
         11) echo "haproxy envoy nginx allium" ;;
+        # `direct` is the mock model with no gateway: the baseline that rows 16 and 18 subtract.
+        16) echo "direct litellm envoy-ai kong allium" ;;
+        17) echo "litellm kong allium" ;;
+        18) echo "direct agentgateway allium" ;;
         *) die "row $1 is not in the harness yet (rows: $ALL_ROWS)" ;;
     esac
 }
 row_kind() {
-    case "$1" in 1 | 2) echo static ;; 3) echo proxy ;; 4 | 5) echo tls ;; 9) echo cache ;; 10) echo gzip ;; 11) echo balance ;; esac
+    case "$1" in 1 | 2) echo static ;; 3) echo proxy ;; 4 | 5) echo tls ;; 9) echo cache ;; 10) echo gzip ;; 11) echo balance ;; 16) echo llm ;; 17) echo tokens ;; 18) echo mcp ;; esac
 }
 row_title() {
     case "$1" in
@@ -66,6 +73,9 @@ row_title() {
         9) echo "Proxy cache hit, 1 KB object, 256 connections" ;;
         10) echo "On-the-fly gzip (level 6) of a 100 KB HTML file, 256 connections" ;;
         11) echo "Least-connections balancing across 8 upstreams, 256 connections" ;;
+        16) echo "LLM token streams, 1,000 concurrent streams of 64 tokens, 20 ms apart" ;;
+        17) echo "Token rate limiting per API key, 10,000 keys, 256 connections" ;;
+        18) echo "MCP gateway, tool calls in 256 sessions" ;;
     esac
 }
 if [ -n "${list:-}" ]; then
@@ -151,6 +161,7 @@ conf() { sed "s/@THREADS@/$threads/g; s/@MAXCONN@/$((nofile / 2))/g" "$here/tool
 
 # Open files per server: 200,000, or the most this host lets a container have.
 nofile="$(ulimit -Hn)"; { [ "$nofile" = unlimited ] || [ "$nofile" -gt 200000 ]; } && nofile=200000
+ulimit -n "$nofile" 2>/dev/null || true  # the load tools hold up to 1,000 connections
 
 drun() { # NAME CPUS ARGS...: a detached container on the host network
     local name="$1" cpus="$2"; shift 2
@@ -161,6 +172,26 @@ drun() { # NAME CPUS ARGS...: a detached container on the host network
 start_upstream() {
     drun upstream "$UPSTREAM_CPUS" -v "$here/tools/upstream/nginx.conf:/etc/nginx/nginx.conf:ro" "$UPSTREAM_IMAGE"
     wait_ready "http://127.0.0.1:9007/1k.bin" upstream
+}
+
+# Builds an AIL program of this checkout once, as tools/test.sh would: ail_bin NAME SOURCE prints .build/NAME.
+ail_bin() {
+    local bin="$root/.build/$1" ail
+    if [ ! -x "$bin" ]; then
+        ail="$("$root/tools/ail.sh" --path)" && mkdir -p "$root/.build" && (cd "$root" && "$ail" build "$2" -o ".build/$1") >&2 || return 1
+    fi
+    echo "$bin"
+}
+
+# The origin of the AI rows: the mock model and tool server, on the origin cores. Row 16 sends each token
+# 20 ms after the last, as a busy model would; the other rows answer at once.
+start_model() {
+    local bin delay=0
+    bin="$(ail_bin model tests/e2e/model.ail)" || { echo "bench: could not build the mock model" >&2; return 1; }
+    [ "$1" = llm ] && delay=20
+    docker run -d --name "$PREFIX-upstream" --network host --cpuset-cpus "$UPSTREAM_CPUS" --ulimit "nofile=$nofile:$nofile" \
+        -v "$bin:/model:ro" ubuntu:24.04 /model mock 0.0.0.0:9100 "$delay" 64 >/dev/null
+    wait_ready "http://127.0.0.1:9100/load" "the mock model"
 }
 
 # Starts TOOL for row KIND; returns 3 when the tool has no setup for that kind.
@@ -195,15 +226,36 @@ start_tool() {
         varnish:cache)
             drun server "$SERVER_CPUS" -v "$here/tools/varnish/default.vcl:/etc/varnish/default.vcl:ro" \
                 "$VARNISH_IMAGE" varnishd -F -n /tmp/varnishd -f /etc/varnish/default.vcl -a :8080 -s malloc,256m -p thread_pools="$threads" ;;
+        direct:llm | direct:mcp)
+            # No gateway: the load goes straight to the mock model (row_url), for the baseline.
+            drun server "$SERVER_CPUS" ubuntu:24.04 sleep infinity ;;
+        litellm:llm)
+            drun server "$SERVER_CPUS" -v "$here/tools/litellm/llm.yaml:/bench.yaml:ro" --entrypoint litellm "$LITELLM_IMAGE" \
+                --config /bench.yaml --host 127.0.0.1 --port 8080 --num_workers "$threads" ;;
+        litellm:tokens)
+            # LiteLLM keeps per-key limits in PostgreSQL; litellm_keys adds the 10,000 keys once it answers.
+            docker run -d --name "$PREFIX-db" --network host --cpuset-cpus "$UPSTREAM_CPUS" -e POSTGRES_PASSWORD=bench \
+                -e POSTGRES_DB=litellm "$POSTGRES_IMAGE" >/dev/null
+            drun server "$SERVER_CPUS" -v "$here/tools/litellm/tokens.yaml:/bench.yaml:ro" \
+                -e DATABASE_URL=postgresql://postgres:bench@127.0.0.1:5432/litellm -e LITELLM_MASTER_KEY=sk-bench-master \
+                --entrypoint litellm "$LITELLM_IMAGE" --config /bench.yaml --host 127.0.0.1 --port 8080 --num_workers "$threads" ;;
+        kong:llm)
+            kong_env; drun server "$SERVER_CPUS" -v "$here/tools/kong/llm.yaml:/kong.yaml:ro" "${KONG_ENV[@]}" "$KONG_IMAGE" ;;
+        kong:tokens)
+            # Kong counts tokens per consumer only with its Enterprise plugin (ai-rate-limiting-advanced), which
+            # needs a licence; the harness never asks for one.
+            [ -n "${KONG_LICENSE_DATA:-}" ] || { skip_reason="Kong's token limit is an Enterprise plugin; set KONG_LICENSE_DATA to include it"; return 3; }
+            kong_tokens_conf; kong_env
+            drun server "$SERVER_CPUS" -v "$work/conf/kong-tokens.yaml:/kong.yaml:ro" "${KONG_ENV[@]}" \
+                -e KONG_LICENSE_DATA "$KONG_ENTERPRISE_IMAGE" ;;
+        envoy-ai:llm)
+            drun server "$SERVER_CPUS" -v "$here/tools/envoy-ai/llm.yaml:/bench.yaml:ro" "$ENVOY_AI_IMAGE" run /bench.yaml ;;
+        agentgateway:mcp)
+            drun server "$SERVER_CPUS" -v "$here/tools/agentgateway/mcp.yaml:/bench.yaml:ro" "$AGENTGATEWAY_IMAGE" -f /bench.yaml ;;
         allium:*)
             # Allium joins a row once the milestone that builds its feature lands (v1 spec section 6).
-            local bin="$root/.build/allium" cf="$here/tools/allium/$kind.conf"
-            if [ ! -x "$bin" ]; then
-                # Build it once from this checkout, as tools/test.sh would.
-                local ail
-                ail="$("$root/tools/ail.sh" --path)" && mkdir -p "$root/.build" && (cd "$root" && "$ail" build . -o .build/allium) >&2 \
-                    || { skip_reason="could not build .build/allium"; return 3; }
-            fi
+            local bin cf="$here/tools/allium/$kind.conf"
+            bin="$(ail_bin allium .)" || { skip_reason="could not build .build/allium"; return 3; }
             [ -f "$cf" ] || { skip_reason="no Allium config for $kind rows yet"; return 3; }
             docker run -d --name "$PREFIX-server" --network host --cpuset-cpus "$SERVER_CPUS" --ulimit "nofile=$nofile:$nofile" \
                 -v "$work/www:/www:ro" -v "$work/tls:/tls:ro" -v "$bin:/allium:ro" -v "$cf:/allium.conf:ro" \
@@ -212,7 +264,31 @@ start_tool() {
     esac
 }
 
-stop_server() { docker rm -f "$PREFIX-server" >/dev/null 2>&1 || true; sleep 1; }
+stop_server() { docker rm -f "$PREFIX-server" "$PREFIX-db" >/dev/null 2>&1 || true; sleep 1; }
+
+# Kong in DB-less mode: one listener on the server cores, no access log, no admin API.
+kong_env() {
+    KONG_ENV=(-e KONG_DATABASE=off -e KONG_DECLARATIVE_CONFIG=/kong.yaml -e KONG_PROXY_ACCESS_LOG=off -e KONG_ADMIN_LISTEN=off
+        -e "KONG_NGINX_WORKER_PROCESSES=$threads" -e "KONG_NGINX_MAIN_WORKER_RLIMIT_NOFILE=$nofile"
+        -e "KONG_PROXY_LISTEN=0.0.0.0:8080 reuseport backlog=65535")
+}
+
+# Row 17 for Kong: the row's 10,000 keys as consumers, each with a token limit no key reaches.
+kong_tokens_conf() {
+    local f="$work/conf/kong-tokens.yaml" i
+    [ -s "$f" ] && return 0
+    { cat "$here/tools/kong/tokens.yaml"; echo "consumers:"
+      for i in $(seq 0 9999); do printf '  - username: k%d\n    keyauth_credentials:\n      - key: "Bearer sk-bench-%d"\n' "$i" "$i"; done
+    } > "$f"
+}
+
+# Row 17 for LiteLLM: the 10,000 keys, each with a token limit no key reaches.
+litellm_keys() {
+    seq 0 9999 | xargs -P 16 -I{} curl -sf -o /dev/null -X POST http://127.0.0.1:8080/key/generate \
+        -H 'Authorization: Bearer sk-bench-master' -H 'Content-Type: application/json' \
+        -d '{"key": "sk-bench-{}", "tpm_limit": 1000000000, "models": ["mock"]}' \
+        || echo "bench: LiteLLM refused some of the row's keys; their requests will fail and count as errors" >&2
+}
 
 wait_ready() { # URL NAME: wait up to 30 s for a 200
     local i code
@@ -232,8 +308,53 @@ row_url() {
         2) echo "http://127.0.0.1:8080/100m.bin" ;;
         4 | 5) echo "https://127.0.0.1:8443/1k.bin" ;;
         10) echo "http://127.0.0.1:8080/page.html" ;;
+        16 | 17) echo "http://127.0.0.1:8080/v1/chat/completions" ;;
+        18) echo "http://127.0.0.1:8080/mcp" ;;
         *) echo "http://127.0.0.1:8080/1k.bin" ;;
     esac
+}
+
+# The row's URL for TOOL: the baseline (`direct`) skips the gateway and asks the mock model itself.
+tool_url() {
+    if [ "$2" = direct ]; then echo "${3/:8080/:9100}"; else echo "$3"; fi
+}
+
+# The AI rows' readiness check, which is also their response check: a whole chat reply (rows 16 and 17), a
+# streamed one whose events arrive (16), or an MCP `initialize` (18). Waits up to 60 s for the first; prints
+# why the reply is not the row's.
+AI_CHAT='{"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}'
+AI_STREAM='{"model":"mock","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}'
+AI_INIT='{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}'
+ai_post() { # URL BODY: the status code; the body goes to $work/body.tmp and the head to $work/headers.tmp
+    curl -s -m 10 -o "$work/body.tmp" -D "$work/headers.tmp" -w '%{http_code}' -X POST "$1" -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' -H 'Authorization: Bearer sk-bench-0' -d "$2" 2>/dev/null || true
+}
+ai_ready() { # ROW URL
+    local body="$AI_CHAT" i code=""
+    [ "$1" = 18 ] && body="$AI_INIT"
+    for i in $(seq 1 120); do
+        code="$(ai_post "$2" "$body")"
+        [ "$code" = 200 ] && return 0
+        sleep 0.5
+    done
+    echo "bench: no 200 from $2 (last: $code)" >&2
+    docker logs --tail 20 "$PREFIX-server" 2>&1 | sed 's/^/    /' >&2 || true
+    return 1
+}
+ai_check() { # ROW URL
+    case "$1" in
+        16) [ "$(ai_post "$2" "$AI_STREAM")" = 200 ] && grep -q '^data: ' "$work/body.tmp" || echo "the streamed reply has no events" ;;
+        17) [ "$(ai_post "$2" "$AI_CHAT")" = 200 ] && grep -q '"choices"' "$work/body.tmp" || echo "no chat reply" ;;
+        18) [ "$(ai_post "$2" "$AI_INIT")" = 200 ] && grep -q '"result"' "$work/body.tmp" || echo "no MCP initialize result" ;;
+    esac
+    tr -d '\r' < "$work/headers.tmp" > "$work/headers.ok" 2>/dev/null; mv "$work/headers.ok" "$work/headers.tmp" 2>/dev/null || true
+}
+
+tool_ready() { # ROW KIND URL TOOL
+    case "$2" in llm | tokens | mcp) ai_ready "$1" "$3" ;; *) wait_ready "$3" "$4" ;; esac
+}
+tool_check() { # ROW KIND URL
+    case "$2" in llm | tokens | mcp) ai_check "$1" "$3" ;; *) check_response "$1" "$3" ;; esac
 }
 
 # Checks the response is the one the row means (status, size, encoding, cache); prints why not.
@@ -250,11 +371,10 @@ check_response() {
     esac
 }
 
-# Runs the row's load for SECONDS, writing the tool's output to FILE.
+# Runs the row's load on URL for SECONDS, writing the tool's output to FILE.
 load() {
-    local row="$1" secs="$2" file="$3" url cpus n
-    url="$(row_url "$row")"
-    case "$(row_kind "$row")" in proxy | balance | cache) cpus="$LOAD_CPUS_PROXY" ;; *) cpus="$LOAD_CPUS_DIRECT" ;; esac
+    local row="$1" secs="$2" file="$3" url="$4" cpus n
+    case "$(row_kind "$row")" in proxy | balance | cache | llm | tokens | mcp) cpus="$LOAD_CPUS_PROXY" ;; *) cpus="$LOAD_CPUS_DIRECT" ;; esac
     n="$(cpu_count "$cpus")"
     case "$row" in
         2) taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
@@ -265,11 +385,18 @@ load() {
             awk '{ print $3 }' "$work/h2load.log" | sort -n | awk '{ v[NR] = $1 } END { if (NR) { i = int(NR * 0.99); if (i < 1) i = 1; printf "p99_us: %d\n", v[i] } }' >> "$file"
             rm -f "$work/h2load.log" ;;
         10) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
+        16) taskset -c "$cpus" "$aiload" stream "$url" 1000 "$secs" 64 > "$file" 2>&1 ;;
+        17) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -s "$here/tools/wrk/keys.lua" "$url" > "$file" 2>&1 ;;
+        18) taskset -c "$cpus" "$aiload" mcp "$url" 256 "$secs" > "$file" 2>&1 ;;
         *) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
     esac
 }
 
 # ---------------------------------------------------------------- run
+aiload=""
+if [[ " $rows " == *" 16 "* || " $rows " == *" 18 "* ]]; then
+    aiload="$(ail_bin aiload bench/aiload/aiload.ail)" || die "could not build bench/aiload"
+fi
 day="$(date -u +%F)"
 out="${out:-$here/results/$day-$label}"
 mkdir -p "$out"
@@ -297,12 +424,14 @@ for row in $rows; do
     mkdir -p "$out/row$row"
     row_title "$row" > "$out/row$row/title.txt"
     case "$kind" in
-        proxy | balance | cache)
-            if ! start_upstream; then
-                echo "   row $row: the origin did not start; row skipped" >&2
-                docker rm -f "$PREFIX-upstream" >/dev/null 2>&1 || true; continue
-            fi ;;
+        proxy | balance | cache) origin=start_upstream ;;
+        llm | tokens | mcp) origin="start_model $kind" ;;
+        *) origin="" ;;
     esac
+    if [ -n "$origin" ] && ! $origin; then
+        echo "   row $row: the origin did not start; row skipped" >&2
+        docker rm -f "$PREFIX-upstream" >/dev/null 2>&1 || true; continue
+    fi
     for tool in $(row_tools "$row"); do
         [ -z "$only_tools" ] || [[ " $only_tools " == *" $tool "* ]] || continue
         dir="$out/row$row/$tool"
@@ -312,18 +441,20 @@ for row in $rows; do
             echo "skipped: ${skip_reason:-could not start}" > "$dir/status.txt"; echo "   $tool: skipped (${skip_reason:-could not start})" >&2
             stop_server; continue
         fi
-        if ! wait_ready "$url" "$tool"; then
+        turl="$(tool_url "$row" "$tool" "$url")"
+        if ! tool_ready "$row" "$kind" "$turl" "$tool"; then
             echo "failed: did not start (see log.txt)" > "$dir/status.txt"
             docker logs "$PREFIX-server" > "$dir/log.txt" 2>&1 || true
             stop_server; continue
         fi
-        why="$(check_response "$row" "$url")"; mv "$work/headers.tmp" "$dir/headers.txt" 2>/dev/null || true
+        if [ "$tool:$kind" = litellm:tokens ]; then litellm_keys; fi
+        why="$(tool_check "$row" "$kind" "$turl")"; mv "$work/headers.tmp" "$dir/headers.txt" 2>/dev/null || true
         if [ -n "$why" ]; then
             echo "invalid: $why" > "$dir/status.txt"; echo "   $tool: invalid ($why)" >&2
             stop_server; continue
         fi
-        load "$row" "$warmup" /dev/null
-        for i in $(seq 1 "$runs"); do load "$row" "$duration" "$dir/run$i.txt"; done
+        load "$row" "$warmup" /dev/null "$turl"
+        for i in $(seq 1 "$runs"); do load "$row" "$duration" "$dir/run$i.txt" "$turl"; done
         echo "ok" > "$dir/status.txt"
         docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect --format '{{.Config.Image}}' "$PREFIX-server")" > "$dir/image.txt" 2>/dev/null || true
         echo "   $tool: done" >&2

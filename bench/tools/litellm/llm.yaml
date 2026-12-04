@@ -1,0 +1,11 @@
+# Row 16: LiteLLM in front of the mock model, as an OpenAI-compatible provider. No keys, no database.
+model_list:
+  - model_name: mock
+    litellm_params:
+      model: openai/mock
+      api_base: http://127.0.0.1:9100/v1
+      api_key: sk-mock
+litellm_settings:
+  drop_params: true
+general_settings:
+  disable_spend_logs: true

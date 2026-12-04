@@ -21,30 +21,41 @@ use route
 use std.net.sse
 
 ## Which server each session lives on, by session id.
+## In shards, since reading or changing a `Mutex[Map]` copies the whole map
+## today (kksimp/ail#2275).
 pub struct Sessions
-    map Mutex[Map[str, str]]
+    shards List[Mutex[Map[str, str]]]
+
+SESSION_SHARDS := 64
 
 pub fn new_sessions() Sessions
-    Sessions(map: Mutex(Map[str, str]()))
+    Sessions(shards: [Mutex(Map[str, str]()) for _ in 0..SESSION_SHARDS])
 
-## Sessions remembered at most; past this the oldest half is forgotten
-## (an MCP session is long-lived, but its id must not grow memory forever).
+## Sessions remembered at most; past this a full shard forgets its older
+## half (an MCP session is long-lived, but its id must not grow memory
+## forever).
 SESSIONS_MAX := 100000
 
+fn Sessions.shard(self, id str) Mutex[Map[str, str]]
+    mut h := 2166136261
+    for c in id.to_bytes()
+        h = ((h ^ c.to_int()) * 16777619) % 4294967296
+    self.shards[h % SESSION_SHARDS]
+
 fn Sessions.get(self, id str) str?
-    m := self.map.get()
+    m := self.shard(id).get()
     m.get(id)
 
 fn Sessions.put(self, id str, backend str)
-    with self.map as mut m
-        if m.len() >= SESSIONS_MAX
+    with self.shard(id) as mut m
+        if m.len() >= SESSIONS_MAX / SESSION_SHARDS
             ks := m.keys()
             for k in ks.slice(0, ks.len() / 2)
                 m.remove(k)
         m[id] = backend
 
 fn Sessions.drop(self, id str)
-    with self.map as mut m
+    with self.shard(id) as mut m
         m.remove(id)
 
 ## A tool's name against `allow_tools` and `deny_tools`: a name or a prefix

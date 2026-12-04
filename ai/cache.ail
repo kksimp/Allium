@@ -35,7 +35,10 @@ struct Sim
     vec List[float]
     expires int
 
-CACHE_SHARDS := 16
+## Many small shards: reading or changing a `Mutex[Map]` copies the whole
+## map today (kksimp/ail#2275). Each shard gets an equal share of `size`,
+## which also bounds the largest reply kept (1 MiB at the default 64 MiB).
+CACHE_SHARDS := 64
 
 ## 64 MiB unless a cache block sets `size`.
 pub DEFAULT_SIZE := 67108864
@@ -45,8 +48,6 @@ pub DEFAULT_TTL := 3600000
 pub DEFAULT_THRESHOLD := 0.95
 ## A request body larger than this is not looked up.
 BODY_MAX := 1048576
-## A reply larger than this share of the budget is not stored.
-ENTRY_SHARE := 8
 
 pub fn new_cache() Cache
     Cache(
@@ -190,7 +191,7 @@ pub fn Cache.lookup(self, rule Rule, req msg.Request, v route.Vars, site str) Lo
     if cc := r.header("cache-control")
         if msg.token_in(cc, "no-store") or msg.token_in(cc, "private")
             return
-    cap := self.limit.load() / ENTRY_SHARE
+    cap := self.limit.load() / CACHE_SHARDS
     hs := [h for h in r.headers if keep_header(h.name)]
     match r.body
         msg.Body.Data(b) =>
