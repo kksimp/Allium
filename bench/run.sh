@@ -198,7 +198,12 @@ start_tool() {
         allium:*)
             # Allium joins a row once the milestone that builds its feature lands (v1 spec section 6).
             local bin="$root/.build/allium" cf="$here/tools/allium/$kind.conf"
-            [ -x "$bin" ] || { skip_reason="no .build/allium (run tools/test.sh first)"; return 3; }
+            if [ ! -x "$bin" ]; then
+                # Build it once from this checkout, as tools/test.sh would.
+                local ail
+                ail="$("$root/tools/ail.sh" --path)" && mkdir -p "$root/.build" && (cd "$root" && "$ail" build . -o .build/allium) >&2 \
+                    || { skip_reason="could not build .build/allium"; return 3; }
+            fi
             [ -f "$cf" ] || { skip_reason="no Allium config for $kind rows yet"; return 3; }
             docker run -d --name "$PREFIX-server" --network host --cpuset-cpus "$SERVER_CPUS" --ulimit "nofile=$nofile:$nofile" \
                 -v "$work/www:/www:ro" -v "$work/tls:/tls:ro" -v "$bin:/allium:ro" -v "$cf:/allium.conf:ro" \
