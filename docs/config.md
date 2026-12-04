@@ -238,6 +238,7 @@ header_up X-Real-IP {remote_ip}
 | `{scheme}`, `{method}`, `{protocol}` | `http` or `https`; the method; `HTTP/1.1`, `HTTP/2` or `HTTP/3` |
 | `{remote_ip}`, `{remote_port}`, `{remote_user}` | the client's address, port and authenticated user |
 | `{server_port}` | the port the request arrived on |
+| `{tls_client_name}` | the common name of the client's certificate, on a port with `client_ca` |
 | `{forwarded_for}` | the client's `X-Forwarded-For` with its address added |
 | `{request_id}` | a unique ID for the request |
 | `{header.NAME}`, `{cookie.NAME}`, `{arg.NAME}` | a request header, cookie or query parameter |

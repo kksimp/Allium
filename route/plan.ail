@@ -21,6 +21,13 @@ pub struct Port
     pub wild List[Wild] = []
     ## The site for hosts no other site names, or -1.
     pub any int = -1
+    ## The client certificate authority file every site on this TLS port
+    ## asks for (`client_ca`), or "", and whether a certificate is optional.
+    ## A TLS listener asks every client the same, so the sites of one port
+    ## must agree.
+    pub client_ca str = ""
+    pub client_optional bool = false
+    seen_ca bool = false
     ## The certificates of the TLS sites on this port.
     pub certs List[Cert] = []
 
@@ -88,6 +95,7 @@ pub fn build_plan(c config.Config) Plan ! str
                 p.ports[pi].exact[a.host] = si
             if a.https
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
+                _ := p.ports[pi].set_client_ca(tls_set)?
             if a.redirect_http
                 ri := p.port_index(80, false)?
                 if a.host != "" and not p.ports[ri].exact.contains(a.host)
@@ -122,6 +130,22 @@ fn Port.add_cert(mut self, host str, c Cert)
     mut nc := c
     nc.names = [host]
     self.certs.push(nc)
+
+## Records the `client_ca` of a site on this port; every site of the port
+## must ask the same.
+fn Port.set_client_ca(mut self, t config.Setting?) bool ! str
+    mut ca := ""
+    mut optional := false
+    if tt := t
+        if st := config.find(tt.children, "client_ca")
+            ca = st.text("path", "")
+            optional = st.has("optional")
+    if self.seen_ca and (ca != self.client_ca or optional != self.client_optional)
+        return "the sites on port {self.port} ask for client certificates differently; client_ca applies to the whole port"
+    self.client_ca = ca
+    self.client_optional = optional
+    self.seen_ca = true
+    true
 
 ## The certificate source a site's `tls` setting names.
 fn cert_of(t config.Setting?) Cert

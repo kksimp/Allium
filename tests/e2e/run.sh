@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -43,6 +43,15 @@ head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost,DNS:other.test 2>/dev/null
+
+# A client CA and one client certificate it signed, for client_ca.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -subj /CN=test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/client.key" -out "$work/client.csr" -subj /CN=tester 2>/dev/null
+printf 'extendedKeyUsage=clientAuth\n' > "$work/client.ext"
+openssl x509 -req -in "$work/client.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
+    -out "$work/client.pem" -days 2 -extfile "$work/client.ext" 2>/dev/null
 
 cat > "$work/allium.conf" <<CONF
 global
@@ -130,6 +139,13 @@ chain tiny_limit
     /nows
         proxy -> 127.0.0.1:$b1
             websocket off
+
+localhost:$mtls
+    tls
+        cert $work/cert.pem
+        key $work/key.pem
+        client_ca $work/ca.pem
+    respond 200 "hi {tls_client_name}"
 
 :$php
     root $work/php
@@ -345,6 +361,13 @@ expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
 expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
+
+# Client certificates (client_ca).
+M="https://localhost:$mtls/"
+expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$work/client.pem" --key "$work/client.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "hi tester"
+expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
+expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"

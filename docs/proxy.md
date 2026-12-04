@@ -222,7 +222,9 @@ Lines the server writes to its error stream go to Allium's standard error.
 
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `tls_verify`,
+`allium run` refuses these with the line that uses them: `tls_verify` (it
+waits on TLS client options in AIL,
+[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)),
 `proxy_protocol`, and backends with a scheme other than `http` or `https`
 (`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
 reached over TCP; Unix sockets wait on the AIL standard library

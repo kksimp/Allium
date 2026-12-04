@@ -103,6 +103,7 @@ pub BUILT := {
     "allow_tools",
     "deny_tools",
     "dns",
+    "client_ca",
     "bind",
     "fastcgi",
     "param",
@@ -344,6 +345,11 @@ fn reload(path str, sh Shared, started route.Plan)
     if want != have
         io.eprint("allium: reload refused: the listening ports changed; restart Allium to change them")
         return
+    want_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in plan.ports].sorted()
+    have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
+    if want_ca != have_ca
+        io.eprint("allium: reload refused: client_ca changed; restart Allium to change it")
+        return
     old := sh.live.get()
     mut nl := live_of(c, plan)
     nl.pool = proxy.Pool(
@@ -382,6 +388,11 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
     if wants_tls12(c)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
+    if port.client_ca != ""
+        roots := fs.read_text(port.client_ca) else err
+            return "can't read the client CA {port.client_ca}: {err.kind}"
+        l.verify_clients(roots, not port.client_optional) else err
+            return "port {port.port}: client_ca {port.client_ca}: {err}"
     l
 
 ## Whether TLS port `port` has only automatic certificates and none of
@@ -493,6 +504,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     rd.read_ms = live.header_ms
     peer := conn.peer()
     tls_ver := conn.tls_version()
+    client := if tls_ver == "" then "" else conn.client_name()
     while not sh.stopping.load()
         got := rd.next_head(live.limits) else err
             refuse(conn, err, sh, live, peer, index)
@@ -516,6 +528,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.tls = port.tls
         req.port = port.port
         req.tls_version = tls_ver
+        req.client_name = client
         req.start_ns = time.mono_ns()
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
@@ -607,10 +620,18 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
 fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     peer := conn.peer()
     tls_ver := conn.tls_version()
-    http2.serve_streams_after(conn, early, |s| h2_stream(s, index, sh, peer, tls_ver)) else err
+    client := if tls_ver == "" then "" else conn.client_name()
+    http2.serve_streams_after(conn, early, |s| h2_stream(
+        s,
+        index,
+        sh,
+        peer,
+        tls_ver,
+        client,
+    )) else err
         return
 
-fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
+fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str)
     live := sh.live.get()
     port := live.plan.ports[index]
     ctx := Ctx(
@@ -657,6 +678,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
         tls: port.tls,
         port: port.port,
         tls_version: tls_ver,
+        client_name: client,
         start_ns: time.mono_ns(),
     )
     t := target_of(ctx, req)

@@ -35,6 +35,9 @@ pub struct Request
     pub port int = 0
     ## The TLS version (`1.3`, `1.2`) or "".
     pub tls_version str = ""
+    ## The common name of the client certificate, when the port asks for
+    ## one (`client_ca`) and the client sent one.
+    pub client_name str = ""
     ## When the request's head was complete, from `time.mono_ns()`.
     pub start_ns int = 0
     ## The user `auth` let in, or "".
