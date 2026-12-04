@@ -12,6 +12,8 @@ pub error struct QuicError "{self.reason} (QUIC error {self.code})"
 pub FRAME_ENCODING_ERROR := 7
 pub PROTOCOL_VIOLATION := 10
 pub TRANSPORT_PARAMETER_ERROR := 8
+pub FLOW_CONTROL_ERROR := 3
+pub FINAL_SIZE_ERROR := 6
 
 ## The largest value a variable-length integer holds (2^62 - 1).
 pub VARINT_MAX := 4611686018427387903

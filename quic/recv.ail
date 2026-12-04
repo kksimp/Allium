@@ -1,0 +1,183 @@
+## The receiving side of QUIC that needs no keys: the packet numbers seen,
+## for ACK frames (RFC 9000 13.2), and stream data put back in order
+## (RFC 9000 2.2), within flow-control limits (section 4).
+
+## The packet numbers received in one number space, as ranges from the
+## highest down, merged as they arrive.
+pub struct Received
+    pub ranges List[AckRange] = []
+    ## Whether something received since the last ACK sent needs one.
+    pub ack_due bool = false
+
+## The most ranges an ACK frame carries; older ones are dropped.
+pub ACK_RANGES_MAX := 32
+
+## Records packet number `pn`; false when it was seen before (a duplicate,
+## to be dropped).
+pub fn Received.add(mut self, pn int) bool
+    mut i := 0
+    while i < self.ranges.len()
+        r := self.ranges[i]
+        if pn >= r.lo and pn <= r.hi
+            return false
+        if pn == r.hi + 1
+            self.ranges[i] = AckRange(lo: r.lo, hi: pn)
+            # It may now meet the range above.
+            if i > 0 and self.ranges[i - 1].lo == pn + 1
+                self.ranges[i - 1] = AckRange(lo: r.lo, hi: self.ranges[i - 1].hi)
+                self.ranges.remove_at(i)
+            self.ack_due = true
+            return true
+        if pn == r.lo - 1
+            self.ranges[i] = AckRange(lo: pn, hi: r.hi)
+            if i + 1 < self.ranges.len() and self.ranges[i + 1].hi == pn - 1
+                self.ranges[i] = AckRange(lo: self.ranges[i + 1].lo, hi: r.hi)
+                self.ranges.remove_at(i + 1)
+            self.ack_due = true
+            return true
+        if pn > r.hi
+            break
+        i += 1
+    self.ranges.insert(i, AckRange(lo: pn, hi: pn))
+    while self.ranges.len() > ACK_RANGES_MAX
+        self.ranges.remove_at(self.ranges.len() - 1)
+    self.ack_due = true
+    true
+
+## The largest packet number received, or -1.
+pub fn Received.largest(self) int
+    if self.ranges.len() == 0 then -1 else self.ranges[0].hi
+
+## The ACK frame for what has been received, `delay` in the ack delay's
+## units; none before anything arrived.
+pub fn Received.ack(mut self, delay int) Frame?
+    if self.ranges.len() == 0
+        return none
+    self.ack_due = false
+    Frame.Ack(ranges: self.ranges, delay: delay, ecn: false, ect0: 0, ect1: 0, ce: 0)
+
+## Stream (or CRYPTO) data arriving at any offset, given back in order.
+pub struct Reassembly
+    ## Bytes before this offset have been delivered.
+    pub delivered int = 0
+    ## Pieces past `delivered`, by offset, not overlapping.
+    pieces List[(int, bytes)] = []
+    ## The stream's final size once a FIN or RESET_STREAM gave it, else -1.
+    pub final_size int = -1
+    ## The highest offset the peer may send to (flow control).
+    pub limit int
+
+pub fn reassembly(limit int) Reassembly
+    Reassembly(limit: limit)
+
+## Adds `data` at `offset` (with `fin` when it ends the stream), and gives
+## the bytes that are now in order. Data past the flow-control limit is a
+## FLOW_CONTROL_ERROR; a changed final size is a FINAL_SIZE_ERROR.
+pub fn Reassembly.add(mut self, offset int, data bytes, fin bool) bytes ! QuicError
+    end := offset + data.len()
+    if end > self.limit
+        return QuicError(code: FLOW_CONTROL_ERROR, reason: "data past the flow-control limit")
+    if self.final_size >= 0 and (end > self.final_size or (fin and end != self.final_size))
+        return QuicError(code: FINAL_SIZE_ERROR, reason: "data past the final size")
+    if fin
+        if self.highest() > end
+            return QuicError(
+                code: FINAL_SIZE_ERROR,
+                reason: "a final size below data already received",
+            )
+        self.final_size = end
+    # Keep only the part past what was delivered.
+    if end > self.delivered and data.len() > 0
+        start := if offset < self.delivered then self.delivered else offset
+        self.insert(start, data[start - offset..data.len()])
+    mut out := List[u8]()
+    while self.pieces.len() > 0 and self.pieces[0].0 <= self.delivered
+        p := self.pieces[0]
+        self.pieces.remove_at(0)
+        pend := p.0 + p.1.len()
+        if pend > self.delivered
+            out.push_bytes(p.1[self.delivered - p.0..p.1.len()])
+            self.delivered = pend
+    bytes.from_list(out)
+
+## Whether every byte up to the final size has been delivered.
+pub fn Reassembly.done(self) bool
+    self.final_size >= 0 and self.delivered == self.final_size
+
+## The bytes buffered and not yet delivered.
+pub fn Reassembly.buffered(self) int
+    mut n := 0
+    for p in self.pieces
+        n += p.1.len()
+    n
+
+fn Reassembly.highest(self) int
+    mut h := self.delivered
+    for p in self.pieces
+        if p.0 + p.1.len() > h
+            h = p.0 + p.1.len()
+    h
+
+## Puts `data` at `offset` among the pieces, dropping what other pieces
+## already hold.
+fn Reassembly.insert(mut self, offset int, data bytes)
+    mut at := offset
+    mut rest := data
+    mut i := 0
+    while rest.len() > 0 and i <= self.pieces.len()
+        if i == self.pieces.len()
+            self.pieces.push((at, rest))
+            return
+        p := self.pieces[i]
+        pend := p.0 + p.1.len()
+        if at + rest.len() <= p.0
+            self.pieces.insert(i, (at, rest))
+            return
+        if at < p.0
+            self.pieces.insert(i, (at, rest[0..p.0 - at]))
+            i += 1
+        # Skip what piece i already has.
+        if at + rest.len() <= pend
+            return
+        if pend > at
+            rest = rest[pend - at..rest.len()]
+            at = pend
+        i += 1
+
+@test fn ack_ranges_merge()
+    mut r := Received()
+    for pn in [0, 1, 2, 5, 7, 6, 3, 4]
+        assert(r.add(pn))
+    assert(not r.add(6))
+    assert_eq(r.ranges.len(), 1)
+    assert((r.ranges[0].lo, r.ranges[0].hi) == (0, 7))
+    assert(r.add(10))
+    assert_eq(r.largest(), 10)
+    f := r.ack(0) else unreachable("no ack")
+    got := parse_frames(frames_bytes([f])) else err
+        unreachable("{err}")
+    assert_eq(frames_bytes(got), frames_bytes([f]))
+
+@test fn reassembly_in_order()
+    mut s := reassembly(100)
+    assert_eq(s.add(5, b"fgh", false) else b"x", b"")
+    assert_eq(s.add(0, b"abc", false) else b"x", b"abc")
+    assert_eq(s.add(2, b"cde", false) else b"x", b"defgh")
+    assert_eq(s.add(8, b"ij", true) else b"x", b"ij")
+    assert(s.done())
+    assert_eq(s.buffered(), 0)
+
+@test fn reassembly_limits()
+    mut s := reassembly(10)
+    got := s.add(8, b"abc", false) else err
+        assert_eq(err.code, FLOW_CONTROL_ERROR)
+        return
+    unreachable("accepted data past the limit ({got.len()})")
+
+@test fn reassembly_final_size()
+    mut s := reassembly(100)
+    _ := s.add(0, b"abcd", true) else unreachable("fin")
+    got := s.add(4, b"e", false) else err
+        assert_eq(err.code, FINAL_SIZE_ERROR)
+        return
+    unreachable("accepted data past the final size ({got.len()})")

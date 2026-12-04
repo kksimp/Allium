@@ -1,0 +1,238 @@
+## QUIC loss detection and congestion control (RFC 9002), for one number
+## space: the round-trip estimate (section 5), packets declared lost by
+## packet and time thresholds (6.1), the probe timeout (6.2), and NewReno
+## congestion control (7). Times are microseconds.
+
+## Packets this far below the largest acknowledged are lost (kPacketThreshold).
+pub PACKET_THRESHOLD := 3
+## The initial round-trip time before any sample (kInitialRtt, 333 ms).
+pub INITIAL_RTT_US := 333000
+## The timer granularity (kGranularity, 1 ms).
+pub GRANULARITY_US := 1000
+## The largest datagram Allium sends, before path MTU discovery.
+pub MAX_DATAGRAM := 1200
+
+## One packet sent and not yet acknowledged or lost.
+pub struct Sent
+    pub pn int
+    pub at_us int
+    pub size int
+    ## Whether it needs an acknowledgement (anything but ACK and PADDING).
+    pub ack_eliciting bool
+    ## What it carried, to send again if it is lost.
+    pub frames List[Frame] = []
+
+## The round-trip estimate (RFC 9002 5).
+pub struct Rtt
+    pub latest int = 0
+    pub min int = 0
+    ## kInitialRtt, and half of it.
+    pub smoothed int = 333000
+    pub var int = 166500
+    pub sampled bool = false
+
+## Takes a sample: `latest` from the send to the acknowledgement, less the
+## peer's `ack_delay` (bounded by `max_ack_delay` once the handshake is
+## confirmed).
+pub fn Rtt.sample(mut self, latest int, ack_delay int, max_ack_delay int, confirmed bool)
+    self.latest = latest
+    if not self.sampled
+        self.sampled = true
+        self.min = latest
+        self.smoothed = latest
+        self.var = latest / 2
+        return
+    if latest < self.min
+        self.min = latest
+    mut delay := ack_delay
+    if confirmed and delay > max_ack_delay
+        delay = max_ack_delay
+    adjusted := if latest >= self.min + delay then latest - delay else latest
+    diff := if self.smoothed > adjusted then self.smoothed - adjusted else adjusted - self.smoothed
+    self.var = (3 * self.var + diff) / 4
+    self.smoothed = (7 * self.smoothed + adjusted) / 8
+
+## The probe timeout's period (RFC 9002 6.2.1), before back-off.
+pub fn Rtt.pto(self, max_ack_delay int) int
+    v := if 4 * self.var > GRANULARITY_US then 4 * self.var else GRANULARITY_US
+    self.smoothed + v + max_ack_delay
+
+## The sending side of one number space with NewReno.
+pub struct Recovery
+    pub sent List[Sent] = []
+    pub largest_acked int = -1
+    pub rtt Rtt
+    pub in_flight int = 0
+    ## The initial window: ten datagrams (RFC 9002 7.2).
+    pub cwnd int = 12000
+    pub ssthresh int = 4611686018427387903
+    ## When the current recovery period started (a lost packet sent after
+    ## it starts a new one), or -1.
+    pub recovery_start int = -1
+    pub pto_count int = 0
+
+## A number space's recovery state before anything was sent.
+pub fn recovery() Recovery
+    Recovery(rtt: Rtt())
+
+## What an acknowledgement did: the packets it newly acknowledged and those
+## it showed to be lost.
+pub struct AckResult
+    pub acked List[Sent]
+    pub lost List[Sent]
+
+## Records a packet just sent.
+pub fn Recovery.on_sent(mut self, p Sent)
+    self.sent.push(p)
+    if p.ack_eliciting
+        self.in_flight += p.size
+
+## Whether the congestion window has room for `size` more bytes.
+pub fn Recovery.can_send(self, size int) bool
+    self.in_flight + size <= self.cwnd
+
+## Handles an ACK frame's `ranges` received at `now`, with the peer's
+## `ack_delay` in microseconds.
+pub fn Recovery.on_ack(
+    mut self,
+    ranges List[AckRange],
+    ack_delay int,
+    max_ack_delay int,
+    confirmed bool,
+    now int,
+) AckResult
+    mut acked := List[Sent]()
+    mut keep := List[Sent]()
+    for p in self.sent
+        if in_ranges(p.pn, ranges)
+            acked.push(p)
+        else
+            keep.push(p)
+    self.sent = keep
+    if acked.len() == 0
+        return AckResult(acked: [], lost: [])
+    largest := ranges[0].hi
+    if largest > self.largest_acked
+        self.largest_acked = largest
+    # An RTT sample when the largest acknowledged is newly acknowledged and
+    # something in the ACK elicited it (RFC 9002 5.1).
+    for p in acked
+        if p.pn == largest and acked.any(|x| x.ack_eliciting)
+            self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
+    for p in acked
+        if p.ack_eliciting
+            self.in_flight -= p.size
+            self.on_acked_cc(p)
+    lost := self.detect_lost(now)
+    self.pto_count = 0
+    AckResult(acked: acked, lost: lost)
+
+## Removes and gives the packets lost by the packet or time threshold
+## (RFC 9002 6.1), and reacts to the loss.
+pub fn Recovery.detect_lost(mut self, now int) List[Sent]
+    if self.largest_acked < 0
+        return []
+    base := if self.rtt.latest > self.rtt.smoothed then self.rtt.latest else self.rtt.smoothed
+    delay := (9 * base) / 8
+    wait := if delay > GRANULARITY_US then delay else GRANULARITY_US
+    mut lost := List[Sent]()
+    mut keep := List[Sent]()
+    for p in self.sent
+        if p.pn > self.largest_acked
+            keep.push(p)
+        elif p.pn <= self.largest_acked - PACKET_THRESHOLD or p.at_us <= now - wait
+            lost.push(p)
+        else
+            keep.push(p)
+    self.sent = keep
+    if lost.len() > 0
+        mut newest := 0
+        for p in lost
+            if p.ack_eliciting
+                self.in_flight -= p.size
+            if p.at_us > newest
+                newest = p.at_us
+        self.on_congestion(newest, now)
+    lost
+
+## When the loss timer next fires, or -1: the earliest time a packet
+## below the largest acknowledged becomes lost by the time threshold.
+pub fn Recovery.loss_time(self) int
+    if self.largest_acked < 0
+        return -1
+    base := if self.rtt.latest > self.rtt.smoothed then self.rtt.latest else self.rtt.smoothed
+    delay := (9 * base) / 8
+    wait := if delay > GRANULARITY_US then delay else GRANULARITY_US
+    mut t := -1
+    for p in self.sent
+        if p.pn <= self.largest_acked and (t < 0 or p.at_us + wait < t)
+            t = p.at_us + wait
+    t
+
+## When the probe timeout fires, or -1 with nothing ack-eliciting in
+## flight: the last ack-eliciting send plus the PTO period, doubled for
+## each timeout in a row (RFC 9002 6.2.1).
+pub fn Recovery.pto_time(self, max_ack_delay int) int
+    mut last := -1
+    for p in self.sent
+        if p.ack_eliciting and p.at_us > last
+            last = p.at_us
+    if last < 0
+        return -1
+    last + self.rtt.pto(max_ack_delay) * (1 << self.pto_count)
+
+fn Recovery.on_acked_cc(mut self, p Sent)
+    if self.recovery_start >= 0 and p.at_us <= self.recovery_start
+        return
+    if self.cwnd < self.ssthresh
+        self.cwnd += p.size
+    else
+        self.cwnd += MAX_DATAGRAM * p.size / self.cwnd
+
+fn Recovery.on_congestion(mut self, sent_at int, now int)
+    if self.recovery_start >= 0 and sent_at <= self.recovery_start
+        return
+    self.recovery_start = now
+    self.ssthresh = self.cwnd / 2
+    floor := 2 * MAX_DATAGRAM
+    self.cwnd = if self.ssthresh > floor then self.ssthresh else floor
+
+fn in_ranges(pn int, ranges List[AckRange]) bool
+    ranges.any(|r| pn >= r.lo and pn <= r.hi)
+
+@test fn rtt_samples()
+    mut r := Rtt()
+    r.sample(100000, 0, 25000, true)
+    assert_eq(r.smoothed, 100000)
+    assert_eq(r.var, 50000)
+    r.sample(140000, 20000, 25000, true)
+    # adjusted 120000: var (150000 + 20000) / 4, smoothed (700000 + 120000) / 8
+    assert_eq(r.var, 42500)
+    assert_eq(r.smoothed, 102500)
+
+@test fn losses_by_threshold()
+    mut rc := recovery()
+    for pn in 0..6
+        rc.on_sent(Sent(pn: pn, at_us: pn * 1000, size: 1200, ack_eliciting: true))
+    assert_eq(rc.in_flight, 7200)
+    # 5 acknowledged: 0, 1 and 2 are 3 or more below it, so lost.
+    got := rc.on_ack([AckRange(lo: 5, hi: 5)], 0, 25000, true, 50000)
+    assert_eq(got.acked.len(), 1)
+    assert_eq([p.pn for p in got.lost], [0, 1, 2])
+    assert_eq(rc.in_flight, 2400)
+    assert_eq(rc.cwnd, 6600)
+    # 3 and 4 are lost as the time threshold passes for each.
+    assert(rc.loss_time() > 0)
+    late := rc.detect_lost(rc.loss_time())
+    assert_eq([p.pn for p in late], [3])
+    later := rc.detect_lost(rc.loss_time())
+    assert_eq([p.pn for p in later], [4])
+    assert_eq(rc.loss_time(), -1)
+
+@test fn slow_start_grows()
+    mut rc := recovery()
+    rc.on_sent(Sent(pn: 0, at_us: 0, size: 1200, ack_eliciting: true))
+    _ := rc.on_ack([AckRange(lo: 0, hi: 0)], 0, 25000, true, 30000)
+    assert_eq(rc.cwnd, 13200)
+    assert_eq(rc.in_flight, 0)
+    assert_eq(rc.pto_time(25000), -1)

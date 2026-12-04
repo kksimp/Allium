@@ -73,7 +73,7 @@ route/                the serving plan: ports, certificates, sites, the route tr
 files/                static files: path safety, validators, ranges, listings, media types
 mw/                   middleware: rate limits, CORS, error pages, auth, rewrite, the response cache
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
-quic/                 QUIC's wire format (RFC 9000): variable-length integers, frames, packet headers, transport parameters
+quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
 h3/                   HTTP/3 frames (RFC 9114) and QPACK without a dynamic table (RFC 9204)
 server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS and the local CA, reload, metrics, the admin API
 config/               configuration (docs/config.md): read in this order

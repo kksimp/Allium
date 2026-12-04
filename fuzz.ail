@@ -125,3 +125,28 @@ fn positionless(c config.Config) str
     got := h3.next_frame(section) else none
     if pair := got
         assert(pair.1 <= section.len())
+
+## QUIC stream reassembly: pieces of a stream, overlapping and in any
+## order, come out whole and in order; and the packet-number ranges hold
+## each number once.
+@test fn fuzz_quic_reassembly(data bytes, cuts List[int], pns List[int])
+    mut s := quic.reassembly(data.len())
+    mut out := List[u8]()
+    for c in cuts
+        a := c.abs() % (data.len() + 1)
+        b := (c.abs() / 7) % (data.len() + 1)
+        lo := if a < b then a else b
+        hi := if a < b then b else a
+        got := s.add(lo, data[lo..hi], false) else err
+            unreachable("{err}")
+        out.push_bytes(got)
+    rest := s.add(0, data, true) else err
+        unreachable("{err}")
+    out.push_bytes(rest)
+    assert_eq(bytes.from_list(out), data)
+    assert(s.done())
+    mut r := quic.Received()
+    mut seen := Set[int]()
+    for p in pns
+        n := p.abs() % 1000
+        assert_eq(r.add(n), seen.add(n) or r.ranges.len() >= quic.ACK_RANGES_MAX)
