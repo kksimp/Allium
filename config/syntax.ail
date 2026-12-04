@@ -1,0 +1,411 @@
+## The syntax layer: text to a tree of lines (spec 4.3). It knows indentation,
+## comments, strings, commas and `->`, and nothing about which settings
+## exist; `build.ail` gives the tree its meaning, and `fmt.ail` prints it back.
+##
+## The grammar is in docs/config.md, "Grammar".
+
+## What a token is.
+pub enum TokKind
+    ## A run of characters up to a space or a comma: `root`, `/srv`, `10s`.
+    Word
+    ## A double-quoted string; `text` holds its contents with escapes decoded.
+    Str
+    ## `,`, which separates the items of a list.
+    Comma
+    ## `->`, read as "goes to".
+    Arrow
+
+## One token of a line. `col` is the 1-based column of its first character.
+pub struct Token
+    pub kind TokKind
+    pub text str
+    pub col int
+
+## One logical line and the block indented under it. Comments are kept so
+## that `allium fmt` and `allium import` can write them back.
+pub struct Node
+    ## The file the entry was read from ("" for one made in code).
+    pub file str = ""
+    ## The 1-based line the entry starts on.
+    pub line int
+    ## The column of its first token (indentation plus one).
+    pub col int
+    pub tokens List[Token]
+    ## The trailing comment, from `#` to the end of the line, or "".
+    pub comment str = ""
+    ## The comment lines (from `#`) and blank lines ("") just above the entry.
+    pub lead List[str] = []
+    pub children List[Node] = []
+    ## Comment and blank lines after the last child, indented as children.
+    pub tail List[str] = []
+
+## A parsed file: its top-level entries and the comments after the last one.
+pub struct Tree
+    pub path str
+    pub nodes List[Node]
+    pub tail List[str] = []
+
+## The first token's text: the setting name, site address or keyword.
+pub fn Node.head(self) str
+    if self.tokens.len() == 0
+        return ""
+    self.tokens[0].text
+
+## The text of the tokens after the first, as `allium fmt` writes them.
+pub fn Node.rest_text(self) str
+    tokens_text(self.tokens[1..])
+
+## The whole entry as `allium fmt` writes it, without the comment.
+pub fn Node.text(self) str
+    tokens_text(self.tokens)
+
+## A node made in code (by `allium import`), with no position.
+pub fn node(tokens List[Token], children List[Node]) Node
+    Node(line: 0, col: 1, tokens: tokens, children: children)
+
+pub fn word(text str) Token
+    Token(kind: TokKind.Word, text: text, col: 0)
+
+pub fn string(text str) Token
+    Token(kind: TokKind.Str, text: text, col: 0)
+
+pub fn comma() Token
+    Token(kind: TokKind.Comma, text: ",", col: 0)
+
+pub fn arrow() Token
+    Token(kind: TokKind.Arrow, text: "->", col: 0)
+
+## A token for `text`: a word when it reads back as the same word, otherwise
+## a quoted string.
+pub fn value_token(text str) Token
+    if needs_quotes(text)
+        return string(text)
+    word(text)
+
+## Whether `text` must be quoted to read back as one token with this text.
+pub fn needs_quotes(text str) bool
+    if text == "" or text == "->" or text.starts_with("#")
+        return true
+    for c in text.chars()
+        if c == ' ' or c == '\t' or c == ',' or c == '"' or c == '\n' or c == '\r'
+            return true
+    false
+
+## Tokens joined as `allium fmt` writes them: one space between tokens, none
+## before a comma.
+pub fn tokens_text(tokens List[Token]) str
+    mut out := List[str]()
+    for i, t in tokens.enumerate()
+        if i > 0 and t.kind != TokKind.Comma
+            out.push(" ")
+        out.push(token_text(t))
+    out.join("")
+
+## One token as written in a file: strings quoted with their escapes.
+pub fn token_text(t Token) str
+    match t.kind
+        TokKind.Str => quote(t.text)
+        TokKind.Word | TokKind.Comma | TokKind.Arrow => t.text
+
+## `s` as a double-quoted string, escaping `\`, `"`, newline, return and tab.
+pub fn quote(s str) str
+    mut out := List[str]()
+    out.push("\"")
+    for c in s.chars()
+        if c == '"'
+            out.push("\\\"")
+        elif c == '\\'
+            out.push("\\\\")
+        elif c == '\n'
+            out.push("\\n")
+        elif c == '\r'
+            out.push("\\r")
+        elif c == '\t'
+            out.push("\\t")
+        else
+            out.push("{c}")
+    out.push("\"")
+    out.join("")
+
+## What one physical line is.
+enum RawKind
+    Blank
+    Comment
+    Entry
+
+## One line after lexing. A line ending in a comma continues on the next
+## line, so an entry can span several physical lines.
+struct Raw
+    kind RawKind
+    line int
+    indent int
+    tokens List[Token]
+    comment str
+
+## Parses `text` into a tree. Problems (tabs, bad indentation, unterminated
+## strings) are added to `ps`; the tree holds whatever could be read.
+pub fn parse_tree(text str, path str, mut ps Problems) Tree
+    raws := lex(text, path, mut ps)
+    mut i := 0
+    mut tail := List[str]()
+    nodes := block(raws, mut i, 0, path, mut ps, mut tail)
+    Tree(path: path, nodes: nodes, tail: tail)
+
+## Splits the text into lines and tokens.
+fn lex(text str, path str, mut ps Problems) List[Raw]
+    mut out := List[Raw]()
+    mut n := 0
+    mut cont := false
+    for raw in text.replace("\u{feff}", "").replace("\r\n", "\n").split("\n")
+        n += 1
+        cs := raw.chars()
+        mut ind := 0
+        while ind < cs.len() and cs[ind] == ' '
+            ind += 1
+        if ind < cs.len() and cs[ind] == '\t'
+            if not cont
+                ps.add_hint(
+                    path,
+                    n,
+                    ind + 1,
+                    "a tab in the indentation",
+                    "indent with spaces; `allium fmt` uses four per level",
+                )
+            while ind < cs.len() and (cs[ind] == ' ' or cs[ind] == '\t')
+                ind += 1
+        if ind >= cs.len()
+            if not cont
+                out.push(Raw(kind: RawKind.Blank, line: n, indent: 0, tokens: [], comment: ""))
+            continue
+        if cs[ind] == '#'
+            if not cont
+                out.push(Raw(
+                    kind: RawKind.Comment,
+                    line: n,
+                    indent: ind,
+                    tokens: [],
+                    comment: raw.trim(),
+                ))
+            continue
+        toks, comment := lex_line(cs, ind, n, path, mut ps)
+        if cont and out.len() > 0
+            mut last := out.pop() else unreachable("a continued line follows an entry")
+            last.tokens.extend(toks)
+            if comment != ""
+                last.comment = comment
+            out.push(last)
+        else
+            out.push(Raw(kind: RawKind.Entry, line: n, indent: ind, tokens: toks, comment: comment))
+        cont = toks.len() > 0 and toks[toks.len() - 1].kind == TokKind.Comma
+    out
+
+## The tokens of one line from column `from`, and its trailing comment.
+fn lex_line(cs List[char], from int, n int, path str, mut ps Problems)(List[Token], str)
+    mut toks := List[Token]()
+    mut i := from
+    while i < cs.len()
+        c := cs[i]
+        if c == ' ' or c == '\t'
+            i += 1
+            continue
+        if c == '#'
+            return (toks, cs[i..].join("").trim_end())
+        if c == ','
+            toks.push(Token(kind: TokKind.Comma, text: ",", col: i + 1))
+            i += 1
+            continue
+        if c == '"'
+            start := i
+            mut buf := List[str]()
+            mut closed := false
+            i += 1
+            while i < cs.len()
+                d := cs[i]
+                if d == '"'
+                    closed = true
+                    i += 1
+                    break
+                if d == '\\' and i + 1 < cs.len()
+                    e := cs[i + 1]
+                    if e == 'n'
+                        buf.push("\n")
+                    elif e == 't'
+                        buf.push("\t")
+                    elif e == 'r'
+                        buf.push("\r")
+                    elif e == '"' or e == '\\'
+                        buf.push("{e}")
+                    else
+                        ps.add_hint(
+                            path,
+                            n,
+                            i + 1,
+                            "unknown escape \"\\{e}\" in a string",
+                            "the escapes are \\\" \\\\ \\n \\t \\r; write \\\\ for a backslash",
+                        )
+                        buf.push("{e}")
+                    i += 2
+                    continue
+                buf.push("{d}")
+                i += 1
+            if not closed
+                ps.add_hint(
+                    path,
+                    n,
+                    start + 1,
+                    "this string has no closing quote",
+                    "strings end on the line they start; use \\n for a newline",
+                )
+            toks.push(Token(kind: TokKind.Str, text: buf.join(""), col: start + 1))
+            continue
+        start := i
+        while i < cs.len() and cs[i] != ' ' and cs[i] != '\t' and cs[i] != ','
+            i += 1
+        w := cs[start..i].join("")
+        kind := if w == "->" then TokKind.Arrow else TokKind.Word
+        toks.push(Token(kind: kind, text: w, col: start + 1))
+    (toks, "")
+
+## The index of the next entry at or after `from`, or `raws.len()`.
+fn next_entry(raws List[Raw], from int) int
+    mut j := from
+    while j < raws.len() and raws[j].kind != RawKind.Entry
+        j += 1
+    j
+
+## The entries indented by exactly `d` spaces from `i` on, each with the block
+## under it. Stops at the first entry indented less. Comment lines that end
+## the block, indented at least `d`, go to `tail`.
+fn block(raws List[Raw], mut i int, d int, path str, mut ps Problems, mut tail List[str]) List[Node]
+    mut out := List[Node]()
+    while i < raws.len()
+        j := next_entry(raws, i)
+        if j == raws.len() or raws[j].indent < d
+            take_tail(raws, mut i, j, d, mut tail)
+            break
+        mut lead := List[str]()
+        while i < j
+            r := raws[i]
+            lead.push(if r.kind == RawKind.Blank then "" else r.comment)
+            i += 1
+        r := raws[j]
+        if r.indent > d
+            if out.len() == 0 and d == 0
+                ps.add_hint(
+                    path,
+                    r.line,
+                    r.indent + 1,
+                    "the first entry of the file is indented",
+                    "top-level entries (sites, `global`, `upstream`, `chain`, `stream`) start in column 1",
+                )
+            else
+                ps.add_hint(
+                    path,
+                    r.line,
+                    r.indent + 1,
+                    "this line is indented more than the lines around it, but the line above takes no block here",
+                    "line it up with an outer block, or indent its parent's children the same way",
+                )
+        i = j + 1
+        mut children := List[Node]()
+        mut ctail := List[str]()
+        k := next_entry(raws, i)
+        if k < raws.len() and raws[k].indent > r.indent
+            children = block(raws, mut i, raws[k].indent, path, mut ps, mut ctail)
+            k2 := next_entry(raws, i)
+            if k2 < raws.len() and raws[k2].indent > r.indent and raws[k2].indent < raws[k].indent
+                ps.add_hint(
+                    path,
+                    raws[k2].line,
+                    raws[k2].indent + 1,
+                    "this indentation matches no outer block",
+                    "indent it like the lines of the block it belongs to",
+                )
+        out.push(Node(
+            file: path,
+            line: r.line,
+            col: r.indent + 1,
+            tokens: r.tokens,
+            comment: r.comment,
+            lead: lead,
+            children: children,
+            tail: ctail,
+        ))
+    out
+
+## Moves the comment lines from `i` up to `j` that are indented at least `d`
+## (and the blank lines between them) into `tail`.
+fn take_tail(raws List[Raw], mut i int, j int, d int, mut tail List[str])
+    mut last := i
+    mut k := i
+    while k < j
+        if raws[k].kind == RawKind.Comment
+            if raws[k].indent < d
+                break
+            last = k + 1
+        k += 1
+    while i < last
+        r := raws[i]
+        tail.push(if r.kind == RawKind.Blank then "" else r.comment)
+        i += 1
+
+@test fn lexes_words_strings_commas_and_arrows()
+    mut ps := Problems()
+    t := parse_tree(
+        "api.example.com\n    proxy /v1/* -> app1:8080, \"app 2\"  # two\n",
+        "t.conf",
+        mut ps,
+    )
+    assert(not ps.any())
+    assert_eq(t.nodes.len(), 1)
+    site := t.nodes[0]
+    assert_eq(site.head(), "api.example.com")
+    p := site.children[0]
+    assert_eq(p.line, 2)
+    assert_eq(p.col, 5)
+    assert_eq([x.text for x in p.tokens], ["proxy", "/v1/*", "->", "app1:8080", ",", "app 2"])
+    assert_eq(p.tokens[2].kind, TokKind.Arrow)
+    assert_eq(p.tokens[5].kind, TokKind.Str)
+    assert_eq(p.tokens[5].col, 31)
+    assert_eq(p.comment, "# two")
+    assert_eq(p.text(), "proxy /v1/* -> app1:8080, \"app 2\"")
+
+@test fn nests_by_indentation_and_keeps_comments()
+    text := "# top\n\na.com\n    # about root\n    root /srv\n    /api/*\n        respond 200\n        # end of route\n    files\n"
+    mut ps := Problems()
+    t := parse_tree(text, "t.conf", mut ps)
+    assert(not ps.any())
+    site := t.nodes[0]
+    assert_eq(site.lead, ["# top", ""])
+    assert_eq(site.children.len(), 3)
+    assert_eq(site.children[0].lead, ["# about root"])
+    route := site.children[1]
+    assert_eq(route.children[0].head(), "respond")
+    assert_eq(route.tail, ["# end of route"])
+    assert_eq(site.children[2].head(), "files")
+
+@test fn a_trailing_comma_continues_the_line()
+    mut ps := Problems()
+    t := parse_tree(
+        "a.com\n    proxy -> a:1,\n        b:2,\n        c:3\n    root /x\n",
+        "t.conf",
+        mut ps,
+    )
+    assert(not ps.any())
+    assert_eq(t.nodes[0].children[0].text(), "proxy -> a:1, b:2, c:3")
+    assert_eq(t.nodes[0].children[1].head(), "root")
+
+@test fn reports_tabs_strings_and_indentation()
+    mut ps := Problems()
+    _ := parse_tree("a.com\n\troot /x\n", "t.conf", mut ps)
+    assert_eq(ps.items[0].line, 2)
+    assert(ps.items[0].message.contains("tab"))
+    mut ps2 := Problems()
+    _ := parse_tree("a.com\n    header X \"open\n", "t.conf", mut ps2)
+    assert_eq(ps2.items[0].col, 14)
+    mut ps3 := Problems()
+    _ := parse_tree("a.com\n        root /x\n    files\n", "t.conf", mut ps3)
+    assert_eq(ps3.items[0].line, 3)
+    mut ps4 := Problems()
+    _ := parse_tree("  a.com\n", "t.conf", mut ps4)
+    assert(ps4.items[0].message.contains("indented"))

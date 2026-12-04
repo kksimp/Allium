@@ -1,0 +1,16 @@
+# `import` converts an nginx configuration to standard output.
+args: import tests/nginx/4-php-fpm.conf
+exit: 0
+---
+# Reference config 4: a PHP site through PHP-FPM (FastCGI).
+http://php.example.com
+    root /var/www/php
+    index index.php, index.html
+    try {path}, {path}/, /index.php?{query}
+    ~ \.php$
+        fastcgi -> unix:/run/php/php8.3-fpm.sock
+            split .php
+            index index.php
+    ~ /\.ht
+        deny all
+    files

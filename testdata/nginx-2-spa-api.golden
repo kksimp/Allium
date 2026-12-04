@@ -1,0 +1,22 @@
+# Reference config 2: a single-page app with a try_files fallback and an API under /api.
+upstream api
+    server 127.0.0.1:3000
+    keepalive 16
+
+http://app.example.com
+    root /srv/app/dist
+    max_body 10mb
+    try {path}, {path}/, /index.html
+    /api/*
+        proxy -> api
+            strip_prefix /api/
+            header_up X-Real-IP {remote_ip}
+            header_up X-Forwarded-For {forwarded_for}
+            header_up X-Forwarded-Proto {scheme}
+            read_timeout 60s
+        # nginx checks this regex location before the prefix /api/; copied here to keep that order
+        ~* \.(js|css|png|svg|woff2)$
+            expires 365d
+    ~* \.(js|css|png|svg|woff2)$
+        expires 365d
+    files

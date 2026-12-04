@@ -1,0 +1,484 @@
+## The settings: where each may appear, what it takes, and whether it has a
+## block of its own. Every setting is checked against this table, so an
+## unknown or misplaced name is always an error with a suggestion.
+##
+## A setting's *form* says what follows its name, in a small notation:
+##
+## - `duration`: a value of that kind (the kinds are in `values.ail`).
+## - `to:target`: a value stored under the name `to` (by default the kind).
+## - `on|off`, `kind|word`: one of these words or kinds.
+## - `target...`: one or more, separated by commas.
+## - `->`: the arrow itself; any other plain word must be written as is.
+## - `[path]`: an optional value; `[backup]`: an optional flag;
+##   `[every duration]`: an optional keyword and its value, in any order
+##   after the required part.
+##
+## A setting may have several forms; the first that fits is used.
+##
+## docs/config.md documents every setting here, and a test keeps the two in
+## step.
+
+## One setting's entry in the table.
+pub struct Spec
+    pub name str
+    ## The blocks it may appear in, one letter each (see `CONTEXTS`).
+    pub where str
+    ## The letter of its own block's context, or "" for none.
+    pub block str = ""
+    ## Whether it may appear more than once in a block.
+    pub many bool = false
+    pub forms List[str]
+    ## One line on what it does.
+    pub doc str
+
+## The block kinds, by letter, and how problems name them.
+pub CONTEXTS := {
+    "G": "the global block",
+    "S": "a site",
+    "R": "a route",
+    "U": "an upstream block",
+    "C": "a chain block",
+    "T": "a stream block",
+    "P": "a proxy block",
+    "X": "a tls block",
+    "F": "a files block",
+    "K": "a cache block",
+    "A": "a fastcgi block",
+    "O": "a cors block",
+    "W": "a crawlers block",
+    "M": "an mcp block",
+    "Z": "a compress block",
+}
+
+## The settings that answer a request themselves. A site or route has at
+## most one; the others pass the request on.
+pub HANDLERS := {"proxy", "files", "fastcgi", "respond", "mcp"}
+
+## Every setting.
+pub SPECS := all_specs()
+
+fn s(name str, where str, forms List[str], doc str) Spec
+    Spec(name: name, where: where, forms: forms, doc: doc)
+
+fn many(name str, where str, forms List[str], doc str) Spec
+    Spec(name: name, where: where, many: true, forms: forms, doc: doc)
+
+fn blk(name str, where str, block str, forms List[str], doc str) Spec
+    Spec(name: name, where: where, block: block, forms: forms, doc: doc)
+
+fn all_specs() List[Spec]
+    [
+        # The global block.
+        s("admin", "G", ["at:addr|off"], "Where the admin API and dashboard listen, or off."),
+        s("email", "GX", ["str"], "The contact address for ACME certificate accounts."),
+        s("acme_ca", "GX", ["url"], "The ACME directory URL; Let's Encrypt by default."),
+        s("storage", "G", ["path"], "The directory for certificates, ACME state and config history."),
+        s("workers", "G", ["count:int|auto"], "How many worker threads; auto uses every core."),
+        s("user", "G", ["name [group:name]"], "The user (and group) to run as after binding ports (Unix)."),
+        s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
+        s("metrics", "G", ["at:addr|off"], "Where the Prometheus metrics endpoint listens."),
+        s("tracing", "G", ["url [sample float]"], "Send OpenTelemetry traces to this OTLP/HTTP endpoint."),
+        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any]"], "A dynamic configuration source."),
+        s("max_connections", "GT", ["int"], "The most client connections open at once."),
+        s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
+        s("grace", "G", ["duration"], "How long a reload or shutdown waits for requests in flight."),
+        # Timeouts and limits.
+        s("read_timeout", "GSPUM", ["duration"], "How long to wait for the client's request body, or for a backend's response."),
+        s("write_timeout", "GS", ["duration"], "How long a response may take to send."),
+        s("idle_timeout", "GST", ["duration"], "How long an idle keep-alive connection stays open."),
+        s("header_timeout", "GS", ["duration"], "How long a client may take to send its request headers."),
+        s("max_body", "GSR", ["size"], "The largest request body accepted (413 above it)."),
+        s("log", "GSR", ["to:off|path [format common|combined|json] [template str]"], "Where access logs go, and their format."),
+        # Sites.
+        blk("tls", "ST", "X", ["mode:off|on|internal", "cert:path key:path", "[]"], "HTTPS: off, automatic (on), a local CA (internal), or a certificate and key."),
+        s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),
+        s("http3", "S", ["bool"], "Whether HTTP/3 is offered (on by default with TLS)."),
+        s("hsts", "S", ["max_age:duration|off"], "Send Strict-Transport-Security with this max-age."),
+        # Handlers.
+        s("root", "SRA", ["path"], "The directory files are served from."),
+        blk("files", "SR", "F", ["[path]"], "Serve static files from root (or the given directory)."),
+        s("index", "SRFA", ["names:any..."], "The files tried for a directory request."),
+        s("try", "SR", ["paths:any..."], "Try these paths in order and serve the first that exists; =404 ends with a status."),
+        blk("proxy", "SRT", "P", ["[match] -> to:target..."], "Send requests to these backends."),
+        blk("fastcgi", "SR", "A", ["[match] -> to:target"], "Send requests to a FastCGI server such as PHP-FPM."),
+        blk("mcp", "SR", "M", ["[match] -> to:target..."], "Gateway to Model Context Protocol servers."),
+        s("respond", "SR", ["status [body:str]"], "Answer with this status and body."),
+        many("redirect", "SRC", ["[from:any] -> to:any [status]"], "Redirect (from a host or path) to a URL; 301 by default."),
+        many("rewrite", "SRC", ["match -> to:any"], "Change the request path before routing goes on."),
+        many("errors", "SR", ["status:status... -> page:any"], "Serve this page for these error statuses."),
+        blk("cache", "SR", "K", ["[bool]"], "Cache responses in memory (and on disk)."),
+        s("expires", "SRC", ["max_age:duration|off"], "Set Cache-Control max-age (and Expires) on responses."),
+        # Middleware.
+        many("header", "SRC", ["name:any [value:any]"], "Set a response header, or remove it with -Name."),
+        many("limit", "SRC", ["rate per by:ip|key|host [burst int] [nodelay]", "rate per by:header name:any [burst int] [nodelay]"], "Rate-limit requests per client IP, API key, host or header value."),
+        many("tokens", "SRC", ["rate per by:key|ip", "rate per by:header name:any"], "Limit LLM tokens per API key, counted from responses."),
+        s("auth", "SRC", ["kind:basic|keys file:path [realm str] [header str]", "kind:jwt key:path [issuer str]", "kind:forward url"], "Require authentication: basic users, API keys, JWT, or a forward-auth service."),
+        many("allow", "SRCT", ["from:cidr..."], "Allow these client addresses; once any allow is set, others get 403."),
+        many("deny", "SRCT", ["from:cidr..."], "Refuse these client addresses with 403."),
+        blk("compress", "SRC", "Z", ["algorithms:off|gzip|br|zstd..."], "Compress responses with the first algorithm the client accepts."),
+        blk("cors", "SRC", "O", ["origins:off|any..."], "Answer CORS requests from these origins (* for any)."),
+        blk("crawlers", "SRC", "W", ["default:allow|block|pay"], "What AI crawlers get: allowed, blocked, or HTTP 402."),
+        many("use", "SRC", ["chains:name..."], "Apply these middleware chains."),
+        # Proxy blocks (and upstreams, which share them).
+        s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
+        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend."),
+        s("retries", "PUM", ["int"], "How many other backends to try when one fails."),
+        s("connect_timeout", "PUM", ["duration"], "How long to wait for a backend connection."),
+        s("generation_timeout", "PM", ["duration"], "How long an LLM response may stream, separate from read_timeout."),
+        s("stream", "PM", ["bool"], "Pass the response through unbuffered (Server-Sent Events, token streams)."),
+        s("websocket", "PU", ["bool"], "Whether WebSocket upgrades are proxied (on by default)."),
+        many("header_up", "PUM", ["name:any [value:any]"], "Set a header on requests to the backend, or remove it with -Name."),
+        many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
+        s("keepalive", "PU", ["int"], "Idle connections kept open to each backend."),
+        s("tls_verify", "PU", ["bool"], "Whether backend certificates are verified (on by default)."),
+        s("pass_host", "PU", ["bool"], "Send the client's Host header to the backend (on by default)."),
+        s("fail_after", "PU", ["int"], "Mark a backend down after this many failed requests in a row."),
+        s("fail_timeout", "PU", ["duration"], "How long a failed backend stays marked down."),
+        s("strip_prefix", "P", ["path:any"], "Remove this prefix from the path before proxying."),
+        s("add_prefix", "P", ["path:any"], "Add this prefix to the path before proxying."),
+        s("load_header", "PU", ["name:any"], "The backend response header that reports its queue depth or load."),
+        s("proxy_protocol", "TPU", ["bool"], "Read (stream) or send (proxy) the PROXY protocol header."),
+        many("server", "U", ["target [weight int] [max_fails int] [backup] [down]"], "One backend of the upstream."),
+        # tls blocks.
+        s("cert", "X", ["path"], "The certificate chain file (PEM)."),
+        s("key", "X", ["path"], "The private key file (PEM)."),
+        s("protocols", "X", ["versions:tls1.2|tls1.3..."], "The TLS versions offered; both by default."),
+        s("ciphers", "X", ["names:any..."], "The TLS 1.2 cipher suites offered, in order."),
+        s("client_ca", "X", ["path [optional]"], "Require (or with optional, request) client certificates signed by this CA."),
+        s("ocsp", "X", ["bool"], "Staple OCSP responses (on by default)."),
+        s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
+        s("dns", "X", ["provider:any [token:any]"], "Solve ACME DNS-01 challenges through this DNS provider."),
+        # files blocks.
+        s("browse", "F", ["bool"], "List directories that have no index file."),
+        s("hide", "F", ["patterns:any..."], "Never serve files matching these patterns."),
+        s("precompressed", "F", ["bool"], "Serve file.gz, file.br or file.zst next to a file when the client accepts it."),
+        s("etag", "F", ["bool"], "Send ETag headers (on by default)."),
+        # cache blocks.
+        s("size", "K", ["size"], "The memory the cache may use."),
+        s("ttl", "K", ["duration"], "How long a response is cached when it doesn't say."),
+        s("key", "K", ["parts:any..."], "What a cached response is keyed by; \{method}\{host}\{uri} by default."),
+        s("stale", "K", ["duration"], "Serve stale entries this long while revalidating or when the backend fails."),
+        s("disk", "K", ["path [max size]"], "Also cache on disk in this directory."),
+        s("coalesce", "K", ["bool"], "Send one backend request for concurrent misses on a key (on by default)."),
+        s("semantic", "K", ["mode:exact|similar"], "Cache LLM responses by normalised request (exact) or by similarity."),
+        s("embeddings", "K", ["url"], "The embeddings endpoint used by semantic similar."),
+        s("threshold", "K", ["float"], "How similar two requests must be (0 to 1) for semantic similar."),
+        s("methods", "KO", ["names:word..."], "The methods cached (cache) or allowed (cors)."),
+        # fastcgi blocks.
+        many("param", "A", ["name:any value:any"], "Set a FastCGI parameter."),
+        s("split", "A", ["suffix:any"], "Split PATH_INFO after this suffix, such as .php."),
+        # cors blocks.
+        s("headers", "O", ["names:any..."], "The request headers allowed."),
+        s("credentials", "O", ["bool"], "Allow credentials."),
+        s("max_age", "O", ["duration"], "How long browsers may cache the preflight answer."),
+        # crawlers blocks.
+        many("allow", "W", ["names:any..."], "These crawlers are allowed."),
+        many("block", "W", ["names:any..."], "These crawlers get 403."),
+        many("pay", "W", ["names:any..."], "These crawlers get 402 Payment Required."),
+        s("price", "W", ["str"], "The price stated in 402 answers."),
+        s("robots", "W", ["bool"], "Serve a generated robots.txt that states these rules."),
+        s("llms_txt", "W", ["path"], "Serve this file as /llms.txt."),
+        # mcp blocks.
+        s("allow_tools", "M", ["names:any..."], "Only these tools may be called."),
+        s("deny_tools", "M", ["names:any..."], "These tools may not be called."),
+        # compress blocks.
+        s("types", "Z", ["names:any..."], "The content types compressed (text, JSON, JavaScript and SVG by default)."),
+        s("level", "Z", ["int"], "The compression level."),
+        s("min_size", "Z", ["size"], "Don't compress responses smaller than this."),
+    ]
+
+## The entry for `name` in context `ctx`, if it may appear there.
+pub fn spec_in(name str, ctx str) Spec?
+    SPECS.find(|sp| sp.name == name and sp.where.contains(ctx))
+
+## Every setting name that may appear in context `ctx`.
+pub fn names_in(ctx str) List[str]
+    [sp.name for sp in SPECS if sp.where.contains(ctx)]
+
+## Every context `name` may appear in, as letters.
+pub fn contexts_of(name str) str
+    [sp.where for sp in SPECS if sp.name == name].join("")
+
+## Whether any context has a setting called `name`.
+pub fn known(name str) bool
+    SPECS.any(|sp| sp.name == name)
+
+## One element of a form.
+enum ElemKind
+    ## `->`.
+    Arrow
+    ## A plain word that must be written as is.
+    Lit
+    ## A value; optional when written `[slot]`.
+    Slot
+    ## `[word]`: present or not.
+    Flag
+    ## `[word slot]`: an optional keyword and its value, in any order.
+    Option
+
+struct Elem
+    kind ElemKind
+    lit str = ""
+    name str = ""
+    alts List[str] = []
+    many bool = false
+    optional bool = false
+
+## A form split into its elements.
+fn elems_of(form str) List[Elem]
+    mut out := List[Elem]()
+    words := form.split(" ").filter(|w| w != "")
+    mut i := 0
+    while i < words.len()
+        w := words[i]
+        if w.starts_with("[")
+            mut group := List[str]()
+            mut j := i
+            while j < words.len()
+                group.push(words[j].replace("[", "").replace("]", ""))
+                if words[j].ends_with("]")
+                    break
+                j += 1
+            i = j + 1
+            group = group.filter(|g| g != "")
+            if group.len() == 1 and is_slot(group[0])
+                mut e := slot(group[0], "")
+                e.optional = true
+                out.push(e)
+            elif group.len() == 1
+                out.push(Elem(kind: ElemKind.Flag, lit: group[0], name: group[0], optional: true))
+            elif group.len() == 2
+                mut e := slot(group[1], group[0])
+                e.kind = ElemKind.Option
+                e.lit = group[0]
+                e.optional = true
+                out.push(e)
+            continue
+        if w == "->"
+            out.push(Elem(kind: ElemKind.Arrow, lit: "->"))
+        elif is_slot(w)
+            out.push(slot(w, ""))
+        else
+            out.push(Elem(kind: ElemKind.Lit, lit: w, name: w))
+        i += 1
+    out
+
+fn is_slot(w str) bool
+    if w.contains("|") or w.contains(":")
+        return true
+    KINDS.contains(w.replace("...", ""))
+
+## A slot from `name:alt|alt...`; `keyword` names it when no name is written.
+fn slot(w str, keyword str) Elem
+    many := w.ends_with("...")
+    body := w.replace("...", "")
+    mut name := keyword
+    mut alts_text := body
+    if body.contains(":")
+        parts := body.split(":", 2)
+        name = parts[0]
+        alts_text = parts[1]
+    alts := alts_text.split("|")
+    if name == ""
+        name = if alts.len() == 1 and KINDS.contains(alts[0]) then alts[0] else "value"
+    Elem(kind: ElemKind.Slot, name: name, alts: alts, many: many)
+
+## The result of fitting a line to one form. `err` is "" when it fits;
+## otherwise `col` is where the problem is and `reached` how far it got,
+## which picks the most helpful error among several forms.
+pub struct Fit
+    pub values Map[str, Value] = {}
+    pub err str = ""
+    pub col int = 0
+    pub reached int = 0
+
+## Fits `toks[start..]` to `form`.
+pub fn fit(form str, toks List[Token], start int, end_col int) Fit
+    elems := elems_of(form)
+    mut stops := Set[str]()
+    for e in elems
+        if e.kind == ElemKind.Option or e.kind == ElemKind.Flag
+            stops.add(e.lit)
+    mut values := Map[str, Value]()
+    mut i := start
+    for e in elems
+        if e.kind == ElemKind.Option or e.kind == ElemKind.Flag
+            continue
+        col := if i < toks.len() then toks[i].col else end_col
+        match e.kind
+            ElemKind.Arrow =>
+                if i < toks.len() and toks[i].kind == TokKind.Arrow
+                    i += 1
+                else
+                    return Fit(err: "expected \"->\" here", col: col, reached: i)
+            ElemKind.Lit =>
+                if i < toks.len() and toks[i].kind == TokKind.Word and toks[i].text == e.lit
+                    values[e.lit] = Value.Bool(true)
+                    i += 1
+                else
+                    found := if i < toks.len() then ", found \"{toks[i].text}\"" else ""
+                    return Fit(err: "expected \"{e.lit}\" here{found}", col: col, reached: i)
+            ElemKind.Slot =>
+                if e.optional
+                    if i >= toks.len()
+                        or (toks[i].kind != TokKind.Word and toks[i].kind != TokKind.Str)
+                        continue
+                    if toks[i].kind == TokKind.Word and stops.contains(toks[i].text)
+                        continue
+                    mut j := i
+                    if v := read_slot(e, toks, mut j, stops)
+                        values[e.name] = v
+                        i = j
+                    else err
+                        if e.alts.len() == 1
+                            and e.alts[0] == "match"
+                            and not toks[i].text.starts_with("/")
+                            and not toks[i].text.starts_with("~")
+                            continue
+                        return Fit(err: err, col: col, reached: i)
+                else
+                    v := read_slot(e, toks, mut i, stops) else err
+                        return Fit(err: err, col: col, reached: i)
+                    values[e.name] = v
+            ElemKind.Flag | ElemKind.Option => continue
+    while i < toks.len()
+        t := toks[i]
+        lits := [e.lit for e in elems if e.kind == ElemKind.Option or e.kind == ElemKind.Flag]
+        if t.kind != TokKind.Word or not lits.contains(t.text)
+            hint := did_you_mean(t.text, lits)
+            return Fit(err: "unexpected \"{t.text}\"{hint}", col: t.col, reached: i)
+        e := elems.find(|x| x.lit == t.text and (x.kind == ElemKind.Option or x.kind == ElemKind.Flag)) else unreachable("checked above")
+        if values.contains(e.name)
+            return Fit(err: "\"{e.lit}\" is given twice", col: t.col, reached: i)
+        i += 1
+        if e.kind == ElemKind.Flag
+            values[e.name] = Value.Bool(true)
+            continue
+        if i >= toks.len()
+            return Fit(
+                err: "\"{e.lit}\" needs {alts_name(e.alts)} after it",
+                col: end_col,
+                reached: i,
+            )
+        col := toks[i].col
+        v := read_slot(e, toks, mut i, stops) else err
+            return Fit(err: err, col: col, reached: i)
+        values[e.name] = v
+    Fit(values: values, reached: i)
+
+## Reads the value of one slot (several, as a `Many`, for a `...` slot).
+fn read_slot(e Elem, toks List[Token], mut i int, stops Set[str]) Value ! str
+    first := read_alts(e.alts, toks, mut i)?
+    if not e.many
+        return first
+    mut items := [first]
+    while i < toks.len()
+        t := toks[i]
+        if t.kind == TokKind.Comma
+            i += 1
+            if i >= toks.len()
+                return "a list can't end with a comma"
+            items.push(read_alts(e.alts, toks, mut i)?)
+            continue
+        if t.kind == TokKind.Arrow or (t.kind == TokKind.Word and stops.contains(t.text))
+            break
+        mut j := i
+        v := read_alts(e.alts, toks, mut j) else break
+        items.push(v)
+        i = j
+    Value.Many(items)
+
+## Reads a value that may be any of `alts`: kinds or literal words.
+fn read_alts(alts List[str], toks List[Token], mut i int) Value ! str
+    mut first_err := ""
+    for a in alts
+        if KINDS.contains(a)
+            mut j := i
+            if v := read_kind(a, toks, mut j)
+                i = j
+                return v
+            else err
+                if first_err == ""
+                    first_err = err
+        elif i < toks.len() and toks[i].kind == TokKind.Word and toks[i].text == a
+            i += 1
+            return Value.Text(a)
+    lits := alts.filter(|a| not KINDS.contains(a))
+    if lits.len() == 0
+        return first_err
+    found := if i < toks.len() then toks[i].text else ""
+    hint := did_you_mean(found, lits)
+    if found == ""
+        return "expected {alts_name(alts)} here"
+    if hint != ""
+        return "unexpected \"{found}\"{hint}"
+    return "expected {alts_name(alts)}, found \"{found}\""
+
+## `a, b or c` for problems, with kinds described.
+fn alts_name(alts List[str]) str
+    names := [(if KINDS.contains(a) then kind_name(a) else a) for a in alts]
+    if names.len() == 1
+        return names[0]
+    "{names[..names.len() - 1].join(", ")} or {names[names.len() - 1]}"
+
+## Fits the tokens after a setting's name to the first form that fits; if
+## none does, the problem from the form that got furthest.
+pub fn fit_spec(sp Spec, toks List[Token], end_col int) Fit
+    mut best := Fit(err: "no form", reached: -1)
+    for f in sp.forms
+        r := fit(f, toks, 1, end_col)
+        if r.err == ""
+            return r
+        if r.reached > best.reached
+            best = r
+    best
+
+## The forms of a setting as shown in a hint: `name FORM` for each.
+pub fn usage(sp Spec) str
+    [(if f == "[]" then sp.name else "{sp.name} {f}") for f in sp.forms].join("  or  ")
+
+@test fn every_spec_form_parses()
+    for sp in SPECS
+        assert(sp.forms.len() > 0)
+        assert(sp.doc.ends_with("."))
+        for f in sp.forms
+            for e in elems_of(f)
+                for a in e.alts
+                    assert(a != "")
+
+fn toks_of(text str) List[Token]
+    mut ps := Problems()
+    t := parse_tree(text, "t", mut ps)
+    t.nodes[0].tokens
+
+@test fn fits_forms_with_options_in_any_order()
+    sp := spec_in("health", "P") else unreachable("health is a proxy setting")
+    r := fit_spec(sp, toks_of("health /healthz timeout 2s every 10s"), 40)
+    assert_eq(r.err, "")
+    assert_eq(r.values["path"], Value.Text("/healthz"))
+    assert_eq(r.values["every"], Value.Duration(10000))
+    assert_eq(r.values["timeout"], Value.Duration(2000))
+
+@test fn fits_arrows_lists_and_optional_slots()
+    sp := spec_in("proxy", "S") else unreachable("proxy is a site setting")
+    r := fit_spec(sp, toks_of("proxy /v1/* -> app1:8080, app2:8080"), 40)
+    assert_eq(r.err, "")
+    assert_eq(r.values["match"], Value.Where(Matcher.Prefix("/v1/")))
+    assert_eq(r.values["to"], Value.Many([
+        Value.Dest(Target(host: "app1", port: 8080)),
+        Value.Dest(Target(host: "app2", port: 8080)),
+    ]))
+    r2 := fit_spec(sp, toks_of("proxy -> backend"), 40)
+    assert_eq(r2.err, "")
+    assert(not r2.values.contains("match"))
+
+@test fn reports_the_furthest_problem()
+    sp := spec_in("limit", "S") else unreachable("limit is a site setting")
+    r := fit_spec(sp, toks_of("limit 100/min per ip brust 20"), 40)
+    assert_eq(r.err, "unexpected \"brust\"; did you mean \"burst\"?")
+    assert_eq(r.col, 22)
+    r2 := fit_spec(sp, toks_of("limit 100/min per ipp"), 40)
+    assert_eq(r2.err, "unexpected \"ipp\"; did you mean \"ip\"?")
+    sp2 := spec_in("tls", "S") else unreachable("tls is a site setting")
+    assert_eq(fit_spec(sp2, toks_of("tls internal"), 20).values["mode"], Value.Text("internal"))
+    assert_eq(fit_spec(sp2, toks_of("tls a.pem b.pem"), 20).values["key"], Value.Text("b.pem"))

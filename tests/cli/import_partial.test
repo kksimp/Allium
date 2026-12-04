@@ -1,0 +1,10 @@
+# Directives that can't be converted are listed with their lines (exit 4).
+args: import tests/cli/data/partial.nginx.conf
+exit: 4
+---
+:80
+    root /srv
+    # nginx line 5, not converted: if ($http_user_agent ~ bot) (no Allium equivalent)
+    files
+not converted: tests/cli/data/partial.nginx.conf:5: if ($http_user_agent ~ bot): no Allium equivalent
+allium import: 1 directive was not converted; the output marks each with a comment

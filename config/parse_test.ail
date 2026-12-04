@@ -1,0 +1,277 @@
+## End-to-end tests of the format: whole files in, the model or the exact
+## problems out.
+
+fn ok(text str) Config
+    parse_with(text, "allium.conf", {"API_KEY": "k1", "PORT": "8080"}) else err
+        unreachable("expected a valid config, got:\n{err}")
+
+## The problems for `text`, one per line, as `allium check` prints them.
+fn problems(text str) str
+    if c := parse_with(text, "allium.conf", {})
+        unreachable("expected problems, got a valid config: {c.summary()}")
+    else err
+        "{err}"
+
+SPEC_EXAMPLE := """
+    # allium.conf
+    example.com, www.example.com
+        root /srv/site
+        redirect www.example.com -> example.com
+
+    api.example.com
+        proxy /v1/* -> app1:8080, app2:8080
+            balance least-conn
+            health /healthz every 10s
+        limit 100/min per ip
+
+    :8080
+        tls off
+        files /var/www
+    """
+
+@test fn parses_the_spec_example()
+    c := ok(SPEC_EXAMPLE)
+    assert_eq(c.summary(), "3 sites, 1 route")
+    site := c.sites[0]
+    assert_eq(site.addresses.len(), 2)
+    assert_eq(site.addresses[0], Address(
+        host: "example.com",
+        port: 443,
+        https: true,
+        redirect_http: true,
+        text: "example.com",
+    ))
+    api := c.sites[1]
+    route := api.routes[0]
+    assert_eq(route.matchers, [Matcher.Prefix("/v1/")])
+    proxy := route.settings[0]
+    assert_eq(proxy.name, "proxy")
+    assert_eq(proxy.children.len(), 2)
+    assert_eq(proxy.children[1].values["every"], Value.Duration(10000))
+    plain := c.sites[2]
+    assert_eq(plain.addresses[0], Address(
+        host: "",
+        port: 8080,
+        https: false,
+        redirect_http: false,
+        text: ":8080",
+    ))
+
+@test fn reports_the_spec_typo_example()
+    text := """
+        api.example.com
+            proxy /v1/* -> app1:8080
+                balence least-conn
+        """
+    assert_eq(
+        problems(text),
+        "allium.conf:3:9: unknown setting \"balence\"; did you mean \"balance\"?",
+    )
+
+@test fn every_problem_is_reported_in_line_order()
+    text := """
+        a.example.com
+            rot /srv
+            files
+            limit 10/fortnight per ip
+        """
+    want := """
+        allium.conf:2:5: unknown setting "rot"; did you mean "root"?
+        allium.conf:4:11: "fortnight" is not a rate period; use s, min, hour or day
+            hint: limit rate per by:ip|key|host [burst int] [nodelay]  or  limit rate per by:header name:any [burst int] [nodelay]
+        """
+    assert_eq(problems(text), want)
+
+@test fn a_setting_in_the_wrong_place_says_where_it_belongs()
+    text := """
+        a.example.com
+            balance round-robin
+            files
+        """
+    assert_eq(
+        problems(text),
+        "allium.conf:2:5: \"balance\" can't be used in a site\n    hint: it belongs in a proxy block, an upstream block or an mcp block",
+    )
+
+@test fn a_setting_at_the_top_level_is_explained()
+    assert_eq(
+        problems("root /srv\n"),
+        "allium.conf:1:1: \"root\" is a setting, so it can't start a site\n    hint: indent it under a site; it belongs in a site, a route or a fastcgi block",
+    )
+
+@test fn duplicates_are_errors()
+    text := """
+        a.example.com
+            root /a
+            root /b
+            files
+        """
+    assert(problems(text).starts_with("allium.conf:3:5: \"root\" is already set on line 2"))
+    two_sites := """
+        a.example.com
+            files
+        a.example.com
+            files
+        """
+    assert(problems(two_sites).starts_with("allium.conf:3:1: a.example.com on port 443 is already served by the site on line 1"))
+
+@test fn one_handler_per_site_or_route()
+    text := """
+        a.example.com
+            root /srv
+            files
+            proxy -> app:8080
+        """
+    assert(problems(text).starts_with("allium.conf:4:5: \"proxy\" and \"files\" (line 3) both answer requests here"))
+
+@test fn upstreams_and_chains_resolve_by_name()
+    text := """
+        upstream backend
+            server 10.0.0.1:8080 weight 2
+            server 10.0.0.2:8080 backup
+            balance least-conn
+
+        chain secure
+            header X-Frame-Options DENY
+            limit 10/s per ip burst 20
+
+        a.example.com
+            use secure
+            proxy -> backend
+        """
+    c := ok(text)
+    assert_eq(c.upstreams[0].servers.len(), 2)
+    assert_eq(c.upstreams[0].servers[0].weight, 2)
+    assert(c.upstreams[0].servers[1].backup)
+    assert_eq(c.chains[0].settings.len(), 2)
+    bad := """
+        upstream backend
+            server 10.0.0.1:8080
+        a.example.com
+            use secur
+            proxy -> backnd
+        """
+    want := """
+        allium.conf:4:5: no chain is named "secur"
+        allium.conf:5:5: no upstream is named "backnd"; did you mean "backend"?
+        """
+    assert_eq(problems(bad), want)
+
+@test fn short_upstream_form()
+    c := ok("upstream app -> 10.0.0.1:80, 10.0.0.2:80\n\na.example.com\n    proxy -> app\n")
+    assert_eq(c.upstreams[0].servers.len(), 2)
+
+@test fn chains_cannot_use_themselves()
+    text := """
+        chain a
+            use b
+        chain b
+            use a
+        """
+    assert(problems(text).contains("chain \"a\" uses itself"))
+
+@test fn routes_nest_and_match_by_kind()
+    text := """
+        a.example.com
+            root /srv
+            files
+            /api/*, /graphql
+                proxy -> 127.0.0.1:9000
+                /api/admin/*
+                    allow 10.0.0.0/8
+            ~* \\.(png|jpg)$
+                expires 30d
+            when header X-Beta = 1
+                proxy -> 127.0.0.1:9001
+            when header X-Beta = 2
+                proxy -> 127.0.0.1:9002
+        """
+    c := ok(text)
+    rs := c.sites[0].routes
+    assert_eq(rs.len(), 4)
+    assert_eq(rs[0].matchers, [Matcher.Prefix("/api/"), Matcher.Exact("/graphql")])
+    assert_eq(rs[0].routes[0].matchers, [Matcher.Prefix("/api/admin/")])
+    assert_eq(rs[1].matchers, [Matcher.Pattern("\\.(png|jpg)$", true)])
+    assert_eq(rs[2].matchers, [Matcher.When([Cond(
+        field: "header",
+        name: "X-Beta",
+        values: ["1"],
+    )])])
+
+@test fn overlapping_when_routes_are_errors()
+    text := """
+        a.example.com
+            files
+            when header X-Beta = 1
+                respond 200
+            when method GET
+                respond 204
+        """
+    assert(problems(text).contains("this when route and the one on line 3 can both match the same request"))
+
+@test fn automatic_https_follows_the_address()
+    c := ok("example.com\n    files\nhttp://plain.example.com\n    files\n:9000\n    files\nlocalhost\n    files\nsecure.example.com:8443\n    files\n")
+    assert(c.sites[0].addresses[0].https)
+    assert(c.sites[0].addresses[0].redirect_http)
+    assert(not c.sites[1].addresses[0].https)
+    assert_eq(c.sites[1].addresses[0].port, 80)
+    assert(not c.sites[2].addresses[0].https)
+    assert(not c.sites[3].addresses[0].https)
+    assert(c.sites[4].addresses[0].https)
+    assert(not c.sites[4].addresses[0].redirect_http)
+    off := ok("example.com\n    tls off\n    files\n")
+    assert(not off.sites[0].addresses[0].https)
+    on := ok(":8443\n    tls /c.pem /k.pem\n    files\n")
+    assert(on.sites[0].addresses[0].https)
+
+@test fn environment_variables_fill_values()
+    c := parse_with(
+        "a.example.com\n    proxy -> env.UPSTREAM\n",
+        "allium.conf",
+        {"UPSTREAM": "10.0.0.9:80"},
+    )?
+    to := c.sites[0].settings[0].values["to"]
+    assert_eq(to, Value.Many([Value.Dest(Target(scheme: "http", host: "10.0.0.9", port: 80))]))
+
+@test fn missing_environment_variables_are_errors()
+    assert_eq(
+        problems("a.example.com\n    header X-Key env.NOPE\n    files\n"),
+        "allium.conf:2:18: the environment variable NOPE is not set\n    hint: set it before starting Allium, or write the value here",
+    )
+
+@test fn global_block_and_streams()
+    text := """
+        global
+            admin unix:/run/allium/admin.sock
+            email ops@example.com
+            workers auto
+            error_log stderr level warn
+
+        stream :6432
+            tls /etc/ssl/db.pem /etc/ssl/db.key
+            proxy -> 10.0.1.5:5432
+                connect_timeout 3s
+            idle_timeout 10m
+        """
+    c := ok(text)
+    assert_eq(c.global.len(), 4)
+    assert_eq(c.streams[0].addresses[0].port, 6432)
+    assert_eq(c.summary(), "0 sites, 0 routes, 1 stream")
+
+@test fn value_errors_point_at_the_value()
+    assert_eq(
+        problems("a.example.com\n    files\n    max_body 10MB\n"),
+        "allium.conf:3:14: \"MB\" is not a size unit; use b, kb, mb, gb or tb (lower case)\n    hint: max_body size",
+    )
+    assert_eq(
+        problems("a.example.com\n    proxy -> app.internal\n"),
+        "allium.conf:2:14: \"app.internal\" has no port; write app.internal:80, or http://app.internal for the scheme's default port\n    hint: proxy [match] -> to:target...",
+    )
+
+@test fn try_needs_a_root()
+    assert(problems("a.example.com\n    try \{path}, /index.html\n    files\n").contains("\"try\" needs a root"))
+
+@test fn json_form_round_trips()
+    c := ok(SPEC_EXAMPLE)
+    back := Config.from_json(parse_json(c.to_json().to_text())?)?
+    assert_eq(back, c)

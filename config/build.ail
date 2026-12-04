@@ -1,0 +1,955 @@
+## From a tree of lines to the checked model: what each line means, and every
+## rule a configuration must follow (spec 4.1, 4.3). A rule broken is a
+## problem with a line number; nothing is accepted silently.
+
+## The words that start a route inside a site or route.
+pub ROUTE_HEADS := {"~", "~*", "when"}
+
+## The top-level keywords other than site addresses.
+pub TOP_WORDS := {"global", "upstream", "chain", "stream", "include"}
+
+## The fields a `when` condition can test.
+pub WHEN_FIELDS := {"header", "query", "cookie", "method", "ip", "protocol", "host"}
+
+## The HTTP methods `when method` accepts.
+pub METHODS := {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}
+
+## Builds the model from `tree`. `vars` supplies `env.NAME` values. Includes
+## must already be expanded (`load` does that). Problems go to `ps`; the
+## model is only meaningful when there are none.
+pub fn build(tree Tree, vars Map[str, str], mut ps Problems) Config
+    nodes := substitute(tree.nodes, vars, mut ps)
+    mut c := Config(path: tree.path)
+    mut global_at := 0
+    for n in nodes
+        h := n.head()
+        match h
+            "global" =>
+                if n.tokens.len() > 1
+                    ps.add(
+                        n.file,
+                        n.line,
+                        n.tokens[1].col,
+                        "\"global\" takes no values; put settings on the lines under it",
+                    )
+                if global_at > 0
+                    ps.add_hint(
+                        n.file,
+                        n.line,
+                        n.col,
+                        "a second global block",
+                        "the first is on line {global_at}; merge them",
+                    )
+                global_at = n.line
+                c.global.extend(settings(n.children, "G", false, mut ps))
+            "upstream" => c.upstreams.push(build_upstream(n, mut ps))
+            "chain" =>
+                name := block_name(n, mut ps)
+                c.chains.push(Chain(
+                    name: name,
+                    settings: settings(n.children, "C", false, mut ps),
+                    at: pos(n),
+                ))
+            "stream" =>
+                addrs := addresses(n, "stream", mut ps)
+                c.streams.push(Stream(
+                    addresses: addrs,
+                    settings: settings(n.children, "T", false, mut ps),
+                    at: pos(n),
+                ))
+            "include" => ps.add_hint(
+                n.file,
+                n.line,
+                n.col,
+                "include only works in a file loaded from disk",
+                "use `allium check FILE`, which reads the included files",
+            )
+            _ => c.sites.push(build_site(n, mut ps))
+    check_model(c, mut ps)
+    c
+
+fn pos(n Node) Pos
+    Pos(file: n.file, line: n.line, col: n.col)
+
+## Replaces every `env.NAME` word with the variable's value.
+fn substitute(nodes List[Node], vars Map[str, str], mut ps Problems) List[Node]
+    mut out := List[Node]()
+    for n in nodes
+        mut m := n
+        for mut t in m.tokens
+            if t.kind == TokKind.Word and t.text.starts_with("env.")
+                name := t.text.slice(4, t.text.len())
+                if v := vars.get(name)
+                    t.kind = if needs_quotes(v) then TokKind.Str else TokKind.Word
+                    t.text = v
+                else
+                    ps.add_hint(
+                        n.file,
+                        n.line,
+                        t.col,
+                        "the environment variable {name} is not set",
+                        "set it before starting Allium, or write the value here",
+                    )
+        m.children = substitute(n.children, vars, mut ps)
+        out.push(m)
+    out
+
+## The one name after `upstream` or `chain`.
+fn block_name(n Node, mut ps Problems) str
+    if n.tokens.len() < 2
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "\"{n.head()}\" needs a name",
+            "write `{n.head()} NAME`; sites and routes refer to it by that name",
+        )
+        return ""
+    t := n.tokens[1]
+    if t.kind != TokKind.Word or (read_text("name", t.text) else Value.Text("")) == Value.Text("")
+        ps.add(
+            n.file,
+            n.line,
+            t.col,
+            "\"{t.text}\" is not a name: use letters, digits, '-', '_' and '.'",
+        )
+    if n.tokens.len() > 2 and n.head() == "chain"
+        ps.add(
+            n.file,
+            n.line,
+            n.tokens[2].col,
+            "\"chain\" takes one name; put its settings on the lines under it",
+        )
+    t.text
+
+@allow("expr.match.3") fn build_upstream(n Node, mut ps Problems) Upstream
+    name := block_name(n, mut ps)
+    mut servers := List[Server]()
+    if n.tokens.len() > 2
+        # The short form: `upstream NAME -> a:1, b:2`.
+        if n.tokens[2].kind != TokKind.Arrow
+            ps.add_hint(
+                n.file,
+                n.line,
+                n.tokens[2].col,
+                "unexpected \"{n.tokens[2].text}\"",
+                "write `upstream {name}` with `server` lines under it, or `upstream {name} -> host:port, host:port`",
+            )
+        else
+            mut i := 3
+            if i >= n.tokens.len()
+                ps.add(n.file, n.line, n.tokens[2].col, "\"->\" needs at least one server after it")
+            while i < n.tokens.len()
+                t := n.tokens[i]
+                if t.kind == TokKind.Comma
+                    i += 1
+                    continue
+                if tg := read_target(t.text)
+                    servers.push(Server(target: tg, at: Pos(
+                        file: n.file,
+                        line: n.line,
+                        col: t.col,
+                    )))
+                else err
+                    ps.add(n.file, n.line, t.col, err)
+                i += 1
+    mut rest := List[Node]()
+    for ch in n.children
+        if ch.head() != "server"
+            rest.push(ch)
+            continue
+        sp := spec_in("server", "U") else unreachable("server is an upstream setting")
+        f := fit_spec(sp, ch.tokens, end_col(ch))
+        if f.err != ""
+            ps.add_hint(ch.file, ch.line, f.col, f.err, usage(sp))
+            continue
+        if ch.children.len() > 0
+            ps.add(ch.file, ch.children[0].line, ch.children[0].col, "\"server\" takes no block")
+        tg := match f.values["target"]
+            Value.Dest(t) => t
+            _ => Target()
+        if tg.upstream != ""
+            ps.add_hint(
+                ch.file,
+                ch.line,
+                ch.tokens[1].col,
+                "an upstream's server needs an address, not a name",
+                "write {tg.upstream}:PORT",
+            )
+        weight := match (f.values.get("weight") else Value.Int(1))
+            Value.Int(w) => w
+            _ => 1
+        if weight < 1 or weight > 1000
+            ps.add(ch.file, ch.line, ch.col, "weight must be from 1 to 1000")
+        fails := match (f.values.get("max_fails") else Value.Int(0))
+            Value.Int(m) => m
+            _ => 0
+        servers.push(Server(
+            target: tg,
+            weight: weight,
+            max_fails: fails,
+            backup: f.values.contains("backup"),
+            down: f.values.contains("down"),
+            at: pos(ch),
+        ))
+    st := settings(rest, "U", false, mut ps)
+    if servers.len() == 0 and name != ""
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "upstream \"{name}\" has no servers",
+            "add `server host:port` lines under it",
+        )
+    Upstream(name: name, servers: servers, settings: st, at: pos(n))
+
+## The column just past the end of a node's last token.
+fn end_col(n Node) int
+    if n.tokens.len() == 0
+        return n.col
+    last := n.tokens[n.tokens.len() - 1]
+    last.col + token_text(last).len()
+
+## A site from its address line and block.
+fn build_site(n Node, mut ps Problems) Site
+    h := n.head()
+    if known(h) and n.tokens.len() > 0 and not h.contains(".") and not h.contains(":")
+        where := describe_contexts(contexts_of(h))
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "\"{h}\" is a setting, so it can't start a site",
+            "indent it under a site; it belongs in {where}",
+        )
+        return Site(addresses: [], at: pos(n))
+    mut addrs := addresses(n, "site", mut ps)
+    mut routes := List[Route]()
+    st := items(n.children, "S", false, mut routes, mut ps)
+    check_siblings(routes, mut ps)
+    # `tls` decides HTTPS for every address of the site.
+    if t := find(st, "tls")
+        mode := t.text("mode", "")
+        for mut a in addrs
+            if mode == "off"
+                a.https = false
+                a.redirect_http = false
+            elif not a.https and a.port != 80
+                a.https = true
+    if n.children.len() == 0 and addrs.len() > 0
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "this site has no settings",
+            "indent its settings under it, such as `files` or `proxy -> app:8080`",
+        )
+    Site(addresses: addrs, settings: st, routes: routes, at: pos(n))
+
+## The comma-separated addresses of a site or stream line.
+fn addresses(n Node, what str, mut ps Problems) List[Address]
+    mut out := List[Address]()
+    start := if what == "stream" then 1 else 0
+    if n.tokens.len() <= start
+        ps.add_hint(n.file, n.line, n.col, "\"stream\" needs an address", "write `stream :PORT`")
+    mut want_value := true
+    for i in start..n.tokens.len()
+        t := n.tokens[i]
+        if t.kind == TokKind.Comma
+            if want_value
+                ps.add(n.file, n.line, t.col, "an address is missing before this comma")
+            want_value = true
+            continue
+        if not want_value
+            ps.add_hint(
+                n.file,
+                n.line,
+                t.col,
+                "\"{t.text}\" follows an address without a comma",
+                "separate a {what}'s addresses with commas; settings go on the lines under it",
+            )
+            break
+        want_value = false
+        if t.kind != TokKind.Word
+            ps.add(n.file, n.line, t.col, "a {what} address can't be a quoted string")
+            continue
+        if a := address(t.text, what)
+            out.push(a)
+        else err
+            ps.add(n.file, n.line, t.col, err)
+    out
+
+## One site or stream address (spec 4.1, automatic HTTPS): a domain gets
+## HTTPS on 443 and a redirect from 80; `http://` or port 80 never gets
+## HTTPS; a port alone, `localhost` or an IP address gets plain HTTP.
+@allow("expr.match.3") pub fn address(text str, what str) Address ! str
+    mut s := text
+    mut scheme := ""
+    if s.starts_with("http://")
+        scheme = "http"
+        s = s.slice(7, s.len())
+    elif s.starts_with("https://")
+        scheme = "https"
+        s = s.slice(8, s.len())
+    elif s.contains("://")
+        return "\"{text}\": a {what} address starts with http://, https:// or nothing"
+    if s.ends_with("/")
+        s = s.slice(0, s.len() - 1)
+    if s.contains("/")
+        return "\"{text}\" has a path; a {what} address is a host and port, and paths go in routes"
+    host_text, port_text := split_host_port(s)
+    mut port := 0
+    if port_text != ""
+        port = read_port(port_text)?
+    mut host := ""
+    if host_text != ""
+        host = match read_host(host_text)?
+            Value.Text(h) => h
+            _ => ""
+    if what == "stream"
+        if scheme != ""
+            return "\"{text}\": a stream address is :PORT or HOST:PORT"
+        if port == 0
+            return "\"{text}\" has no port; a stream listens on HOST:PORT or :PORT"
+        return Address(host: host, port: port, text: text)
+    if host == "" and port == 0
+        return "\"{text}\" is not an address"
+    domain := is_domain(host)
+    https := if scheme == "https" then true elif scheme == "http" then false else domain
+        and port != 80
+    if port == 0
+        port = if https then 443 else 80
+    redirect := https and scheme == "" and domain and port == 443
+    Address(host: host, port: port, https: https, redirect_http: redirect, text: text)
+
+## Whether `host` names a domain that can get a public certificate.
+fn is_domain(host str) bool
+    if host == "" or host == "localhost" or host.ends_with(".localhost") or not host.contains(".")
+        return false
+    if host.contains(":")
+        return false
+    not host.replace(".", "").chars().all(|c| c.is_digit())
+
+## "a site or a route", for hints.
+fn describe_contexts(letters str) str
+    mut names := List[str]()
+    for c in letters.chars()
+        name := CONTEXTS.get("{c}") else continue
+        if not names.contains(name)
+            names.push(name)
+    if names.len() <= 1
+        return names.join("")
+    "{names[..names.len() - 1].join(", ")} or {names[names.len() - 1]}"
+
+## The settings of a block with no routes.
+fn settings(nodes List[Node], ctx str, has_root bool, mut ps Problems) List[Setting]
+    mut routes := List[Route]()
+    st := items(nodes, ctx, has_root, mut routes, mut ps)
+    for r in routes
+        ps.add(r.at.file, r.at.line, r.at.col, "routes are only allowed in a site or another route")
+    st
+
+## The settings and routes of a block in context `ctx`.
+@allow("expr.match.3")
+fn items(
+    nodes List[Node],
+    ctx str,
+    has_root bool,
+    mut routes List[Route],
+    mut ps Problems,
+) List[Setting]
+    mut out := List[Setting]()
+    mut seen := Map[str, int]()
+    mut handler := ""
+    mut handler_line := 0
+    root_here := has_root or nodes.any(|n| n.head() == "root")
+    for n in nodes
+        h := n.head()
+        if (ctx == "S" or ctx == "R") and (h.starts_with("/") or ROUTE_HEADS.contains(h))
+            routes.push(build_route(n, root_here, mut ps))
+            continue
+        if h == "include"
+            ps.add_hint(
+                n.file,
+                n.line,
+                n.col,
+                "include only works in a file loaded from disk",
+                "use `allium check FILE`, which reads the included files",
+            )
+            continue
+        sp := spec_in(h, ctx) else
+            unknown(n, ctx, mut ps)
+            continue
+        f := fit_spec(sp, n.tokens, end_col(n))
+        if f.err != ""
+            ps.add_hint(n.file, n.line, f.col, f.err, usage(sp))
+            continue
+        if not sp.many
+            if first := seen.get(h)
+                ps.add_hint(
+                    n.file,
+                    n.line,
+                    n.col,
+                    "\"{h}\" is already set on line {first}",
+                    "a block sets each setting once; remove one of them",
+                )
+                continue
+            seen[h] = n.line
+        mut children := List[Setting]()
+        if n.children.len() > 0
+            if sp.block == ""
+                k := n.children[0]
+                ps.add_hint(
+                    k.file,
+                    k.line,
+                    k.col,
+                    "\"{h}\" takes no block, so this line can't be indented under it",
+                    "line it up with \"{h}\"",
+                )
+            else
+                children = settings(n.children, sp.block, root_here, mut ps)
+        st := Setting(name: h, values: f.values, children: children, at: pos(n))
+        check_setting(st, ctx, mut ps)
+        if HANDLERS.contains(h) and f.values.contains("match")
+            # `proxy /api/* -> app:8080` is a route holding the proxy.
+            m := match f.values["match"]
+                Value.Where(m) => m
+                _ => Matcher.Exact("/")
+            if ctx == "T"
+                ps.add(
+                    n.file,
+                    n.line,
+                    n.tokens[1].col,
+                    "a stream has no paths; write `proxy -> host:port`",
+                )
+                continue
+            mut inner := st
+            inner.values.remove("match")
+            routes.push(Route(matchers: [m], settings: [inner], at: pos(n)))
+            continue
+        if is_handler(st)
+            if handler != ""
+                ps.add_hint(
+                    n.file,
+                    n.line,
+                    n.col,
+                    "\"{h}\" and \"{handler}\" (line {handler_line}) both answer requests here",
+                    "a site or route has one handler; move one of them into a route",
+                )
+            else
+                handler = h
+                handler_line = n.line
+        if h == "try" and not root_here
+            ps.add_hint(
+                n.file,
+                n.line,
+                n.col,
+                "\"try\" needs a root to look for files in",
+                "add `root DIR` to this site or route",
+            )
+        out.push(st)
+    out
+
+## Whether a setting answers requests itself.
+fn is_handler(st Setting) bool
+    HANDLERS.contains(st.name) or (st.name == "redirect" and not st.has("from"))
+
+## The problem for a name that is not a setting of this context.
+fn unknown(n Node, ctx str, mut ps Problems)
+    h := n.head()
+    place := CONTEXTS.get(ctx) else "this block"
+    if known(h)
+        where := describe_contexts(contexts_of(h))
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "\"{h}\" can't be used in {place}",
+            "it belongs in {where}",
+        )
+        return
+    mut names := names_in(ctx)
+    hint := did_you_mean(h, names)
+    if hint != ""
+        ps.add(n.file, n.line, n.col, "unknown setting \"{h}\"{hint}")
+        return
+    if (ctx == "S" or ctx == "R") and (h.starts_with("~") or h.contains("/"))
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "unknown setting \"{h}\"",
+            "a route starts with a path such as /api/* or a pattern such as ~ \\.php$",
+        )
+        return
+    ps.add_hint(
+        n.file,
+        n.line,
+        n.col,
+        "unknown setting \"{h}\"",
+        "docs/config.md lists every setting; `allium import` converts nginx directives",
+    )
+
+## Rules on one setting's values that the form can't say.
+@allow("expr.match.3") fn check_setting(st Setting, ctx str, mut ps Problems)
+    at := st.at
+    match st.name
+        "redirect" =>
+            code := match (st.get("status") else Value.Status(301))
+                Value.Status(c) => c
+                _ => 301
+            if not [301, 302, 303, 307, 308].contains(code)
+                ps.add(
+                    at.file,
+                    at.line,
+                    at.col,
+                    "a redirect's status is 301, 302, 303, 307 or 308, not {code}",
+                )
+        "header" | "header_up" | "header_down" =>
+            name := st.text("name", "")
+            removing := name.starts_with("-")
+            if removing and st.has("value")
+                ps.add_hint(
+                    at.file,
+                    at.line,
+                    at.col,
+                    "\"{name}\" removes the header, so it takes no value",
+                    "write `{st.name} {name}` to remove it, or drop the '-' to set it",
+                )
+            if not removing and not st.has("value")
+                ps.add_hint(
+                    at.file,
+                    at.line,
+                    at.col,
+                    "\"{st.name} {name}\" needs a value",
+                    "write `{st.name} {name} VALUE`, or `{st.name} -{name}` to remove the header",
+                )
+        "tls" =>
+            has_cert := st.children.any(|c| c.name == "cert")
+            has_key := st.children.any(|c| c.name == "key")
+            if has_cert != has_key
+                ps.add(at.file, at.line, at.col, "a tls block needs both cert and key, or neither")
+            if st.has("cert") and has_cert
+                ps.add(
+                    at.file,
+                    at.line,
+                    at.col,
+                    "the certificate is given twice: on the tls line and in its block",
+                )
+        "compress" =>
+            if algos := st.get("algorithms")
+                match algos
+                    Value.Many(items) =>
+                        if items.len() > 1 and items.contains(Value.Text("off"))
+                            ps.add(
+                                at.file,
+                                at.line,
+                                at.col,
+                                "\"off\" can't be combined with algorithms",
+                            )
+                    _ => nothing()
+        "cors" =>
+            if o := st.get("origins")
+                match o
+                    Value.Many(items) =>
+                        if items.len() > 1 and items.contains(Value.Text("off"))
+                            ps.add(
+                                at.file,
+                                at.line,
+                                at.col,
+                                "\"off\" can't be combined with origins",
+                            )
+                    _ => nothing()
+        "workers" | "retries" | "keepalive" | "fail_after" | "max_connections" | "history" =>
+            if v := st.get(if st.name == "workers" then "count" else "int")
+                if v == Value.Int(0) and st.name != "retries"
+                    ps.add(at.file, at.line, at.col, "\"{st.name}\" must be at least 1")
+        "threshold" =>
+            if v := st.get("float")
+                match v
+                    Value.Float(x) =>
+                        if x < 0.0 or x > 1.0
+                            ps.add(at.file, at.line, at.col, "threshold is between 0 and 1")
+                    _ => nothing()
+        _ => nothing()
+
+## A route from its matcher line and block.
+fn build_route(n Node, has_root bool, mut ps Problems) Route
+    matchers := route_matchers(n, mut ps)
+    mut routes := List[Route]()
+    st := items(n.children, "R", has_root, mut routes, mut ps)
+    if n.children.len() == 0
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "this route has no settings",
+            "indent its settings under it",
+        )
+    check_siblings(routes, mut ps)
+    Route(matchers: matchers, settings: st, routes: routes, at: pos(n))
+
+## The matchers of a route line: paths and patterns separated by commas, or
+## one `when` with conditions joined by `and`.
+@allow("expr.match.3") fn route_matchers(n Node, mut ps Problems) List[Matcher]
+    if n.head() == "when"
+        return [Matcher.When(conditions(n, mut ps))]
+    mut out := List[Matcher]()
+    mut i := 0
+    while i < n.tokens.len()
+        t := n.tokens[i]
+        if t.kind == TokKind.Comma
+            i += 1
+            continue
+        if t.kind == TokKind.Word and t.text == "when"
+            ps.add_hint(
+                n.file,
+                n.line,
+                t.col,
+                "\"when\" can't follow a path on the same line",
+                "nest the when route under the path route",
+            )
+            return out
+        if t.kind == TokKind.Arrow
+            ps.add_hint(
+                n.file,
+                n.line,
+                t.col,
+                "a route line holds only paths",
+                "put `proxy -> ...` on the line under it, or write `proxy PATH -> ...`",
+            )
+            return out
+        before := i
+        v := read_match(n.tokens, mut i) else err
+            ps.add(n.file, n.line, t.col, err)
+            return out
+        if i == before
+            i += 1
+        match v
+            Value.Where(m) => out.push(m)
+            _ => nothing()
+        if i < n.tokens.len() and n.tokens[i].kind != TokKind.Comma
+            ps.add_hint(
+                n.file,
+                n.line,
+                n.tokens[i].col,
+                "unexpected \"{n.tokens[i].text}\"",
+                "separate a route's paths with commas; settings go on the lines under it",
+            )
+            return out
+    out
+
+## The conditions of a `when` line.
+fn conditions(n Node, mut ps Problems) List[Cond]
+    toks := n.tokens
+    mut out := List[Cond]()
+    mut i := 1
+    if toks.len() < 2
+        ps.add_hint(
+            n.file,
+            n.line,
+            n.col,
+            "\"when\" needs a condition",
+            "such as `when header X-Beta = 1` or `when method POST`",
+        )
+        return out
+    while i < toks.len()
+        t := toks[i]
+        field := t.text
+        if not WHEN_FIELDS.contains(field)
+            ps.add(
+                n.file,
+                n.line,
+                t.col,
+                "\"{field}\" is not something \"when\" can test{did_you_mean(field, WHEN_FIELDS.to_list())}",
+            )
+            return out
+        i += 1
+        mut name := ""
+        if field == "header" or field == "query" or field == "cookie"
+            if i >= toks.len() or toks[i].kind != TokKind.Word
+                ps.add(
+                    n.file,
+                    n.line,
+                    t.col,
+                    "\"{field}\" needs a name, as in `when {field} NAME = VALUE`",
+                )
+                return out
+            name = toks[i].text
+            i += 1
+        mut values := List[str]()
+        need_values := not (field == "header" or field == "query" or field == "cookie")
+        if not need_values and i < toks.len() and toks[i].text == "="
+            i += 1
+            if i >= toks.len()
+                ps.add(n.file, n.line, toks[i - 1].col, "\"=\" needs a value after it")
+                return out
+        elif not need_values and i < toks.len() and toks[i].text != "and"
+            ps.add_hint(
+                n.file,
+                n.line,
+                toks[i].col,
+                "expected \"=\" or \"and\", found \"{toks[i].text}\"",
+                "write `when {field} {name} = VALUE`, or `when {field} {name}` to test that it is present",
+            )
+            return out
+        if need_values or (i > 0 and toks[i - 1].text == "=")
+            while i < toks.len() and toks[i].text != "and"
+                v := toks[i]
+                if v.kind == TokKind.Comma
+                    i += 1
+                    continue
+                values.push(v.text)
+                if not check_cond_value(field, v.text, n, v.col, mut ps)
+                    return out
+                i += 1
+            if values.len() == 0
+                ps.add(n.file, n.line, t.col, "\"{field}\" needs at least one value")
+        out.push(Cond(field: field, name: name, values: values))
+        if i < toks.len() and toks[i].text == "and"
+            i += 1
+            if i >= toks.len()
+                ps.add(n.file, n.line, toks[i - 1].col, "\"and\" needs another condition after it")
+    out
+
+fn check_cond_value(field str, v str, n Node, col int, mut ps Problems) bool
+    match field
+        "method" =>
+            if not METHODS.contains(v)
+                ps.add(
+                    n.file,
+                    n.line,
+                    col,
+                    "\"{v}\" is not an HTTP method{did_you_mean(v.to_upper(), METHODS.to_list())}",
+                )
+                return false
+        "ip" =>
+            _ := read_text("cidr", v) else err
+                ps.add(n.file, n.line, col, err)
+                return false
+        "protocol" =>
+            if not ["http", "https", "h1", "h2", "h3"].contains(v)
+                ps.add(
+                    n.file,
+                    n.line,
+                    col,
+                    "\"{v}\" is not a protocol; use http, https, h1, h2 or h3",
+                )
+                return false
+        "host" =>
+            _ := read_host(v) else err
+                ps.add(n.file, n.line, col, err)
+                return false
+        _ => nothing()
+    true
+
+## Rules across the routes of one block: no route defined twice, and no two
+## `when` routes that could both match with the same rank (spec 4.1: order in
+## the file never changes routing).
+@allow("expr.match.3") fn check_siblings(routes List[Route], mut ps Problems)
+    mut seen := Map[str, int]()
+    for r in routes
+        for m in r.matchers
+            match m
+                Matcher.When(_) => nothing()
+                _ =>
+                    key := m.text()
+                    if first := seen.get(key)
+                        ps.add_hint(
+                            r.at.file,
+                            r.at.line,
+                            r.at.col,
+                            "the route {key} is already defined on line {first}",
+                            "merge the two routes",
+                        )
+                    else
+                        seen[key] = r.at.line
+    whens := routes.filter(|r| r.matchers.len() == 1 and is_when(r.matchers[0]))
+    for i in 0..whens.len()
+        for j in i + 1..whens.len()
+            a := conds_of(whens[i].matchers[0])
+            b := conds_of(whens[j].matchers[0])
+            if a.len() == b.len() and not disjoint(a, b)
+                r := whens[j]
+                ps.add_hint(
+                    r.at.file,
+                    r.at.line,
+                    r.at.col,
+                    "this when route and the one on line {whens[i].at.line} can both match the same request",
+                    "make them test different values of one field, or nest one inside the other",
+                )
+
+@allow("expr.match.3") fn is_when(m Matcher) bool
+    match m
+        Matcher.When(_) => true
+        _ => false
+
+@allow("expr.match.3") fn conds_of(m Matcher) List[Cond]
+    match m
+        Matcher.When(cs) => cs
+        _ => []
+
+## Whether no request can satisfy both condition lists: some field is tested
+## by both for values that don't overlap.
+pub fn disjoint(a List[Cond], b List[Cond]) bool
+    for x in a
+        for y in b
+            if x.field == y.field and x.name == y.name and x.values.len() > 0 and y.values.len() > 0
+                if not x.values.any(|v| y.values.contains(v))
+                    return true
+    false
+
+## Rules across the whole configuration: unique names, references that
+## resolve, and addresses no two sites share.
+fn check_model(c Config, mut ps Problems)
+    mut ups := Map[str, Pos]()
+    for u in c.upstreams
+        if u.name == ""
+            continue
+        if first := ups.get(u.name)
+            ps.add(
+                u.at.file,
+                u.at.line,
+                u.at.col,
+                "upstream \"{u.name}\" is already defined on line {first.line}",
+            )
+        else
+            ups[u.name] = u.at
+    mut chains := Map[str, Pos]()
+    for ch in c.chains
+        if ch.name == ""
+            continue
+        if first := chains.get(ch.name)
+            ps.add(
+                ch.at.file,
+                ch.at.line,
+                ch.at.col,
+                "chain \"{ch.name}\" is already defined on line {first.line}",
+            )
+        else
+            chains[ch.name] = ch.at
+    up_names := ups.keys()
+    chain_names := chains.keys()
+    for ch in c.chains
+        check_refs(ch.settings, up_names, chain_names, mut ps)
+    for st in c.streams
+        check_refs(st.settings, up_names, chain_names, mut ps)
+    for s in c.sites
+        check_refs(s.settings, up_names, chain_names, mut ps)
+        check_route_refs(s.routes, up_names, chain_names, mut ps)
+    check_chain_cycles(c, mut ps)
+    # Two sites answering on the same host and port.
+    mut taken := Map[str, Pos]()
+    for s in c.sites
+        for a in s.addresses
+            key := "{a.host}:{a.port}"
+            if first := taken.get(key)
+                where := if a.host == "" then "port {a.port}" else "{a.host} on port {a.port}"
+                ps.add_hint(
+                    s.at.file,
+                    s.at.line,
+                    s.at.col,
+                    "{where} is already served by the site on line {first.line}",
+                    "each host and port belongs to one site; merge the two sites",
+                )
+            else
+                taken[key] = s.at
+    mut ports := Map[int, Pos]()
+    for s in c.sites
+        for a in s.addresses
+            ports[a.port] = s.at
+    for st in c.streams
+        for a in st.addresses
+            if first := ports.get(a.port)
+                ps.add(
+                    st.at.file,
+                    st.at.line,
+                    st.at.col,
+                    "port {a.port} is already used by the site on line {first.line}",
+                )
+
+fn check_route_refs(routes List[Route], ups List[str], chains List[str], mut ps Problems)
+    for r in routes
+        check_refs(r.settings, ups, chains, mut ps)
+        check_route_refs(r.routes, ups, chains, mut ps)
+
+## Every `use` names a chain and every proxy target that is a name names an
+## upstream.
+@allow("expr.match.3")
+fn check_refs(list List[Setting], ups List[str], chains List[str], mut ps Problems)
+    for st in list
+        if st.name == "use"
+            for v in many_of(st.get("chains"))
+                name := text_of(v)
+                if not chains.contains(name)
+                    ps.add(
+                        st.at.file,
+                        st.at.line,
+                        st.at.col,
+                        "no chain is named \"{name}\"{did_you_mean(name, chains)}",
+                    )
+        if HANDLERS.contains(st.name) or st.name == "server"
+            for v in many_of(st.get("to"))
+                match v
+                    Value.Dest(t) =>
+                        if t.upstream != "" and not ups.contains(t.upstream)
+                            hint := did_you_mean(t.upstream, ups)
+                            if hint != ""
+                                ps.add(
+                                    st.at.file,
+                                    st.at.line,
+                                    st.at.col,
+                                    "no upstream is named \"{t.upstream}\"{hint}",
+                                )
+                            else
+                                ps.add_hint(
+                                    st.at.file,
+                                    st.at.line,
+                                    st.at.col,
+                                    "no upstream is named \"{t.upstream}\"",
+                                    "define `upstream {t.upstream}`, or write the backend as host:port",
+                                )
+                    _ => nothing()
+        check_refs(st.children, ups, chains, mut ps)
+
+## The items of a list value, or the value alone.
+@allow("expr.match.3") pub fn many_of(v Value?) List[Value]
+    x := v else return []
+    match x
+        Value.Many(items) => items
+        _ => [x]
+
+## The text of a text value, or "".
+@allow("expr.match.3") pub fn text_of(v Value) str
+    match v
+        Value.Text(s) => s
+        _ => ""
+
+## A chain that uses itself, directly or through others, is an error.
+fn check_chain_cycles(c Config, mut ps Problems)
+    mut uses := Map[str, List[str]]()
+    for ch in c.chains
+        mut names := List[str]()
+        for st in find_all(ch.settings, "use")
+            for v in many_of(st.get("chains"))
+                names.push(text_of(v))
+        uses[ch.name] = names
+    for ch in c.chains
+        mut stack := uses.get(ch.name) else []
+        mut seen := Set[str]()
+        while next := stack.pop()
+            if next == ch.name
+                ps.add_hint(
+                    ch.at.file,
+                    ch.at.line,
+                    ch.at.col,
+                    "chain \"{ch.name}\" uses itself",
+                    "a chain can't include itself, directly or through other chains",
+                )
+                break
+            if seen.add(next)
+                stack.extend(uses.get(next) else [])
+
+## Does nothing: the arm of a match that needs no action.
+pub fn nothing()
+    return

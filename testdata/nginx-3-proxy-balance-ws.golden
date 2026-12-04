@@ -1,0 +1,18 @@
+# Reference config 3: a reverse proxy with load balancing, health checks and WebSocket.
+upstream backend
+    balance least-conn
+    server 10.0.0.11:8080 weight 2 max_fails 3
+    server 10.0.0.12:8080 max_fails 3
+    server 10.0.0.13:8080 backup
+    keepalive 32
+    fail_timeout 30s
+
+http://lb.example.com
+    proxy -> backend
+        header_up X-Forwarded-For {forwarded_for}
+        connect_timeout 5s
+        read_timeout 3600s
+        retries 2
+    /healthz
+        log off
+        respond 200 ok

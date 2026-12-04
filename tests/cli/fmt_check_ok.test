@@ -1,0 +1,4 @@
+# A formatted file passes `fmt --check` silently.
+args: fmt --check tests/cli/data/minimal.conf
+exit: 0
+---

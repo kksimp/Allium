@@ -1,46 +1,58 @@
-## The configuration module: parser, model, validation, `fmt` and `import`
-## (spec sections 4 and M1).
+## The configuration module: the `allium.conf` format, its parser and checks,
+## the structured model, the formatter and the nginx importer (spec section 4,
+## milestone M1). docs/config.md is the reference for the format.
 ##
-## M0 placeholder. Milestone M1 replaces the body of this module with the real
-## parser and model. Two names are the contract the rest of Allium relies on,
-## and M1 keeps them:
+## The entry points the rest of Allium uses:
 ##
-## - `load(path) Config ! ConfigError` reads and validates one file.
-## - `ConfigError` displays as `FILE:LINE:COL: message`.
+## - `load(path) Config ! ConfigError` reads a file (and its includes),
+##   checks it in full, and gives the model. `allium check` and `allium run`.
+## - `parse(text, path)` does the same for text already in memory.
+## - `format(text, path)` gives the canonical layout. `allium fmt`.
+## - `import_nginx(path)` converts an nginx configuration. `allium import`.
+##
+## A `ConfigError` displays as `FILE:LINE:COL: message`, one line per problem,
+## with an indented `hint:` line where a fix is known.
 
-## A loaded configuration. M1 replaces the fields with the structured model of
-## spec 4.5 (sites, routes, upstreams, chains, certificates, globals).
-pub struct Config
-    ## The file it was read from.
-    pub path str
-    ## Lines that are neither blank nor comments.
-    pub settings int
+## The deepest include nesting allowed.
+pub MAX_INCLUDE_DEPTH := 16
 
-## A configuration that cannot be used, with the place it went wrong. A
-## problem with the whole file (line 0) shows as `FILE: message`.
-pub error struct ConfigError "{self.place()}: {self.message}"
-    pub path str
-    pub line int
-    pub col int
-    pub message str
-
-## `FILE:LINE:COL`, or `FILE` for a problem with the whole file.
-pub fn ConfigError.place(self) str
-    if self.line == 0
-        return self.path
-    "{self.path}:{self.line}:{self.col}"
-
-## Reads the configuration at `path`. In M0 it only checks that the file can
-## be read as text and counts its settings; M1 parses and validates it.
+## Reads, checks and builds the configuration at `path`.
 pub fn load(path str) Config ! ConfigError
-    text := fs.read_text(path) else err
-        return ConfigError(
-            path: path,
-            line: 0,
-            col: 0,
-            message: "can't read the file: {why(err.kind)}",
-        )
-    Config(path: path, settings: count_settings(text))
+    text := read_config(path)?
+    mut ps := Problems()
+    mut files := [path]
+    tree := parse_tree(text, path, mut ps)
+    nodes := expand(tree.nodes, path, 0, mut files, mut ps)
+    vars := env_vars(nodes)
+    mut c := build(Tree(path: path, nodes: nodes, tail: tree.tail), vars, mut ps)
+    if ps.any()
+        return ps.error()
+    c.files = files
+    c
+
+## Checks and builds a configuration from `text`, read as the file `path`.
+## `include` is not allowed here, since nothing is read from disk.
+pub fn parse(text str, path str) Config ! ConfigError
+    mut ps := Problems()
+    tree := parse_tree(text, path, mut ps)
+    parse_tree_with(tree, env_vars(tree.nodes), mut ps)
+
+## As `parse`, with `vars` as the only environment variables.
+pub fn parse_with(text str, path str, vars Map[str, str]) Config ! ConfigError
+    mut ps := Problems()
+    tree := parse_tree(text, path, mut ps)
+    parse_tree_with(tree, vars, mut ps)
+
+fn parse_tree_with(tree Tree, vars Map[str, str], mut ps Problems) Config ! ConfigError
+    c := build(tree, vars, mut ps)
+    if ps.any()
+        return ps.error()
+    c
+
+## The text of a configuration file, or the error naming why it can't be read.
+fn read_config(path str) str ! ConfigError
+    fs.read_text(path) else err
+        return file_error(path, "can't read the file: {why(err.kind)}")
 
 fn why(k fs.IoKind) str
     match k
@@ -50,26 +62,82 @@ fn why(k fs.IoKind) str
         InvalidUtf8 => "it is not UTF-8 text"
         Exists | NotDir | NotEmpty | Other => "{k}"
 
-## The number of lines that are neither blank nor `#` comments.
-pub fn count_settings(text str) int
-    mut n := 0
-    for line in text.lines()
-        t := line.trim()
-        if t != "" and not t.starts_with("#")
-            n += 1
-    n
+## The values of the environment variables the nodes name as `env.NAME`.
+fn env_vars(nodes List[Node]) Map[str, str]
+    mut out := Map[str, str]()
+    collect_env(nodes, mut out)
+    out
 
-@test fn counts_settings_not_comments()
-    assert_eq(count_settings("# a\n\nsite\n    root /srv\n"), 2)
-    assert_eq(count_settings(""), 0)
+fn collect_env(nodes List[Node], mut out Map[str, str])
+    for n in nodes
+        for t in n.tokens
+            if t.kind == TokKind.Word and t.text.starts_with("env.")
+                name := t.text.slice(4, t.text.len())
+                if v := env.get(name)
+                    out[name] = v
+        collect_env(n.children, mut out)
+
+## Replaces each `include PATTERN...` line with the entries of the files it
+## names. Patterns are relative to the including file's directory; a pattern
+## with `*` or `?` may match nothing, a plain path must exist. A file is
+## included at most once.
+fn expand(nodes List[Node], from str, depth int, mut files List[str], mut ps Problems) List[Node]
+    mut out := List[Node]()
+    for n in nodes
+        if n.head() != "include"
+            mut m := n
+            m.children = expand(n.children, from, depth, mut files, mut ps)
+            out.push(m)
+            continue
+        if n.children.len() > 0
+            ps.add(n.file, n.children[0].line, n.children[0].col, "\"include\" takes no block")
+        if n.tokens.len() < 2
+            ps.add_hint(
+                n.file,
+                n.line,
+                n.col,
+                "\"include\" needs a file or pattern",
+                "such as `include sites/*.conf`",
+            )
+            continue
+        if depth >= MAX_INCLUDE_DEPTH
+            ps.add(n.file, n.line, n.col, "includes are nested more than {MAX_INCLUDE_DEPTH} deep")
+            continue
+        for t in n.tokens[1..]
+            if t.kind == TokKind.Comma
+                continue
+            full := path.join(path.dir(from), t.text)
+            wild := t.text.contains("*") or t.text.contains("?")
+            matches := if wild then fs.glob(full) else [full]
+            for f in matches
+                if files.contains(f)
+                    ps.add_hint(
+                        n.file,
+                        n.line,
+                        t.col,
+                        "{f} is already included",
+                        "each file is included once; an include cycle also ends here",
+                    )
+                    continue
+                text := fs.read_text(f) else err
+                    ps.add(n.file, n.line, t.col, "can't include {f}: {why(err.kind)}")
+                    continue
+                files.push(f)
+                sub := parse_tree(text, f, mut ps)
+                out.extend(expand(sub.nodes, f, depth + 1, mut files, mut ps))
+    out
+
+## The canonical layout of `text` (`allium fmt`). Only the syntax has to be
+## valid: formatting never needs the settings to be right.
+pub fn format(text str, path str) str ! ConfigError
+    mut ps := Problems()
+    tree := parse_tree(text, path, mut ps)
+    if ps.any()
+        return ps.error()
+    write_tree(tree)
 
 @test fn error_names_the_place()
     e := ConfigError(path: "allium.conf", line: 9, col: 5, message: "unknown setting")
     assert_eq("{e}", "allium.conf:9:5: unknown setting")
-    f := ConfigError(
-        path: "allium.conf",
-        line: 0,
-        col: 0,
-        message: "can't read the file: it does not exist",
-    )
+    f := file_error("allium.conf", "can't read the file: it does not exist")
     assert_eq("{f}", "allium.conf: can't read the file: it does not exist")

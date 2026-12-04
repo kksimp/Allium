@@ -1,0 +1,14 @@
+# Reference config 5: a TLS-terminating TCP stream proxy plus a rate-limited API.
+upstream db
+    server 10.0.1.5:5432
+
+http://api.example.com:8080
+    /v1/*
+        limit 10/s per ip burst 20 nodelay
+        proxy -> http://127.0.0.1:9000
+
+stream :6432
+    tls /etc/ssl/db.pem /etc/ssl/db.key
+    proxy -> db
+        connect_timeout 3s
+    idle_timeout 10m

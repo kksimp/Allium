@@ -1,0 +1,385 @@
+## Value kinds: how a token is read as a duration, a size, a rate, an
+## address and so on. Each reader returns the typed value or the text of the
+## problem, written to be shown after `FILE:LINE:COL: `.
+
+## Every kind a setting's form may name (see `schema.ail`).
+pub KINDS := {
+    "any",
+    "str",
+    "word",
+    "name",
+    "int",
+    "float",
+    "duration",
+    "size",
+    "rate",
+    "bool",
+    "status",
+    "target",
+    "addr",
+    "url",
+    "path",
+    "cidr",
+    "hostname",
+    "match",
+}
+
+## Reads one value of `kind` from `toks` at `i`, moving `i` past it.
+pub fn read_kind(kind str, toks List[Token], mut i int) Value ! str
+    if i >= toks.len()
+        return "expected {kind_name(kind)} here"
+    t := toks[i]
+    if t.kind == TokKind.Comma or t.kind == TokKind.Arrow
+        return "expected {kind_name(kind)}, found \"{t.text}\""
+    if kind == "match"
+        return read_match(toks, mut i)
+    if t.kind == TokKind.Str
+        and kind != "any"
+        and kind != "str"
+        and kind != "path"
+        and kind != "url"
+        return "expected {kind_name(kind)}, found a quoted string"
+    s := t.text
+    v := read_text(kind, s)?
+    i += 1
+    v
+
+## Reads one word or string as `kind`.
+pub fn read_text(kind str, s str) Value ! str
+    match kind
+        "any" | "str" | "path" => Value.Text(s)
+        "word" => Value.Text(s)
+        "name" => read_name(s)
+        "int" => Value.Int(read_int(s)?)
+        "float" => Value.Float(s.to_float() else return "\"{s}\" is not a number")
+        "duration" => Value.Duration(read_duration(s)?)
+        "size" => Value.Size(read_size(s)?)
+        "rate" => read_rate(s)
+        "bool" => read_bool(s)
+        "status" => read_status(s)
+        "target" => Value.Dest(read_target(s)?)
+        "addr" => read_addr(s)
+        "url" => read_url(s)
+        "cidr" => read_cidr(s)
+        "hostname" => read_host(s)
+        _ => unreachable("unknown value kind {kind}")
+
+## How a kind is described in a problem: "a duration".
+pub fn kind_name(kind str) str
+    match kind
+        "any" | "str" => "a value"
+        "word" => "a word"
+        "name" => "a name"
+        "int" => "a whole number"
+        "float" => "a number"
+        "duration" => "a duration (such as 500ms, 10s, 5m, 1h)"
+        "size" => "a size (such as 512b, 64kb, 10mb, 1gb)"
+        "rate" => "a rate (such as 10/s, 100/min, 5000/hour)"
+        "bool" => "on or off"
+        "status" => "an HTTP status code"
+        "target" => "an address to send to (such as app:8080 or http://app:8080)"
+        "addr" => "an address (such as :8080, 127.0.0.1:2019 or unix:/run/allium.sock)"
+        "url" => "a URL"
+        "path" => "a path"
+        "cidr" => "an IP address or range (such as 10.0.0.0/8)"
+        "hostname" => "a host name"
+        "match" => "a path (such as /api/*) or a pattern (such as ~ \\.php$)"
+        _ => kind
+
+fn read_name(s str) Value ! str
+    if s == ""
+        return "expected a name"
+    for c in s.chars()
+        if not (c.is_alpha() or c.is_digit() or c == '_' or c == '-' or c == '.')
+            return "\"{s}\" is not a name: use letters, digits, '-', '_' and '.'"
+    Value.Text(s)
+
+## A non-negative whole number.
+pub fn read_int(s str) int ! str
+    if s == "" or not s.chars().all(|c| c.is_digit())
+        return "\"{s}\" is not a whole number"
+    if s.len() > 18
+        return "\"{s}\" is too large"
+    s.to_int() else return "\"{s}\" is not a whole number"
+
+## The digits at the start of `cs` from `i`, and the index after them.
+fn digits(cs List[char], i int)(int, int)
+    mut j := i
+    mut n := 0
+    while j < cs.len() and cs[j].is_digit() and j - i < 15
+        n = n * 10 + (cs[j].to_digit(10) else 0)
+        j += 1
+    (n, j)
+
+## A duration in milliseconds: one or more `NUMBER UNIT` parts, units `ms`,
+## `s`, `m`, `h`, `d` and `w`: `500ms`, `10s`, `1h30m`.
+pub fn read_duration(s str) int ! str
+    cs := s.chars()
+    if cs.len() == 0
+        return "expected a duration"
+    mut i := 0
+    mut total := 0
+    while i < cs.len()
+        n, j := digits(cs, i)
+        if j == i
+            return "\"{s}\" is not a duration; write a number and a unit: 500ms, 10s, 5m, 2h, 1d"
+        mut k := j
+        while k < cs.len() and cs[k].is_alpha()
+            k += 1
+        unit := cs[j..k].join("")
+        mult := match unit
+            "ms" => 1
+            "s" => 1000
+            "m" => 60000
+            "h" => 3600000
+            "d" => 86400000
+            "w" => 604800000
+            "" => return "\"{s}\" needs a unit: write {n}s for seconds, or {n}ms, {n}m, {n}h"
+            _ => return "\"{unit}\" is not a duration unit; use ms, s, m, h, d or w"
+        if n > 1000000000
+            return "\"{s}\" is too long a duration"
+        total += n * mult
+        i = k
+    total
+
+## A size in bytes: `NUMBER UNIT` with `b`, `kb`, `mb`, `gb` or `tb`, each
+## 1024 times the one before: `512b`, `64kb`, `10mb`.
+pub fn read_size(s str) int ! str
+    cs := s.chars()
+    n, j := digits(cs, 0)
+    if j == 0
+        return "\"{s}\" is not a size; write a number and a unit: 512b, 64kb, 10mb, 1gb"
+    unit := cs[j..].join("")
+    mult := match unit
+        "b" => 1
+        "kb" => 1024
+        "mb" => 1048576
+        "gb" => 1073741824
+        "tb" => 1099511627776
+        "" => return "\"{s}\" needs a unit: write {n}b for bytes, or {n}kb, {n}mb, {n}gb"
+        _ => return "\"{unit}\" is not a size unit; use b, kb, mb, gb or tb (lower case)"
+    if n > 1000000
+        return "\"{s}\" is too large a size; use a larger unit"
+    n * mult
+
+## A rate: `COUNT/UNIT` with unit `s`, `min`, `hour` or `day`.
+pub fn read_rate(s str) Value ! str
+    parts := s.split("/")
+    if parts.len() != 2
+        return "\"{s}\" is not a rate; write a count and a period: 10/s, 100/min, 5000/hour, 1000000/day"
+    count := read_int(parts[0]) else return "\"{s}\" is not a rate; the count before '/' must be a whole number"
+    per := match parts[1]
+        "s" | "sec" | "second" => 1000
+        "m" | "min" | "minute" => 60000
+        "h" | "hour" => 3600000
+        "d" | "day" => 86400000
+        _ => return "\"{parts[1]}\" is not a rate period; use s, min, hour or day"
+    Value.Rate(count: count, per_ms: per)
+
+fn read_bool(s str) Value ! str
+    match s
+        "on" => Value.Bool(true)
+        "off" => Value.Bool(false)
+        "true" | "yes" | "enabled" => return "write on rather than \"{s}\""
+        "false" | "no" | "disabled" => return "write off rather than \"{s}\""
+        _ => return "expected on or off, found \"{s}\""
+
+fn read_status(s str) Value ! str
+    n := read_int(s) else return "\"{s}\" is not an HTTP status code"
+    if n < 100 or n > 599
+        return "{n} is not an HTTP status code (100 to 599)"
+    Value.Status(n)
+
+## A port number, 1 to 65535.
+pub fn read_port(s str) int ! str
+    n := read_int(s) else return "\"{s}\" is not a port number"
+    if n < 1 or n > 65535
+        return "port {n} is out of range (1 to 65535)"
+    n
+
+## Splits `host:port` (or `[v6]:port`) into the host and port text. The port
+## is "" when there is none.
+pub fn split_host_port(s str)(str, str)
+    if s.starts_with("[")
+        close := s.find("]") else return (s, "")
+        host := s.slice(1, close)
+        rest := s.slice(close + 1, s.len())
+        if rest.starts_with(":")
+            return (host, rest.slice(1, rest.len()))
+        return (host, "")
+    i := s.rfind(":") else return (s, "")
+    if s.count(":") > 1
+        return (s, "")
+    (s.slice(0, i), s.slice(i + 1, s.len()))
+
+fn default_port(scheme str) int
+    match scheme
+        "https" | "grpcs" | "wss" => 443
+        _ => 80
+
+## A backend: `host:port`, `:port` (this machine), `SCHEME://host[:port][/path]`
+## with scheme http, https, h2c, grpc, grpcs, ws or wss, `unix:/path`, or the
+## name of an upstream.
+pub fn read_target(s str) Target ! str
+    if s.starts_with("unix:")
+        p := s.slice(5, s.len())
+        if p == "" or not (p.starts_with("/") or p.starts_with("@"))
+            return "\"{s}\": a socket address is unix:/absolute/path"
+        return Target(scheme: "unix", path: p)
+    if s.contains("://")
+        parts := s.split("://", 2)
+        scheme := parts[0]
+        if not ["http", "https", "h2c", "grpc", "grpcs", "ws", "wss"].contains(scheme)
+            return "\"{scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss"
+        rest := parts[1]
+        slash := rest.find("/") else rest.len()
+        hp := rest.slice(0, slash)
+        path := rest.slice(slash, rest.len())
+        host, port_text := split_host_port(hp)
+        if host == ""
+            return "\"{s}\" has no host"
+        port := if port_text == "" then default_port(scheme) else read_port(port_text)?
+        return Target(scheme: scheme, host: host, port: port, path: path)
+    host, port_text := split_host_port(s)
+    if port_text == ""
+        if s.contains(".") or s.contains(":")
+            return "\"{s}\" has no port; write {s}:80, or http://{s} for the scheme's default port"
+        read_name(s)?
+        return Target(scheme: "", upstream: s)
+    port := read_port(port_text)?
+    Target(scheme: "http", host: if host == "" then "127.0.0.1" else host, port: port)
+
+## An address to listen on: `:port`, `host:port` or `unix:/path`.
+fn read_addr(s str) Value ! str
+    if s.starts_with("unix:")
+        if s.len() < 7
+            return "\"{s}\": a socket address is unix:/absolute/path"
+        return Value.Text(s)
+    host, port_text := split_host_port(s)
+    if port_text == ""
+        return "\"{s}\" has no port; write {s}:PORT or :PORT"
+    read_port(port_text)?
+    if host.contains("/")
+        return "\"{s}\" is not an address"
+    Value.Text(s)
+
+fn read_url(s str) Value ! str
+    if not (s.starts_with("http://") or s.starts_with("https://"))
+        return "\"{s}\" is not a URL; it must start with http:// or https://"
+    Value.Text(s)
+
+## An IPv4 or IPv6 address, optionally with `/BITS`, or `all`.
+fn read_cidr(s str) Value ! str
+    if s == "all"
+        return Value.Text(s)
+    parts := s.split("/")
+    if parts.len() > 2
+        return "\"{s}\" is not an IP address or range"
+    ip := parts[0]
+    max_bits := if ip.contains(":") then 128 else 32
+    if ip.contains(":")
+        for c in ip.chars()
+            if not (c.is_digit() or c == ':' or c == '.' or ('a' <= c.to_lower() and c.to_lower() <= 'f'))
+                return "\"{s}\" is not an IP address or range"
+    else
+        octets := ip.split(".")
+        if octets.len() != 4
+            return "\"{s}\" is not an IP address or range"
+        for o in octets
+            n := read_int(o) else return "\"{s}\" is not an IP address or range"
+            if n > 255
+                return "\"{s}\" is not an IP address: {n} is more than 255"
+    if parts.len() == 2
+        bits := read_int(parts[1]) else return "\"{s}\": the prefix length after '/' must be a number"
+        if bits > max_bits
+            return "\"{s}\": the prefix length is at most {max_bits}"
+    Value.Text(s)
+
+## A host name, `*.domain` wildcard, or IP address.
+pub fn read_host(s str) Value ! str
+    if s == ""
+        return "expected a host name"
+    body := s.strip_prefix("*.") else s
+    for c in body.chars()
+        if not (c.is_alpha() or c.is_digit() or c == '-' or c == '.' or c == ':' or c == '[' or c == ']')
+            return "\"{s}\" is not a host name"
+    if body.contains("*")
+        return "\"{s}\": a wildcard is only allowed as the first label, as in *.example.com"
+    Value.Text(s.to_lower())
+
+## A route matcher: a path (`/login`, `/api/*`) or a pattern (`~ REGEX`,
+## `~* REGEX` to ignore case).
+pub fn read_match(toks List[Token], mut i int) Value ! str
+    t := toks[i]
+    if t.kind == TokKind.Word and (t.text == "~" or t.text == "~*")
+        if i + 1 >= toks.len()
+            or toks[i + 1].kind == TokKind.Comma
+            or toks[i + 1].kind == TokKind.Arrow
+            return "\"{t.text}\" needs a regular expression after it"
+        re := toks[i + 1].text
+        check_regex(re)?
+        i += 2
+        return Value.Where(Matcher.Pattern(re, t.text == "~*"))
+    m := read_path_match(t.text)?
+    i += 1
+    Value.Where(m)
+
+## A path matcher: `/exact`, or `/prefix*` (the `*` only at the end).
+pub fn read_path_match(s str) Matcher ! str
+    if not s.starts_with("/")
+        return "\"{s}\" is not a path; a route path starts with '/', a pattern with '~ '"
+    star := s.find("*") else return Matcher.Exact(s)
+    if star != s.len() - 1
+        return "\"{s}\": '*' is only allowed at the end of a path; use a pattern (~ REGEX) for anything else"
+    Matcher.Prefix(s.slice(0, star))
+
+## Checks that `re` compiles as a regular expression.
+fn check_regex(re str) ! Fail
+    _ := regex.compile(re) else err
+        return Fail(msg: "\"{re}\" is not a valid regular expression: {err}")
+
+@test fn reads_durations_sizes_and_rates()
+    assert_eq(read_duration("500ms")?, 500)
+    assert_eq(read_duration("10s")?, 10000)
+    assert_eq(read_duration("1h30m")?, 5400000)
+    assert_eq(read_duration("10") else -1, -1)
+    assert_eq(read_duration("10x") else -1, -1)
+    assert_eq(read_size("64kb")?, 65536)
+    assert_eq(read_size("10mb")?, 10485760)
+    assert_eq(read_size("10MB") else -1, -1)
+    assert_eq(read_rate("100/min")?, Value.Rate(count: 100, per_ms: 60000))
+    assert_eq(read_rate("10/s")?, Value.Rate(count: 10, per_ms: 1000))
+    assert(bad(read_rate("10/fortnight") else Value.Text("bad")))
+
+@test fn reads_targets()
+    assert_eq(read_target("app1:8080")?, Target(scheme: "http", host: "app1", port: 8080))
+    assert_eq(read_target(":9000")?, Target(scheme: "http", host: "127.0.0.1", port: 9000))
+    assert_eq(read_target("https://api.example.com/v2")?, Target(
+        scheme: "https",
+        host: "api.example.com",
+        port: 443,
+        path: "/v2",
+    ))
+    assert_eq(read_target("unix:/run/php.sock")?, Target(scheme: "unix", path: "/run/php.sock"))
+    assert_eq(read_target("backend")?, Target(scheme: "", upstream: "backend"))
+    assert_eq(read_target("[::1]:8080")?, Target(scheme: "http", host: "::1", port: 8080))
+    assert_eq((read_target("app.local") else Target(scheme: "bad")).scheme, "bad")
+    assert_eq((read_target("app:99999") else Target(scheme: "bad")).scheme, "bad")
+    assert_eq((read_target("ftp://x:1") else Target(scheme: "bad")).scheme, "bad")
+
+@test fn reads_matchers()
+    assert_eq(read_path_match("/api/*")?, Matcher.Prefix("/api/"))
+    assert_eq(read_path_match("/login")?, Matcher.Exact("/login"))
+    assert_eq(read_path_match("/a/*/b") else Matcher.Exact("bad"), Matcher.Exact("bad"))
+    assert_eq(read_path_match("api") else Matcher.Exact("bad"), Matcher.Exact("bad"))
+
+@test fn reads_addresses_and_ranges()
+    assert(not bad(read_cidr("10.0.0.0/8") else Value.Text("bad")))
+    assert(bad(read_cidr("10.0.0.300") else Value.Text("bad")))
+    assert(not bad(read_cidr("::1/128") else Value.Text("bad")))
+    assert(not bad(read_addr(":8080") else Value.Text("bad")))
+    assert(bad(read_addr("localhost") else Value.Text("bad")))
+    assert(bad(read_bool("yes") else Value.Text("bad")))
+
+fn bad(v Value) bool
+    v == Value.Text("bad")

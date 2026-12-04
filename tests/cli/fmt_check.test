@@ -1,0 +1,5 @@
+# `fmt --check` names a file that is not in the canonical layout (exit 5).
+args: fmt --check tests/cli/data/messy.conf
+exit: 5
+---
+tests/cli/data/messy.conf

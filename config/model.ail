@@ -1,0 +1,291 @@
+## The structured model (spec 4.5): what every configuration source compiles
+## to. The file, the admin API and the providers all produce a `Config`, and
+## its JSON form is what the admin API serves and accepts.
+
+## Where something was written: file, 1-based line and column.
+pub struct Pos
+    pub file str = ""
+    pub line int = 0
+    pub col int = 0
+
+impl ToJson for Pos
+impl FromJson for Pos
+
+## A validated configuration.
+pub struct Config
+    ## The file it was loaded from ("" when it came from text or JSON).
+    pub path str = ""
+    ## Server-wide settings from the `global` block.
+    pub global List[Setting] = []
+    pub sites List[Site] = []
+    pub upstreams List[Upstream] = []
+    pub chains List[Chain] = []
+    pub streams List[Stream] = []
+    ## Every file read, the main file first, then each include.
+    pub files List[str] = []
+
+impl ToJson for Config
+impl FromJson for Config
+
+## A site: the addresses it answers on, its settings, and its routes.
+pub struct Site
+    pub addresses List[Address]
+    pub settings List[Setting] = []
+    pub routes List[Route] = []
+    pub at Pos
+
+impl ToJson for Site
+impl FromJson for Site
+
+## One address of a site. `host` is "" for any host, or a name such as
+## `example.com` or `*.example.com`. `port` is the port to listen on.
+## `https` says whether TLS is served there; `redirect_http` whether port 80
+## answers with a redirect to HTTPS (automatic HTTPS, spec 4.1).
+pub struct Address
+    pub host str = ""
+    pub port int = 0
+    pub https bool = false
+    pub redirect_http bool = false
+    ## The address as written.
+    pub text str = ""
+
+impl ToJson for Address
+impl FromJson for Address
+
+## A route: requests matching any of `matchers` use its settings, which
+## override the enclosing site's or route's. Routes nest.
+pub struct Route
+    pub matchers List[Matcher]
+    pub settings List[Setting] = []
+    pub routes List[Route] = []
+    pub at Pos
+
+impl ToJson for Route
+impl FromJson for Route
+
+## How a route selects requests. The most specific match wins, by fixed
+## rules: `Exact`, then the longest `Prefix`, then `Pattern`; `When` routes
+## are checked before paths at the same level.
+pub enum Matcher
+    ## The path is exactly this: `/login`.
+    Exact(path str)
+    ## The path starts with this: `/api/*` is `Prefix("/api/")`.
+    Prefix(path str)
+    ## A regular expression on the path: `~ \.php$`, or `~*` to ignore case.
+    Pattern(regex str, ignore_case bool)
+    ## Every condition holds: `when header X-Beta = 1 and method GET`.
+    When(conds List[Cond])
+
+impl ToJson for Matcher
+impl FromJson for Matcher
+
+## One condition of a `when` route. `values` empty means "present".
+pub struct Cond
+    ## `header`, `query`, `cookie`, `method`, `ip`, `protocol` or `host`.
+    pub field str
+    ## The header, query or cookie name; "" for the other fields.
+    pub name str = ""
+    pub values List[str] = []
+
+impl ToJson for Cond
+impl FromJson for Cond
+
+## A named group of backends, used by name from `proxy -> NAME`.
+pub struct Upstream
+    pub name str
+    pub servers List[Server] = []
+    ## Balancing, health checks and the other proxy settings.
+    pub settings List[Setting] = []
+    pub at Pos
+
+impl ToJson for Upstream
+impl FromJson for Upstream
+
+## One backend of an upstream.
+pub struct Server
+    pub target Target
+    pub weight int = 1
+    pub max_fails int = 0
+    pub backup bool = false
+    pub down bool = false
+    pub at Pos
+
+impl ToJson for Server
+impl FromJson for Server
+
+## A named middleware chain, applied with `use NAME`.
+pub struct Chain
+    pub name str
+    pub settings List[Setting] = []
+    pub at Pos
+
+impl ToJson for Chain
+impl FromJson for Chain
+
+## A TCP (or TLS-terminating) stream proxy.
+pub struct Stream
+    pub addresses List[Address]
+    pub settings List[Setting] = []
+    pub at Pos
+
+impl ToJson for Stream
+impl FromJson for Stream
+
+## Where a request is sent. `upstream` is set (and nothing else) for a
+## reference to an `upstream` block; `scheme` `unix` has the socket in `path`.
+pub struct Target
+    pub scheme str = "http"
+    pub host str = ""
+    pub port int = 0
+    pub path str = ""
+    pub upstream str = ""
+
+impl ToJson for Target
+impl FromJson for Target
+
+## The target as it would be written in a configuration file.
+pub fn Target.text(self) str
+    if self.upstream != ""
+        return self.upstream
+    if self.scheme == "unix"
+        return "unix:{self.path}"
+    host := if self.host.contains(":") then "[{self.host}]" else self.host
+    "{self.scheme}://{host}:{self.port}{self.path}"
+
+## One setting, with its values checked and typed. `values` maps each slot of
+## the setting's form to its value (see `schema.ail`); `children` are the
+## settings of its block, if it has one.
+pub struct Setting
+    pub name str
+    pub values Map[str, Value] = {}
+    pub children List[Setting] = []
+    pub at Pos
+
+impl ToJson for Setting
+impl FromJson for Setting
+
+## A typed value.
+pub enum Value
+    Text(s str)
+    Int(n int)
+    Float(x float)
+    ## Milliseconds.
+    Duration(ms int)
+    ## Bytes.
+    Size(bytes int)
+    ## `count` events per `per_ms` milliseconds.
+    Rate(count int, per_ms int)
+    Bool(on bool)
+    Status(code int)
+    ## Where to send requests.
+    Dest(t Target)
+    ## A route matcher.
+    Where(m Matcher)
+    ## A list, written with commas.
+    Many(items List[Value])
+
+impl ToJson for Value
+impl FromJson for Value
+
+## The value of slot `key`, if the setting has it.
+pub fn Setting.get(self, key str) Value?
+    self.values.get(key)
+
+## Whether slot or flag `key` is present.
+pub fn Setting.has(self, key str) bool
+    self.values.contains(key)
+
+## The text of slot `key`, or `fallback`.
+@allow("expr.match.3") pub fn Setting.text(self, key str, fallback str) str
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Text(s) => s
+        _ => fallback
+
+## The settings named `name` in `list`, in file order.
+pub fn find_all(list List[Setting], name str) List[Setting]
+    list.filter(|s| s.name == name)
+
+## The first setting named `name` in `list`.
+pub fn find(list List[Setting], name str) Setting?
+    list.find(|s| s.name == name)
+
+## The site's first setting named `name`.
+pub fn Site.setting(self, name str) Setting?
+    find(self.settings, name)
+
+## The global setting named `name`.
+pub fn Config.setting(self, name str) Setting?
+    find(self.global, name)
+
+## The upstream named `name`.
+pub fn Config.upstream(self, name str) Upstream?
+    self.upstreams.find(|u| u.name == name)
+
+## The number of routes, nested ones included.
+pub fn Config.route_count(self) int
+    mut n := 0
+    for s in self.sites
+        n += count_routes(s.routes)
+    n
+
+fn count_routes(rs List[Route]) int
+    mut n := rs.len()
+    for r in rs
+        n += count_routes(r.routes)
+    n
+
+## One line about the configuration, as `allium check` prints it:
+## `2 sites, 5 routes, 1 upstream`.
+pub fn Config.summary(self) str
+    mut parts := [plural(self.sites.len(), "site"), plural(self.route_count(), "route")]
+    if self.upstreams.len() > 0
+        parts.push(plural(self.upstreams.len(), "upstream"))
+    if self.chains.len() > 0
+        parts.push(plural(self.chains.len(), "chain"))
+    if self.streams.len() > 0
+        parts.push(plural(self.streams.len(), "stream"))
+    parts.join(", ")
+
+fn plural(n int, word str) str
+    if n == 1
+        return "1 {word}"
+    "{n} {word}s"
+
+## The text a matcher is written as in a configuration file.
+pub fn Matcher.text(self) str
+    match self
+        Matcher.Exact(p) => p
+        Matcher.Prefix(p) => "{p}*"
+        Matcher.Pattern(re, ic) => if ic then "~* {re}" else "~ {re}"
+        Matcher.When(conds) => "when {[c.text() for c in conds].join(" and ")}"
+
+## The text a condition is written as: `header X-Beta = 1, 2`.
+pub fn Cond.text(self) str
+    mut parts := [self.field]
+    if self.name != ""
+        parts.push(self.name)
+    if self.values.len() > 0
+        if self.name != ""
+            parts.push("=")
+        parts.push(self.values.join(", "))
+    parts.join(" ")
+
+@test fn summary_counts_nested_routes()
+    inner := Route(matchers: [Matcher.Exact("/a/b")], at: Pos())
+    outer := Route(matchers: [Matcher.Prefix("/a/")], routes: [inner], at: Pos())
+    c := Config(sites: [Site(
+        addresses: [Address(host: "a.com", port: 443)],
+        routes: [outer],
+        at: Pos(),
+    )])
+    assert_eq(c.summary(), "1 site, 2 routes")
+
+@test fn matchers_print_as_written()
+    assert_eq(Matcher.Prefix("/api/").text(), "/api/*")
+    assert_eq(Matcher.Pattern("\\.php$", false).text(), "~ \\.php$")
+    w := Matcher.When([
+        Cond(field: "header", name: "X-Beta", values: ["1"]),
+        Cond(field: "method", values: ["GET", "HEAD"]),
+    ])
+    assert_eq(w.text(), "when header X-Beta = 1 and method GET, HEAD")
