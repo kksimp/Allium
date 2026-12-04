@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `cors`, `rewrite`, `errors`, `header`, `expires`, `hsts`, `compress` | `cache`, `tokens` |
+| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic`, `tokens` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -112,7 +112,7 @@ request is a loop and gets `500`.
 5. **Rate limits** delay or refuse the request (`429`).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-7. **The handler** produces the reply: `files`, `respond`, a `redirect` with
+7. **The cache** answers, or **the handler** produces the reply: `files`, `respond`, a `redirect` with
    no `from`, or `proxy`. A route with no handler of its own uses its
    parent's; with none at all, the reply is `404`.
 8. **On the way out:** an `errors` page replaces a listed error, the CORS
@@ -234,6 +234,45 @@ for), `credentials` and `max_age`. Other requests from them get
 origin is echoed instead of `*`, as browsers require. A request from any
 other origin is served as usual, without CORS headers, so the browser keeps
 the reply from the page. `cors off` turns off a parent's setting.
+
+## Caching
+
+```
+api.example.com
+    /v1/catalog/*
+        cache
+            size 256mb
+            ttl 1s
+            stale 1m
+        proxy -> app:8080
+```
+
+`cache` keeps replies in memory, keyed by `{method}{host}{uri}` unless
+`key` says otherwise (`key {method}{host}{path}{header.Accept-Language}`).
+Only `GET` is cached unless `methods` lists more.
+
+A reply is kept for as long as its `Cache-Control` says (`s-maxage`, then
+`max-age`), or its `Expires`, or else for `ttl` (no default: without `ttl`,
+only replies that state their freshness are kept). It is not kept when it
+says `no-store`, `no-cache` or `private`, sets a cookie, has `Vary: *`, is
+larger than an eighth of `size` (64 MiB by default), or answers a request
+with an `Authorization` header (unless it says `public` or `s-maxage`). A
+reply with `Vary` is kept for the request headers it names, and a request
+whose headers differ is a miss. When the cache is full, the least recently
+used replies are dropped.
+
+Concurrent misses on one key send one request to the handler; the others
+wait for its reply (`coalesce off` turns this off). For `stale` after an
+entry's freshness ends, one request refreshes it while the others get the
+stale reply, and it is served in place of a `5xx` from the refresh. Every
+reply through the cache has `Cache-Status` (RFC 9211): `allium; hit`,
+`allium; fwd=miss; stored`, `allium; fwd=miss` or `allium; fwd=stale`, and
+hits carry `Age`.
+
+The cache lives in memory, is kept across reloads, and is not shared between
+machines. Replies are kept uncompressed and compressed again for each
+client. The disk tier, `semantic` caching and purging through the admin API
+are not built yet.
 
 ## Error pages
 

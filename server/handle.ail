@@ -16,6 +16,7 @@ pub struct Ctx
     pub ups proxy.Pool
     pub lim mw.Limiter
     pub auth mw.Auth
+    pub cache mw.Cache
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -124,6 +125,51 @@ fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) ms
             if hit
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    if c := config.find(s, "cache")
+        return cached(ctx, req, s, v, c, handler)
+    dispatch(ctx, req, s, v, handler)
+
+## The handler's reply, from the cache when it has it (spec 3.6). Only one
+## request fetches a missing key; the others wait for it (`coalesce`). A
+## stale entry is refreshed by one request while the others are given it,
+## and is given to that one too when the refresh fails with a 5xx.
+fn cached(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    c config.Setting,
+    handler config.Setting,
+) msg.Reply
+    match mw.lookup(ctx.cache, c, req, v)
+        mw.Found.Skip => dispatch(ctx, req, s, v, handler)
+        mw.Found.Fresh(_, r) => r
+        mw.Found.Stale(key, old) =>
+            if not mw.begin_fill(ctx.cache, key)
+                return old
+            got := dispatch(ctx, req, s, v, handler)
+            out := if got.status >= 500 then old else mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+        mw.Found.Miss(key) =>
+            if not mw.begin_fill(ctx.cache, key)
+                if mw.coalesce(c)
+                    if r := mw.wait_fill(ctx.cache, key, req)
+                        return r
+                return dispatch(ctx, req, s, v, handler)
+            got := dispatch(ctx, req, s, v, handler)
+            out := mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+
+## The reply of `handler`.
+fn dispatch(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+) msg.Reply
     match handler.name
         "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)

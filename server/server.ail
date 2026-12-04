@@ -32,6 +32,8 @@ pub struct Shared
     pub lim mw.Limiter
     ## Credential files and remembered password checks.
     pub auth mw.Auth
+    ## The response cache, kept across reloads.
+    pub cache mw.Cache
 
 struct Live
     plan route.Plan
@@ -92,6 +94,11 @@ pub BUILT := {
     "rewrite",
     "use",
     "crawlers",
+    "cache",
+    "size",
+    "ttl",
+    "stale",
+    "coalesce",
     "block",
     "pay",
     "price",
@@ -219,6 +226,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         late: Mutex(List[net.Listener]()),
         lim: mw.new_limiter(),
         auth: mw.new_auth(),
+        cache: mw.new_cache(),
     )
     mut opened := List[Open]()
     mut waiting := List[int]()
@@ -460,7 +468,14 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             ver = sh.version.load()
             live = sh.live.get()
         port := live.plan.ports[index]
-        ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim, auth: sh.auth)
+        ctx := Ctx(
+            plan: live.plan,
+            port: port,
+            ups: live.pool,
+            lim: sh.lim,
+            auth: sh.auth,
+            cache: sh.cache,
+        )
         mut req := h.req
         req.peer = peer
         req.tls = port.tls
@@ -563,7 +578,14 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     live := sh.live.get()
     port := live.plan.ports[index]
-    ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim, auth: sh.auth)
+    ctx := Ctx(
+        plan: live.plan,
+        port: port,
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+    )
     mut method := ""
     mut target := "/"
     mut authority := ""

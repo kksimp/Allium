@@ -1,0 +1,339 @@
+## The response cache (spec 3.6), in memory: `cache` with `size`, `ttl`,
+## `key`, `stale`, `coalesce` and `methods`. Freshness comes from the
+## reply's `Cache-Control` (`s-maxage`, then `max-age`) or `Expires`, else
+## `ttl`. Replies that say `no-store`, `no-cache` or `private`, set a
+## cookie, vary on everything, or answer a request with credentials are not
+## kept. When the cache is full, the least recently used entries go first.
+use config
+use msg
+use route
+
+## The memory a cache may use when `size` doesn't say.
+DEFAULT_SIZE := 67108864
+
+## The largest reply kept, as a share of the cache's size.
+ENTRY_SHARE := 8
+
+## How long a request waits for another one already fetching its key.
+COALESCE_WAIT_MS := 5000
+
+## Statuses kept when the reply has freshness or `ttl` is set (RFC 9111
+## 4.2.2's heuristically cacheable ones that make sense to keep here).
+KEEP := {200, 203, 204, 300, 301, 308, 404, 410}
+
+## The shared store.
+pub struct Cache
+    entries Mutex[Map[str, Stored]]
+    used Atomic[int]
+    tick Atomic[int]
+    filling Mutex[Set[str]]
+
+struct Stored
+    status int
+    headers List[msg.Header]
+    body bytes
+    ## Monotonic milliseconds: when stored, until fresh, until too stale.
+    at int
+    fresh_until int
+    stale_until int
+    ## The request headers named by the reply's `Vary`, and their values.
+    vary List[msg.Header]
+    used int
+    size int
+
+pub fn new_cache() Cache
+    Cache(
+        entries: Mutex(Map[str, Stored]()),
+        used: Atomic(0),
+        tick: Atomic(0),
+        filling: Mutex(Set[str]()),
+    )
+
+## What the cache has for a request.
+pub enum Found
+    ## Not cached here (method, or `cache off`): go on as usual.
+    Skip
+    Miss(key str)
+    Fresh(key str, reply msg.Reply)
+    ## Past its freshness but within `stale`.
+    Stale(key str, reply msg.Reply)
+
+## Looks `req` up under the `cache` setting `c`.
+pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Found
+    if not c.on("bool", true)
+        return Found.Skip
+    methods := child_texts(c, "methods", "names")
+    if not (if methods.len() > 0 then methods.contains(req.method) else req.method == "GET")
+        return Found.Skip
+    key := route.expand(child_text(c, "key", "\{method}\{host}\{uri}"), v)
+    now := now_ms()
+    mut got := Stored(
+        status: 0,
+        headers: [],
+        body: b"",
+        at: 0,
+        fresh_until: 0,
+        stale_until: 0,
+        vary: [],
+        used: 0,
+        size: 0,
+    )
+    mut hit := false
+    with cache.entries as mut m
+        if e := m.get(key)
+            if e.stale_until > now and vary_matches(e.vary, req)
+                mut u := e
+                u.used = cache.tick.add(1)
+                m[key] = u
+                got = u
+                hit = true
+    if not hit
+        return Found.Miss(key)
+    r := reply_of(got, now)
+    if got.fresh_until > now
+        return Found.Fresh(key, with_status(r, "hit"))
+    Found.Stale(key, with_status(r, "fwd=stale"))
+
+## Marks `key` as being fetched. False when another request already is.
+pub fn begin_fill(cache Cache, key str) bool
+    with cache.filling as mut f
+        return f.add(key)
+    false
+
+pub fn end_fill(cache Cache, key str)
+    with cache.filling as mut f
+        _ := f.remove(key)
+
+## Waits for another request to finish fetching `key`, then gives its
+## entry if it was kept and is fresh.
+pub fn wait_fill(cache Cache, key str, req msg.Request) msg.Reply?
+    mut waited := 0
+    while waited < COALESCE_WAIT_MS
+        busy := (cache.filling.get()).contains(key)
+        if not busy
+            break
+        time.sleep_ms(5)
+        waited += 5
+    now := now_ms()
+    e := (cache.entries.get()).get(key) else return none
+    if e.fresh_until <= now or not vary_matches(e.vary, req)
+        return none
+    with_status(reply_of(e, now), "hit")
+
+## Whether `c` turns request coalescing off (`coalesce off`).
+pub fn coalesce(c config.Setting) bool
+    st := config.find(c.children, "coalesce") else return true
+    st.on("bool", true)
+
+## Keeps `r` under `key` when it may be kept, and returns the reply to
+## send (a streamed body small enough to keep is read whole first).
+@allow("expr.match.3")
+pub fn store(cache Cache, c config.Setting, key str, req msg.Request, r msg.Reply) msg.Reply
+    mut out := r
+    limit := cache_size(c) / ENTRY_SHARE
+    if not KEEP.contains(r.status) or r.header("set-cookie") != none
+        return with_status(out, "fwd=miss")
+    cc := directives(r.header("cache-control") else "")
+    if cc.contains("no-store") or cc.contains("no-cache") or cc.contains("private")
+        return with_status(out, "fwd=miss")
+    if req.header("authorization") != none
+        and not cc.contains("public")
+        and not cc.any(|d| d.starts_with("s-maxage="))
+        return with_status(out, "fwd=miss")
+    vary_names := split_list(r.header("vary") else "")
+    if vary_names.contains("*")
+        return with_status(out, "fwd=miss")
+    ttl := freshness(cc, r) else child_duration(c, "ttl", 0)
+    if ttl <= 0
+        return with_status(out, "fwd=miss")
+    body := match r.body
+        msg.Body.Empty => b""
+        msg.Body.Data(b) => b
+        msg.Body.Stream(src) =>
+            if r.length < 0 or r.length > limit
+                return with_status(out, "fwd=miss")
+            whole := read_all(src, r.length) else return msg.error_page(502)
+            out.body = msg.Body.Data(whole)
+            whole
+        _ => return with_status(out, "fwd=miss")
+    if body.len() > limit
+        return with_status(out, "fwd=miss")
+    now := now_ms()
+    stale := child_duration(c, "stale", 0)
+    vary := [msg.Header(name: n, value: req.header(n) else "") for n in vary_names]
+    headers := [h for h in r.headers if h.name != "cache-status" and h.name != "age"]
+    size := body.len() + headers.map(|h| h.name.len() + h.value.len() + 4).sum() + key.len() + 128
+    e := Stored(
+        status: r.status,
+        headers: headers,
+        body: body,
+        at: now,
+        fresh_until: now + ttl,
+        stale_until: now + ttl + stale,
+        vary: vary,
+        used: cache.tick.add(1),
+        size: size,
+    )
+    with cache.entries as mut m
+        if old := m.get(key)
+            cache.used.add(-old.size)
+        m[key] = e
+        cache.used.add(size)
+        if cache.used.load() > cache_size(c)
+            evict(mut m, cache.used, cache_size(c) * 9 / 10)
+    with_status(out, "fwd=miss; stored")
+
+## Drops the least recently used entries until `target` bytes are used.
+fn evict(mut m Map[str, Stored], used Atomic[int], target int)
+    order := [(e.used, k) for k, e in m].sorted(by: |p| p.0)
+    for p in order
+        if used.load() <= target
+            break
+        if e := m.remove(p.1)
+            used.add(-e.size)
+
+fn read_all(src msg.Source, n int) bytes ! str
+    f := src.next
+    done := src.done
+    mut out := List[u8]()
+    while true
+        p := f() else err
+            done(false)
+            return err
+        if p.len() == 0
+            break
+        out.push_bytes(p)
+    done(true)
+    if out.len() != n
+        return "the body ended early"
+    bytes.from_list(out)
+
+## A cached entry as a reply, with its `Age`.
+fn reply_of(e Stored, now int) msg.Reply
+    mut r := msg.Reply(
+        status: e.status,
+        headers: e.headers,
+        body: msg.Body.Data(e.body),
+        length: e.body.len(),
+    )
+    r.set("age", "{(now - e.at) / 1000}")
+    r
+
+fn with_status(r msg.Reply, what str) msg.Reply
+    mut out := r
+    out.set("cache-status", "allium; {what}")
+    out
+
+## The reply's own freshness (RFC 9111 4.2.1), in milliseconds.
+fn freshness(cc List[str], r msg.Reply) int?
+    for prefix in ["s-maxage=", "max-age="]
+        for d in cc
+            if v := d.strip_prefix(prefix)
+                n := v.replace("\"", "").to_int() else continue
+                return n * 1000
+    exp := r.header("expires") else return none
+    when := msg.parse_http_date(exp) else return 0
+    date := msg.parse_http_date(r.header("date") else "") else time.now_ms()
+    when - date
+
+fn vary_matches(vary List[msg.Header], req msg.Request) bool
+    vary.all(|h| (req.header(h.name) else "") == h.value)
+
+fn directives(v str) List[str]
+    [d.trim().to_lower() for d in v.split(",") if d.trim() != ""]
+
+fn split_list(v str) List[str]
+    [d.trim().to_lower() for d in v.split(",") if d.trim() != ""]
+
+fn cache_size(c config.Setting) int
+    st := config.find(c.children, "size") else return DEFAULT_SIZE
+    st.size("size", DEFAULT_SIZE)
+
+fn child_text(c config.Setting, name str, fallback str) str
+    st := config.find(c.children, name) else return fallback
+    st.texts("parts").join("")
+
+fn child_duration(c config.Setting, name str, fallback int) int
+    st := config.find(c.children, name) else return fallback
+    st.duration("duration", fallback)
+
+fn now_ms() int
+    time.mono_ns() / 1000000
+
+fn cache_rule(text str) config.Setting
+    c := config.parse(":80\n    {text}\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    c.sites[0].settings[0]
+
+fn get_req(path str) msg.Request
+    msg.Request(
+        method: "GET",
+        target: path,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        host: "a.test",
+    )
+
+fn status_of(f Found) str
+    match f
+        Found.Skip => "skip"
+        Found.Miss(_) => "miss"
+        Found.Fresh(_, _) => "fresh"
+        Found.Stale(_, _) => "stale"
+
+@test fn keeps_what_it_may()
+    cache := new_cache()
+    c := cache_rule("cache")
+    req := get_req("/a")
+    v := route.Vars(req: req)
+    # No freshness and no ttl: not kept.
+    _ := store(cache, c, "k1", req, msg.text(200, "x"))
+    assert_eq(status_of(lookup(cache, c, req, v)), "miss")
+    mut r := msg.text(200, "x")
+    r.set("cache-control", "public, max-age=60")
+    _ := store(cache, c, "GETa.test/a", req, r)
+    assert_eq(status_of(lookup(cache, c, req, v)), "fresh")
+    mut ns := msg.text(200, "y")
+    ns.set("cache-control", "no-store")
+    b := get_req("/b")
+    _ := store(cache, c, "GETa.test/b", b, ns)
+    assert_eq(status_of(lookup(cache, c, b, route.Vars(req: b))), "miss")
+    mut ck := msg.text(200, "z")
+    ck.set("cache-control", "max-age=60")
+    ck.set("set-cookie", "s=1")
+    cr := get_req("/c")
+    _ := store(cache, c, "GETa.test/c", cr, ck)
+    assert_eq(status_of(lookup(cache, c, cr, route.Vars(req: cr))), "miss")
+    post := msg.Request(
+        method: "POST",
+        target: "/a",
+        path: "/a",
+        query: "",
+        version: "HTTP/1.1",
+        host: "a.test",
+    )
+    assert_eq(status_of(lookup(cache, c, post, route.Vars(req: post))), "skip")
+
+@test fn vary_and_eviction()
+    cache := new_cache()
+    c := cache_rule("cache\n        size 1kb\n        ttl 1m")
+    mut a := get_req("/v")
+    a.headers = [msg.Header(name: "accept-language", value: "en")]
+    mut r := msg.text(200, "hello")
+    r.set("vary", "Accept-Language")
+    _ := store(cache, c, "GETa.test/v", a, r)
+    assert_eq(status_of(lookup(cache, c, a, route.Vars(req: a))), "fresh")
+    mut fr := a
+    fr.headers = [msg.Header(name: "accept-language", value: "fr")]
+    assert_eq(status_of(lookup(cache, c, fr, route.Vars(req: fr))), "miss")
+    # Entries over a share of the size are not kept; many small ones push
+    # the oldest out.
+    big := get_req("/big")
+    _ := store(cache, c, "GETa.test/big", big, msg.text(200, "x".repeat(200)))
+    assert_eq(status_of(lookup(cache, c, big, route.Vars(req: big))), "miss")
+    for i in 0..20
+        q := get_req("/n{i}")
+        _ := store(cache, c, "GETa.test/n{i}", q, msg.text(200, "n"))
+    assert(cache.used.load() <= 1024)
+    assert_eq(status_of(lookup(cache, c, a, route.Vars(req: a))), "miss")

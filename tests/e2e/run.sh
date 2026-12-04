@@ -66,6 +66,10 @@ chain tiny_limit
     /api/*
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             health /healthz every 1s
+    /cached/*
+        cache
+            ttl 1m
+        proxy -> 127.0.0.1:$b1
     /one/*
         proxy -> 127.0.0.1:$b1
             strip_prefix /one
@@ -153,6 +157,15 @@ expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr 
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
 expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
  404"
+
+# The response cache.
+first="$(curl_ -D "$work/c1.h" "$H/cached/a")"
+second="$(curl_ -D "$work/c2.h" "$H/cached/a")"
+status() { tr -d '\r' < "$1" | grep -i '^cache-status:' | cut -d' ' -f2-; }
+expect "cache miss" "$(status "$work/c1.h")" "allium; fwd=miss; stored"
+expect "cache hit" "$(status "$work/c2.h")" "allium; hit"
+expect "cache same body" "$([ "$first" = "$second" ] && [ -n "$first" ] && echo same)" "same"
+expect "cache key by uri" "$(curl_ -D - -o /dev/null "$H/cached/b" | tr -d '\r' | grep -i '^cache-status:' | cut -d' ' -f2-)" "allium; fwd=miss; stored"
 
 # AI crawlers.
 expect "crawler block" "$(code -A 'Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)' "$H/")" "403"
