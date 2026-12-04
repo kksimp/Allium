@@ -127,6 +127,7 @@ fn all_specs() List[Spec]
         s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
         s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend."),
         many("mirror", "P", ["-> to:target [percent int]"], "Also send a copy of each request (or this percent of them) to this backend; its reply is ignored."),
+        s("slow_start", "PU", ["duration"], "Ramp a backend that comes back up from almost no requests to its full weight over this time."),
         s("sticky", "PU", ["kind:cookie name:any [ttl duration]"], "Send each client back to the backend that answered it first, by a cookie."),
         s("retries", "PUM", ["int"], "How many other backends to try when one fails."),
         s("connect_timeout", "PUM", ["duration"], "How long to wait for a backend connection."),

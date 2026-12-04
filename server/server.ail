@@ -94,6 +94,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "slow_start",
     "mirror",
     "sticky",
     "history",

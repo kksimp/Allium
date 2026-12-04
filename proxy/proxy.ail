@@ -58,6 +58,9 @@ pub struct Stat
     pub load int = 0
     ## Smooth weighted round-robin's running weight.
     pub current int = 0
+    ## When the backend came back up (Unix ms; 0 if never down), for
+    ## `slow_start`.
+    pub up_since int = 0
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -587,6 +590,7 @@ fn note_failure(pool Pool, g Group, b Backend)
         s.fails += 1
         if after > 0 and s.fails >= after
             s.down_until = now + timeout
+            s.up_since = now + timeout
         m[b.key] = s
 
 fn note_success(pool Pool, b Backend)

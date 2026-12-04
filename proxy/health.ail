@@ -50,6 +50,8 @@ pub fn run_check(pool Pool, c Check)
         ok := probe(c)
         with pool.stats as mut m
             mut s := m.get(c.key) else Stat()
+            if ok and not s.healthy
+                s.up_since = time.now_ms()
             s.healthy = ok
             m[c.key] = s
         mut waited := 0

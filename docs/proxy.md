@@ -109,6 +109,13 @@ default, or the `server` line's `max_fails`) is skipped for `fail_timeout`
 backend is down while its replies are not `2xx` or `3xx` (or not `expect`,
 when given), and up again at its first good reply.
 
+**Slow start:** with `slow_start DURATION`, a backend that comes back up
+(after `fail_timeout`, or at its first good health check) starts with almost
+no share of the requests and grows to its full weight over `DURATION`, so a
+cold cache or a warming runtime isn't flooded. It applies to `round-robin`
+and `least-conn`; backends up since Allium started get their full weight at
+once.
+
 ## Connections to backends
 
 Connections are reused: after a complete reply the connection goes back to a
