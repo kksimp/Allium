@@ -18,6 +18,7 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT
 export NO_PROXY='*' no_proxy='*'
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 curl_() { curl --noproxy '*' -s --max-time 20 "$@"; }
 
 mkdir -p .build
@@ -46,6 +47,19 @@ global
         proxy -> 127.0.0.1:$s1, 127.0.0.1:$s2
             strip_prefix /q
             balance queue-depth
+    /c/*
+        proxy -> 127.0.0.1:$m2
+            strip_prefix /c
+        cache
+            semantic exact
+            ttl 1m
+    /s/*
+        proxy -> 127.0.0.1:$m2
+            strip_prefix /s
+        cache
+            semantic similar
+            embeddings http://127.0.0.1:$m2/v1/embeddings
+            threshold 0.9
 CONF
 
 "$work/model" m1 "127.0.0.1:$m1" & pids+=($!)
@@ -108,6 +122,29 @@ curl_ -H 'x-api-key: key-d' -d '{"stream":true,"max_tokens":120}' -o /dev/null "
 expect "quota counts messages streams" "$(curl_ -H 'x-api-key: key-d' -d "$b" -o /dev/null -w '%{http_code}' "$H/v1/messages")" "429"
 curl_ -H 'x-api-key: key-e' -d '{"max_tokens":120}' -o /dev/null "$H/v1/generate"
 expect "quota counts line streams" "$(curl_ -H 'x-api-key: key-e' -d "$b" -o /dev/null -w '%{http_code}' "$H/v1/generate")" "429"
+
+# The semantic cache. exact: the same request, however its JSON is laid out.
+xc() { tr -d '\r' | awk -F': ' 'tolower($1)=="x-cache"{print $2}'; }
+post() { # PATH KEY BODY [CURL ARGS...]
+    local p=$1 key=$2 body=$3; shift 3
+    curl_ -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$body" "$@" "$H$p"
+}
+q1='{"model":"m","messages":[{"role":"user","content":"hello there"}],"max_tokens":3}'
+q2='{ "max_tokens": 3, "messages": [ {"content": "hello there", "role": "user"} ], "model": "m", "user": "x" }'
+a="$(post /c/v1/chat/completions k1 "$q1" -D "$work/c1.h")"
+b="$(post /c/v1/chat/completions k1 "$q2" -D "$work/c2.h")"
+expect "cache miss then hit" "$(xc < "$work/c1.h") $(xc < "$work/c2.h")" "MISS HIT"
+expect "cache hit body" "$([ "$a" = "$b" ] && echo same)" "same"
+expect "cache per key" "$(post /c/v1/chat/completions k2 "$q1" -D - -o /dev/null | xc)" "MISS"
+expect "cache other text" "$(post /c/v1/chat/completions k1 "${q1/hello/goodbye}" -D - -o /dev/null | xc)" "MISS"
+expect "cache no-cache" "$(post /c/v1/chat/completions k1 "$q1" -H 'Cache-Control: no-cache' -D - -o /dev/null | xc)" ""
+s1="$(post /c/v1/chat/completions k1 '{"stream":true,"max_tokens":4}' -D "$work/s1.h")"
+s2="$(post /c/v1/chat/completions k1 '{"stream":true,"max_tokens":4}' -D "$work/s2.h")"
+expect "cache stream" "$(xc < "$work/s2.h") $([ "$s1" = "$s2" ] && echo same) $(echo "$s2" | grep -c '^data: ')" "HIT same 6"
+# similar: the same words in another order are close enough.
+post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"tell me a joke about cats please"}]}' -o /dev/null
+expect "cache similar" "$(post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"please tell me a joke about cats"}]}' -D - -o /dev/null | xc)" "HIT; similar"
+expect "cache not similar" "$(post /s/v1/chat/completions k1 '{"messages":[{"role":"user","content":"what is the weather in paris"}]}' -D - -o /dev/null | xc)" "MISS"
 
 echo "ai e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

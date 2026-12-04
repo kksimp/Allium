@@ -523,7 +523,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `disk` | `disk PATH [max SIZE]` | a cache block | Also cache on disk in this directory. |
 | `coalesce` | `coalesce on\|off` | a cache block | Send one backend request for concurrent misses on a key (on by default). |
 | `semantic` | `semantic exact\|similar` | a cache block | Cache LLM responses by normalised request (exact) or by similarity. |
-| `embeddings` | `embeddings URL` | a cache block | The embeddings endpoint used by semantic similar. |
+| `embeddings` | `embeddings URL [model VALUE]` | a cache block | The embeddings endpoint used by semantic similar, and the model it is asked for. |
 | `threshold` | `threshold DECIMAL` | a cache block | How similar two requests must be (0 to 1) for semantic similar. |
 | `methods` | `methods NAMES...` | a cache block, a cors block | The methods cached (cache) or allowed (cors). |
 

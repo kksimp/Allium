@@ -3,6 +3,8 @@
 pub struct State
     ## Token counts per API key (`tokens`).
     pub quotas Quotas
+    ## Cached model replies (`cache` with `semantic`).
+    pub cache Cache
 
 pub fn new_state() State
-    State(quotas: new_quotas())
+    State(quotas: new_quotas(), cache: new_cache())

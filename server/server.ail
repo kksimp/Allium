@@ -92,6 +92,13 @@ pub BUILT := {
     "add_prefix",
     "server",
     "tokens",
+    "cache",
+    "size",
+    "semantic",
+    "ttl",
+    "embeddings",
+    "threshold",
+    "methods",
     "generation_timeout",
     "stream",
     "load_header",
@@ -136,6 +143,8 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
+        elif s.name == "cache" and config.find(s.children, "semantic") == none
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: a cache block without \"semantic\" (the HTTP proxy cache) is not built yet (milestone M5)")
         elif s.name == "proxy" and odd_scheme(s) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
         unbuilt(s.children, mut out)
@@ -170,10 +179,12 @@ pub fn run(path str) int
 fn live_of(c config.Config, plan route.Plan) Live
     g := c.global
     mut lim := http1.Limits()
+    st := ai.new_state()
+    st.cache.configure(c)
     Live(
         plan: plan,
         pool: proxy.new_pool(plan),
-        ai: ai.new_state(),
+        ai: st,
         limits: lim,
         idle_ms: ms_of(g, "idle_timeout", 75000),
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
@@ -294,6 +305,7 @@ fn reload(path str, sh Shared, started route.Plan)
         stop: Atomic(false),
     )
     nl.ai = old.ai
+    nl.ai.cache.configure(c)
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)

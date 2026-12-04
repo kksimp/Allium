@@ -85,9 +85,9 @@ fn least(g Group, live List[int], stats Map[str, Stat]) int
 pub LOAD_FRESH_MS := 10000
 
 ## The live backend with the shortest queue per unit of weight: its last
-## report (`load_header`) plus the requests sent to it since then and still
-## in flight, or only those in flight when it hasn't reported lately. Ties
-## are broken at random, so equal backends share new requests.
+## report (`load_header`), moved by the change in Allium's own requests in
+## flight to it since then, or only those in flight when it hasn't reported
+## lately. Ties are broken at random, so equal backends share new requests.
 fn shortest_queue(g Group, live List[int], stats Map[str, Stat], now int) int
     mut best := List[int]()
     mut best_q := -1.0
@@ -106,8 +106,10 @@ fn shortest_queue(g Group, live List[int], stats Map[str, Stat], now int) int
 pub fn queue_of(s Stat, now int) int
     if s.load_at == 0 or now - s.load_at > LOAD_FRESH_MS
         return s.active
-    since := s.active - s.active_at
-    s.load + (if since > 0 then since else 0)
+    # A report counts the request it was sent with, and others of ours that
+    # have finished since; those no longer wait there.
+    q := s.load + s.active - s.active_at
+    if q > 0 then q else 0
 
 ## Two random live backends; the one with fewer in flight wins.
 fn two_choices(g Group, live List[int], stats Map[str, Stat]) int

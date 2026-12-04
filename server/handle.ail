@@ -71,14 +71,25 @@ fn run_chain(ctx Ctx, req msg.Request, t Target, v route.Vars) msg.Reply
             if hit
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    site := ctx.plan.sites[t.site].name
+    # The semantic cache (spec 3.12): a hit costs no backend call and no
+    # tokens, so it comes before the quota.
+    rule := ai.rule_of(s)
+    mut look := ai.Lookup(key: "", shape: "", vec: [], hit: none, usable: false)
+    if ru := rule
+        look = ctx.ai.cache.lookup(ru, req, v, site)
+        if hit := look.hit
+            return hit
     # Token quotas (spec 3.12): refused before the backend is asked, counted
     # from the reply as it streams back.
-    charges := ai.charges(s, req, ctx.plan.sites[t.site].name)
+    charges := ai.charges(s, req, site)
     if charges.len() > 0
         if no := ai.refuse(ctx.ai.quotas, charges, time.now_ms())
             return no
     mut r := handle_with(ctx, req, handler, s, v)
     ai.count(ctx.ai.quotas, charges, mut r)
+    if ru := rule
+        ctx.ai.cache.store(ru, look, mut r)
     r
 
 fn handle_with(
