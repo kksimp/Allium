@@ -468,6 +468,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `balance` | `balance round-robin\|least-conn\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
 | `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend. |
+| `mirror` | `mirror -> TARGET [percent NUMBER]` | a proxy block | Also send a copy of each request (or this percent of them) to this backend; its reply is ignored. |
 | `sticky` | `sticky cookie NAME [ttl DURATION]` | a proxy block, an upstream block | Send each client back to the backend that answered it first, by a cookie. |
 | `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
 | `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long to wait for a backend connection. |

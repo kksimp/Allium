@@ -90,6 +90,10 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             sticky cookie srv
             strip_prefix /sticky
+    /mirror/*
+        proxy -> 127.0.0.1:$b1
+            strip_prefix /mirror
+            mirror -> 127.0.0.1:$b2
     /llm/*
         tokens 100/min per key
         proxy -> 127.0.0.1:$b1
@@ -414,6 +418,12 @@ first="$(curl_ -c "$work/jar" "$H/sticky/x" | grep -o '"name":"[a-z]*"')"
 names="$(for _ in 1 2 3 4; do curl_ -b "$work/jar" "$H/sticky/x" | grep -o '"name":"[a-z]*"'; done | sort -u)"
 expect "sticky cookie set" "$(grep -c 'srv' "$work/jar")" "1"
 expect "sticky keeps the backend" "$names" "$first"
+
+# Mirroring: the copy reaches backend two (its collector path), the client
+# gets backend one's reply.
+expect "mirror reply" "$(curl_ -X POST -d '{"mirrored":"yes"}' "$H/mirror/v1/traces" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+for _ in $(seq 50); do grep -q '"mirrored":"yes"' "$work/traces.jsonl" 2>/dev/null && break; sleep 0.1; done
+expect "mirror copy" "$(grep -c '"mirrored":"yes"' "$work/traces.jsonl")" "1"
 
 # Connection reuse: two requests in a row reach the backend over one connection.
 c1="$(curl_ "$H/one/conn")"; c2="$(curl_ "$H/one/conn")"

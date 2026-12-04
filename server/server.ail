@@ -94,6 +94,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "mirror",
     "sticky",
     "history",
     "max_connections",
@@ -397,6 +398,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         for _ in 0..ACCEPTORS
             g.add(spawn accept_loop(o.l, o.index, sh))
     first := sh.live.get()
+    g.add(spawn proxy.mirror_runner(first.pool.mirror))
     for chk in proxy.checks_of(first.plan, first.pool)
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
@@ -437,6 +439,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
     (sh.live.get()).pool.stop.store(true)
     sh.checks.close()
+    (sh.live.get()).pool.mirror.close()
     sh.spans.close()
     for f in logs.files
         f.ch.close()
@@ -540,6 +543,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         stats: old.pool.stats,
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),
+        mirror: old.pool.mirror,
     )
     old.pool.stop.store(true)
     sh.live.set(nl)

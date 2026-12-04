@@ -69,6 +69,24 @@ session). Later requests with that cookie go to the same backend while it is
 up; if it is down or gone, the balancing policy picks another, and the reply
 sets a new cookie.
 
+### Mirroring
+
+`mirror -> TARGET [percent N]` also sends a copy of each request to `TARGET`,
+to try a new version with real traffic:
+
+```
+api.example.com
+    proxy -> 10.0.0.1:8080
+        mirror -> 10.0.0.9:8080 percent 10
+```
+
+The copy has the same method, path (after `strip_prefix` and `add_prefix`),
+headers and body, plus `X-Allium-Mirror: 1`. It is sent in the background
+once the request has been read; its reply is ignored, and a slow or failing
+mirror never delays or changes the client's reply. Copies are dropped rather
+than queued when more than 1,024 are waiting or 64 are being sent. A block
+can have several `mirror` lines.
+
 ## Failures and retries
 
 A backend fails a request when it can't be reached within `connect_timeout`

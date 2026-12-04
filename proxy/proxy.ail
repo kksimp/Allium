@@ -68,6 +68,8 @@ pub struct Pool
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
     pub stop Atomic[bool]
+    ## Copies of requests for `mirror` targets (proxy/mirror.ail).
+    pub mirror Channel[MirrorJob]
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -85,7 +87,13 @@ pub fn new_pool(plan route.Plan) Pool
     mut ups := Map[str, config.Upstream]()
     for u in plan.upstreams
         ups[u.name] = u
-    Pool(idle: new_idle(), stats: Mutex(Map[str, Stat]()), upstreams: ups, stop: Atomic(false))
+    Pool(
+        idle: new_idle(),
+        stats: Mutex(Map[str, Stat]()),
+        upstreams: ups,
+        stop: Atomic(false),
+        mirror: new_mirror(),
+    )
 
 ## The backends and options a proxy setting names.
 pub struct Group
@@ -137,6 +145,7 @@ pub fn forward(
     g := group_of(pool, h)
     if g.backends.len() == 0
         return msg.error_page(502)
+    mirror_out(pool, g.opts, req)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
