@@ -33,6 +33,10 @@ MAX_FILE := 16777216
             "level" => level = ch.int("int", level)
             _ => continue
     base := ctype.split(";")[0].trim().to_lower()
+    # An event or token stream is never compressed: each event must reach
+    # the client as soon as it is sent (spec 3.12).
+    if base == "text/event-stream" or base == "application/x-ndjson" or base == "application/jsonl"
+        return
     ok_type := if types.len() > 0 then types.contains(base) else files.compressible(ctype)
     if not ok_type
         return

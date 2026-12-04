@@ -14,6 +14,10 @@ pub struct Check
     pub timeout_ms int
     ## The status expected, or 0 for any 2xx or 3xx.
     pub expect int
+    ## The header the backend reports its load in (`load_header`), or "".
+    ## A health check is then also a load probe, so an idle backend's
+    ## report stays fresh for `balance queue-depth`.
+    pub load_header str = ""
 
 ## Every check the plan asks for, once per backend.
 pub fn checks_of(plan route.Plan, pool Pool) List[Check]
@@ -30,7 +34,9 @@ fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
             if h := config.find(g.opts, "health")
                 for b in g.backends
                     if seen.add(b.key)
-                        out.push(check_for(b, h))
+                        mut c := check_for(b, h)
+                        c.load_header = load_header_of(g.opts) else ""
+                        out.push(c)
     for c in n.children
         collect(c, pool, mut out, mut seen)
 
@@ -47,10 +53,14 @@ fn check_for(b Backend, h config.Setting) Check
 ## Runs `c` until the pool is stopped.
 pub fn run_check(pool Pool, c Check)
     while not pool.stop.load()
-        ok := probe(c)
+        got := probe(c)
         with pool.stats as mut m
             mut s := m.get(c.key) else Stat()
-            s.healthy = ok
+            s.healthy = got.ok
+            if got.load >= 0
+                s.load = got.load
+                s.load_at = time.now_ms()
+                s.active_at = s.active
             m[c.key] = s
         mut waited := 0
         while waited < c.every_ms and not pool.stop.load()
@@ -58,11 +68,17 @@ pub fn run_check(pool Pool, c Check)
             time.sleep_ms(step)
             waited += step
 
-## Whether one request to the backend's health path succeeds.
-fn probe(c Check) bool
+## What one probe found: whether the backend is healthy, and the load it
+## reported (-1 for none).
+struct Probe
+    ok bool
+    load int = -1
+
+## One request to the backend's health path.
+fn probe(c Check) Probe
     t := c.target
     port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
-    conn := dial(t.scheme, t.host, port, c.timeout_ms) else return false
+    conn := dial(t.scheme, t.host, port, c.timeout_ms) else return Probe(ok: false)
     defer conn.close()
     conn.set_timeout(c.timeout_ms)
     head := http1.request_head("GET", c.path, [
@@ -70,15 +86,19 @@ fn probe(c Check) bool
         msg.Header(name: "user-agent", value: "allium-health"),
         msg.Header(name: "connection", value: "close"),
     ])
-    conn.write_bytes(head) else return false
+    conn.write_bytes(head) else return Probe(ok: false)
     mut rd := http1.reader(conn)
     rd.read_ms = c.timeout_ms
-    hb := rd.head_bytes(65536, false) else return false
-    got := hb else return false
-    r := http1.parse_response(got, "GET") else return false
-    if c.expect > 0
-        return r.status == c.expect
-    r.status >= 200 and r.status < 400
+    hb := rd.head_bytes(65536, false) else return Probe(ok: false)
+    got := hb else return Probe(ok: false)
+    r := http1.parse_response(got, "GET") else return Probe(ok: false)
+    mut load := -1
+    if c.load_header != ""
+        for h in r.headers
+            if h.name == c.load_header
+                load = load_number(h.value) else -1
+    ok := if c.expect > 0 then r.status == c.expect else r.status >= 200 and r.status < 400
+    Probe(ok: ok, load: load)
 
 ## A connection to a backend: TLS for `https`, plain otherwise.
 pub fn dial(scheme str, host str, port int, ms int) net.Conn ! net.NetError

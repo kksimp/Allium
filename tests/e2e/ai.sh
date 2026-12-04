@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# End-to-end tests of the AI features (docs/ai.md): token streams passed
+# through unbuffered, generation_timeout, balance queue-depth and token
+# quotas, against the mock model server (tests/e2e/model.ail). No real
+# model is called. Run from the repository root:
+#
+#   tests/e2e/ai.sh
+#
+# Needs curl. Prints one line per failure and a summary; exits 1 when
+# anything failed.
+set -uo pipefail
+[ -n "${AI_TRACE:-}" ] && set -x
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+ail="$(tools/ail.sh --path)"
+work="$(mktemp -d)"
+pids=()
+cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
+trap cleanup EXIT
+export NO_PROXY='*' no_proxy='*'
+curl_() { curl --noproxy '*' -s --max-time 20 "$@"; }
+
+mkdir -p .build
+"$ail" build . -o .build/allium || { echo "ai e2e: allium does not build"; exit 1; }
+"$ail" build tests/e2e/model.ail -o "$work/model" || { echo "ai e2e: the mock model does not build"; exit 1; }
+
+base=$((20000 + RANDOM % 20000))
+http=$base; m1=$((base + 1)); m2=$((base + 2)); s1=$((base + 3)); s2=$((base + 4))
+
+cat > "$work/allium.conf" <<CONF
+global
+    grace 1s
+
+:$http
+    /v1/*
+        proxy -> 127.0.0.1:$m1
+        tokens 100/min per key
+    /slow/*
+        proxy -> 127.0.0.1:$s1
+            strip_prefix /slow
+    /cut/*
+        proxy -> 127.0.0.1:$s1
+            strip_prefix /cut
+            generation_timeout 1s
+    /q/*
+        proxy -> 127.0.0.1:$s1, 127.0.0.1:$s2
+            strip_prefix /q
+            balance queue-depth
+CONF
+
+"$work/model" m1 "127.0.0.1:$m1" & pids+=($!)
+"$work/model" m2 "127.0.0.1:$m2" & pids+=($!)
+"$work/model" s1 "127.0.0.1:$s1" 300 & pids+=($!)
+"$work/model" s2 "127.0.0.1:$s2" 300 & pids+=($!)
+.build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
+for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
+
+pass=0; fail=0
+expect() { # NAME ACTUAL EXPECTED
+    if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1: got [$2], want [$3]"; fi
+}
+H="http://127.0.0.1:$http"
+chat() { # KEY BODY [CURL ARGS...]
+    local key=$1 body=$2; shift 2
+    curl_ -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$body" "$@" "$H/v1/chat/completions"
+}
+
+# Streaming: the first token arrives long before the last (300 ms apart).
+t="$(curl_ -N -o "$work/stream" -w '%{time_starttransfer} %{time_total}' -d '{"stream":true,"max_tokens":8}' "$H/slow/v1/chat/completions")"
+first=${t% *}; total=${t#* }
+expect "first token unbuffered" "$(awk -v f="$first" -v t="$total" 'BEGIN{print (f < 0.6 && t > 2.0) ? "yes" : "no (" f "s of " t "s)"}')" "yes"
+expect "stream complete" "$(grep -c '^data: ' "$work/stream")" "10"
+h="$(curl_ -N -D - -o /dev/null -H 'Accept-Encoding: gzip' -d '{"stream":true,"max_tokens":1}' "$H/slow/v1/messages" | tr -d '\r' | tr 'A-Z' 'a-z')"
+expect "stream not compressed" "$(echo "$h" | grep -c '^content-encoding:')" "0"
+expect "stream not buffered" "$(echo "$h" | grep '^x-accel-buffering:' | cut -d' ' -f2)" "no"
+
+# generation_timeout cuts a reply that streams for too long (10 tokens at 300 ms).
+curl_ -N -o "$work/cut" -d '{"stream":true,"max_tokens":10}' "$H/cut/v1/chat/completions"
+got="$(grep -c '^data: ' "$work/cut")"
+expect "generation_timeout" "$([ "$got" -ge 2 ] && [ "$got" -le 5 ] && echo cut || echo "$got events")" "cut"
+
+# balance queue-depth: while one backend is busy with a long stream, new
+# requests go to the other.
+curl_ -N -D "$work/long.h" -o /dev/null -d '{"stream":true,"max_tokens":12}' "$H/q/v1/chat/completions" &
+long=$!
+sleep 0.5
+busy="$(tr -d '\r' < "$work/long.h" | awk -F': ' 'tolower($1)=="x-served-by"{print $2}')"
+names="$(for i in 1 2 3 4; do curl_ -D - -o /dev/null -d '{"max_tokens":1}' "$H/q/v1/chat/completions" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by"{print $2}'; done | sort -u | tr '\n' ' ')"
+expect "queue-depth avoids the busy backend" "$(echo "$names" | wc -w | tr -d ' ') $([ -n "$busy" ] && [ "$names" != "$busy " ] && echo other)" "1 other"
+wait "$long"
+
+# Token quotas: 100 tokens a minute per key. Each request below uses about
+# 44 (the mock counts a prompt token per 4 bytes: 4, and 40 completion tokens).
+b='{"max_tokens":40}'
+c1="$(chat key-a "$b" -o /dev/null -w '%{http_code}')"
+rem="$(chat key-a "$b" -D - -o /dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining-tokens"{print $2}')"
+c3="$(chat key-a "$b" -o /dev/null -w '%{http_code}')"
+c4="$(chat key-a "$b" -o /dev/null -w '%{http_code}')"
+expect "quota allows" "$c1 $c3" "200 200"
+expect "quota remaining" "$rem" "56"
+expect "quota refuses" "$c4" "429"
+expect "quota retry-after" "$(chat key-a "$b" -D - -o /dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="retry-after"{print ($2 > 0) ? "set" : $2}')" "set"
+expect "quota per key" "$(chat key-b "$b" -o /dev/null -w '%{http_code}')" "200"
+# Usage read from a stream's final event, in each style.
+chat key-c '{"stream":true,"max_tokens":120}' -o /dev/null
+expect "quota counts chat streams" "$(chat key-c "$b" -o /dev/null -w '%{http_code}')" "429"
+curl_ -H 'x-api-key: key-d' -d '{"stream":true,"max_tokens":120}' -o /dev/null "$H/v1/messages"
+expect "quota counts messages streams" "$(curl_ -H 'x-api-key: key-d' -d "$b" -o /dev/null -w '%{http_code}' "$H/v1/messages")" "429"
+curl_ -H 'x-api-key: key-e' -d '{"max_tokens":120}' -o /dev/null "$H/v1/generate"
+expect "quota counts line streams" "$(curl_ -H 'x-api-key: key-e' -d "$b" -o /dev/null -w '%{http_code}' "$H/v1/generate")" "429"
+
+echo "ai e2e: $pass passed, $fail failed"
+if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

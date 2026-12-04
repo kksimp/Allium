@@ -1,0 +1,8 @@
+## What the AI features share between connections and keep across reloads.
+
+pub struct State
+    ## Token counts per API key (`tokens`).
+    pub quotas Quotas
+
+pub fn new_state() State
+    State(quotas: new_quotas())

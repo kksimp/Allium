@@ -29,6 +29,7 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
         return none
     i := match policy.0
         "least-conn" => least(g, live, stats)
+        "queue-depth" => shortest_queue(g, live, stats, now)
         "first" => live[0]
         "random" => two_choices(g, live, stats)
         "ip-hash" => hashed(g, live, req.remote_ip())
@@ -79,6 +80,34 @@ fn least(g Group, live List[int], stats Map[str, Stat]) int
             best_load = load
             best = i
     best
+
+## How long a backend's load report counts (`balance queue-depth`).
+pub LOAD_FRESH_MS := 10000
+
+## The live backend with the shortest queue per unit of weight: its last
+## report (`load_header`) plus the requests sent to it since then and still
+## in flight, or only those in flight when it hasn't reported lately. Ties
+## are broken at random, so equal backends share new requests.
+fn shortest_queue(g Group, live List[int], stats Map[str, Stat], now int) int
+    mut best := List[int]()
+    mut best_q := -1.0
+    for i in live
+        b := g.backends[i]
+        st := stats.get(b.key) else Stat()
+        q := queue_of(st, now).to_float() / b.weight.to_float()
+        if best_q < 0.0 or q < best_q
+            best_q = q
+            best = [i]
+        elif q == best_q
+            best.push(i)
+    best[random.int(0, best.len() - 1)]
+
+## The queue estimate for one backend.
+pub fn queue_of(s Stat, now int) int
+    if s.load_at == 0 or now - s.load_at > LOAD_FRESH_MS
+        return s.active
+    since := s.active - s.active_at
+    s.load + (if since > 0 then since else 0)
 
 ## Two random live backends; the one with fewer in flight wins.
 fn two_choices(g Group, live List[int], stats Map[str, Stat]) int

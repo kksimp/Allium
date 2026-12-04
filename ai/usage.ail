@@ -1,0 +1,256 @@
+## Token usage read from model responses (spec 3.12). Providers report it in
+## different shapes; `SHAPES` maps each to input and output tokens, so every
+## provider is read the same way and a new one is one more row. A reply is
+## recognised by its shape, never by the backend's name.
+use std.net.sse
+
+## Tokens a response used. `found` is false when no known shape was seen.
+pub struct Usage
+    pub input int = 0
+    pub output int = 0
+    pub found bool = false
+
+pub fn Usage.total(self) int
+    self.input + self.output
+
+## Both counts at least as large as either usage's. Streams repeat running
+## totals (one event has the input, a later one the output so far), so the
+## largest seen is the count.
+pub fn Usage.max(self, o Usage) Usage
+    Usage(
+        input: if o.input > self.input then o.input else self.input,
+        output: if o.output > self.output then o.output else self.output,
+        found: self.found or o.found,
+    )
+
+## One provider shape: where the usage object is, and which of its fields
+## count as input and as output tokens (summed when several are present).
+pub struct Shape
+    pub name str
+    ## Member names from the top of a JSON document to the usage object;
+    ## empty when the counts are top-level members.
+    pub at List[str]
+    pub input List[str]
+    pub output List[str]
+
+## The shapes Allium recognises, tried in order; the first whose usage
+## object holds any of its fields is used. Cached prompt tokens that a
+## provider reports apart from its input count are added to the input, so
+## every provider counts every prompt token once.
+pub SHAPES := [
+    # Chat Completions style (also most open-source servers): `usage` with
+    # prompt and completion tokens; streamed in the last chunk.
+    Shape(name: "chat", at: ["usage"], input: ["prompt_tokens"], output: ["completion_tokens"]),
+    # Messages and Responses style: `usage` with input and output tokens.
+    Shape(
+        name: "messages",
+        at: ["usage"],
+        input: ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"],
+        output: ["output_tokens"],
+    ),
+    # The same objects inside the stream events that carry them:
+    # `message_start` (`message.usage`) and `response.completed`
+    # (`response.usage`).
+    Shape(
+        name: "messages-start",
+        at: ["message", "usage"],
+        input: ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"],
+        output: ["output_tokens"],
+    ),
+    Shape(
+        name: "responses-event",
+        at: ["response", "usage"],
+        input: ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"],
+        output: ["output_tokens"],
+    ),
+    # `usageMetadata` with token counts in camel case.
+    Shape(
+        name: "metadata",
+        at: ["usageMetadata"],
+        input: ["promptTokenCount"],
+        output: ["candidatesTokenCount", "thoughtsTokenCount"],
+    ),
+    # Camel-case `usage`, alone or inside a stream's `metadata` event.
+    Shape(name: "camel", at: ["usage"], input: ["inputTokens"], output: ["outputTokens"]),
+    Shape(name: "camel-event", at: ["metadata", "usage"], input: ["inputTokens"], output: ["outputTokens"]),
+    # `usage.tokens` with input and output tokens (billed units beside it).
+    Shape(name: "nested", at: ["usage", "tokens"], input: ["input_tokens"], output: ["output_tokens"]),
+    # Local model servers that report evaluation counts at the top level.
+    Shape(name: "eval", at: [], input: ["prompt_eval_count"], output: ["eval_count"]),
+    # Text-generation servers that report generated tokens in `details`.
+    Shape(name: "details", at: ["details"], input: ["prompt_tokens"], output: ["generated_tokens"]),
+]
+
+## The usage in one JSON document (a whole response, one stream event or one
+## line), by the first shape that fits.
+pub fn of_json(doc Json) Usage
+    for sh in SHAPES
+        u := by_shape(doc, sh) else continue
+        return u
+    Usage()
+
+fn by_shape(doc Json, sh Shape) Usage?
+    mut at := doc
+    for name in sh.at
+        at = at.get(name)?
+    mut u := Usage()
+    for f in sh.input
+        if n := field_count(at, f)
+            u.input += n
+            u.found = true
+    for f in sh.output
+        if n := field_count(at, f)
+            u.output += n
+            u.found = true
+    if not u.found
+        return none
+    u
+
+fn field_count(obj Json, name str) int?
+    v := obj.get(name)?
+    x := v.as_num()?
+    if x < 0.0
+        return none
+    x.to_int()
+
+## The usage in `text`, a whole JSON document, or none found.
+pub fn of_text(text str) Usage
+    doc := parse_json(text) else return Usage()
+    of_json(doc)
+
+## How a response body is laid out, from its content type.
+pub enum Framing
+    ## One JSON document.
+    Whole
+    ## Server-Sent Events, each `data` a JSON document (or a marker such as
+    ## `[DONE]`).
+    Events
+    ## One JSON document per line (`application/x-ndjson`).
+    Lines
+
+## The framing of a body with content type `ctype`.
+pub fn framing_of(ctype str) Framing
+    base := ctype.split(";")[0].trim().to_lower()
+    if base == "text/event-stream"
+        return Framing.Events
+    if base == "application/x-ndjson"
+        or base == "application/jsonl"
+        or base == "application/json-seq"
+        return Framing.Lines
+    Framing.Whole
+
+## A whole body larger than this is not read for usage (a model response
+## is far smaller; this bounds the memory a counted reply may take).
+pub WHOLE_LIMIT := 8388608
+
+## Reads usage from a body as it streams past, piece by piece, without
+## holding the stream back.
+pub struct Meter
+    framing Framing
+    dec sse.Decoder
+    buf List[u8]
+    over bool = false
+    pub usage Usage
+
+## A meter for a body of content type `ctype`.
+pub fn meter(ctype str) Meter
+    Meter(framing: framing_of(ctype), dec: sse.decoder(), buf: List[u8](), usage: Usage())
+
+## Takes the next piece of the body.
+@allow("expr.match.3") pub fn Meter.feed(mut self, piece bytes)
+    match self.framing
+        Framing.Events =>
+            for ev in self.dec.feed(piece)
+                self.event(ev.data)
+        Framing.Lines =>
+            self.buf.push_bytes(piece)
+            self.lines(false)
+        Framing.Whole =>
+            if self.over
+                return
+            if self.buf.len() + piece.len() > WHOLE_LIMIT
+                self.over = true
+                self.buf = List[u8]()
+                return
+            self.buf.push_bytes(piece)
+
+## The end of the body; returns the usage read from all of it.
+@allow("expr.match.3") pub fn Meter.finish(mut self) Usage
+    match self.framing
+        Framing.Events =>
+            for ev in self.dec.finish()
+                self.event(ev.data)
+        Framing.Lines => self.lines(true)
+        Framing.Whole =>
+            if not self.over and self.buf.len() > 0
+                text := bytes.from_list(self.buf).to_str() else return self.usage
+                self.usage = self.usage.max(of_text(text))
+            self.buf = List[u8]()
+    self.usage
+
+## One event's data. Only data that can hold a count is parsed, so the
+## many token deltas of a stream cost a substring search each.
+fn Meter.event(mut self, data str)
+    if not may_count(data)
+        return
+    self.usage = self.usage.max(of_text(data))
+
+fn may_count(data str) bool
+    data.contains("sage") or data.contains("eval_count") or data.contains("generated_tokens")
+
+## The complete lines in `buf` (and, at the end, the last one).
+fn Meter.lines(mut self, last bool)
+    mut start := 0
+    n := self.buf.len()
+    for i in 0..n
+        if self.buf[i] == 10
+            self.line(start, i)
+            start = i + 1
+    if last and start < n
+        self.line(start, n)
+        start = n
+    if start > 0
+        self.buf = self.buf.slice(start, n)
+    if self.buf.len() > WHOLE_LIMIT
+        self.buf = List[u8]()
+
+fn Meter.line(mut self, from int, to int)
+    text := bytes.from_list(self.buf.slice(from, to)).to_str() else return
+    if may_count(text)
+        self.usage = self.usage.max(of_text(text))
+
+@test fn shapes_read_the_same_counts()
+    chat := of_text("\{\"usage\":\{\"prompt_tokens\":12,\"completion_tokens\":30,\"total_tokens\":42}}")
+    assert_eq(chat, Usage(input: 12, output: 30, found: true))
+    msgs := of_text("\{\"usage\":\{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":7}}")
+    assert_eq(msgs, Usage(input: 15, output: 7, found: true))
+    meta := of_text("\{\"usageMetadata\":\{\"promptTokenCount\":3,\"candidatesTokenCount\":4,\"totalTokenCount\":7}}")
+    assert_eq(meta, Usage(input: 3, output: 4, found: true))
+    camel := of_text("\{\"usage\":\{\"inputTokens\":8,\"outputTokens\":9}}")
+    assert_eq(camel, Usage(input: 8, output: 9, found: true))
+    nested := of_text("\{\"usage\":\{\"billed_units\":\{\"input_tokens\":1},\"tokens\":\{\"input_tokens\":2,\"output_tokens\":6}}}")
+    assert_eq(nested, Usage(input: 2, output: 6, found: true))
+    eval := of_text("\{\"done\":true,\"prompt_eval_count\":11,\"eval_count\":22}")
+    assert_eq(eval, Usage(input: 11, output: 22, found: true))
+    assert_eq(of_text("\{\"choices\":[]}"), Usage())
+    assert_eq(of_text("not json"), Usage())
+
+@test fn streams_take_the_largest_running_count()
+    mut m := meter("text/event-stream; charset=utf-8")
+    m.feed("event: message_start\ndata: \{\"type\":\"message_start\",\"message\":\{\"usage\":\{\"input_tokens\":25,\"output_tokens\":1}}}\n\n".to_bytes())
+    m.feed("data: \{\"type\":\"content_block_delta\",\"delta\":\{\"text\":\"hi\"}}\n\nevent: message_delta\ndata: \{\"type\":\"message_delta\",\"usa".to_bytes())
+    m.feed("ge\":\{\"output_tokens\":15}}\n\n".to_bytes())
+    assert_eq(m.finish(), Usage(input: 25, output: 15, found: true))
+    mut c := meter("text/event-stream")
+    c.feed("data: \{\"choices\":[\{\"delta\":\{\"content\":\"a\"}}]}\n\ndata: \{\"choices\":[],\"usage\":\{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_bytes())
+    assert_eq(c.finish(), Usage(input: 4, output: 2, found: true))
+
+@test fn lines_and_whole_bodies()
+    mut l := meter("application/x-ndjson")
+    l.feed("\{\"response\":\"a\",\"done\":false}\n\{\"done\":true,\"prompt_eval_co".to_bytes())
+    l.feed("unt\":3,\"eval_count\":5}".to_bytes())
+    assert_eq(l.finish(), Usage(input: 3, output: 5, found: true))
+    mut w := meter("application/json")
+    w.feed("\{\"usage\":\{\"prompt_tokens\":1,".to_bytes())
+    w.feed("\"completion_tokens\":2}}".to_bytes())
+    assert_eq(w.finish(), Usage(input: 1, output: 2, found: true))

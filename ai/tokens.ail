@@ -1,0 +1,236 @@
+## Token quotas per API key (spec 3.12): `tokens 100000/min per key`. Each
+## reply's usage is read as it streams past (`usage.ail`) and counted in a
+## sliding window for its key; once a key's window is spent, its next
+## request gets 429 until the window has room again.
+use config
+use msg
+
+## Sliding-window counts, in shards so that keys rarely share a lock.
+pub struct Quotas
+    shards List[Mutex[Map[str, Window]]]
+
+SHARDS := 64
+
+## A key's tokens in the current fixed window and the one before it. The
+## count over the last `per` milliseconds is estimated as the current
+## window's count plus the share of the previous one still inside the
+## sliding window (as nginx Plus and most gateways estimate it).
+struct Window
+    start int
+    cur int
+    prev int
+
+pub fn new_quotas() Quotas
+    Quotas(shards: [Mutex(Map[str, Window]()) for _ in 0..SHARDS])
+
+fn shard_of(id str) int
+    mut h := 2166136261
+    for c in id.to_bytes()
+        h = ((h ^ c.to_int()) * 16777619) % 4294967296
+    h % SHARDS
+
+## Moves `w` to the window that holds `now`.
+fn roll(w Window, per int, now int) Window
+    if per <= 0
+        return w
+    if now < w.start + per
+        return w
+    if now < w.start + 2 * per
+        return Window(start: w.start + per, cur: 0, prev: w.cur)
+    Window(start: now - now % per, cur: 0, prev: 0)
+
+fn estimate(w Window, per int, now int) int
+    if per <= 0
+        return w.cur
+    left := per - (now - w.start)
+    w.cur + (w.prev * left) / per
+
+## The tokens counted for `id` over the last `per` milliseconds.
+pub fn Quotas.used(self, id str, per int, now int) int
+    m := self.shards[shard_of(id)].get()
+    w := m.get(id) else return 0
+    estimate(roll(w, per, now), per, now)
+
+## Counts `n` tokens for `id`.
+pub fn Quotas.add(self, id str, per int, now int, n int)
+    if n <= 0
+        return
+    with self.shards[shard_of(id)] as mut m
+        w := m.get(id) else Window(start: now - (if per > 0 then now % per else 0), cur: 0, prev: 0)
+        mut r := roll(w, per, now)
+        r.cur += n
+        m[id] = r
+
+## Milliseconds until `id` is below `limit` again (at least one second).
+pub fn Quotas.wait_ms(self, id str, per int, limit int, now int) int
+    m := self.shards[shard_of(id)].get()
+    w := m.get(id) else return 0
+    r := roll(w, per, now)
+    if r.cur >= limit
+        return r.start + per - now + 1000
+    # The previous window's share shrinks as time passes.
+    over := estimate(r, per, now) - limit + 1
+    if r.prev <= 0 or over <= 0
+        return 1000
+    ms := (over * per) / r.prev
+    if ms < 1000 then 1000 else ms
+
+## One `tokens` setting that applies to a request: its window id, limit and
+## period.
+pub struct Charge
+    pub id str
+    pub limit int
+    pub per int
+
+## The API key of a request: a bearer token, else `x-api-key`, `api-key`
+## or `x-goog-api-key`, else the `key` query parameter. "" when it has none.
+pub fn api_key(req msg.Request) str
+    if auth := req.header("authorization")
+        if t := auth.strip_prefix("Bearer ")
+            return t.trim()
+        if t := auth.strip_prefix("bearer ")
+            return t.trim()
+    for name in ["x-api-key", "api-key", "x-goog-api-key"]
+        if v := req.header(name)
+            return v.trim()
+    for part in req.query.split("&")
+        if k := part.strip_prefix("key=")
+            return k
+    ""
+
+## Who a `tokens` setting counts the request against. A request with no API
+## key is counted by its client address, so it can't escape the limit.
+fn who(st config.Setting, req msg.Request) str
+    by := st.text("by", "key")
+    if by == "ip"
+        return "ip:{req.remote_ip()}"
+    if by == "header"
+        name := st.text("name", "").to_lower()
+        v := req.header(name) else return "ip:{req.remote_ip()}"
+        return "h:{v}"
+    k := api_key(req)
+    if k == ""
+        return "ip:{req.remote_ip()}"
+    "key:{k}"
+
+## The `tokens` settings in `s` as charges for `req`, in site `site`.
+## Identical `tokens` lines in one site share one budget per key, and a
+## reload keeps the counts of lines it does not change.
+@allow("expr.match.3")
+pub fn charges(s List[config.Setting], req msg.Request, site str) List[Charge]
+    mut out := List[Charge]()
+    for st in config.find_all(s, "tokens")
+        v := st.get("rate") else continue
+        match v
+            config.Value.Rate(count, per) =>
+                out.push(Charge(
+                    id: "{site}|{count}/{per}|{st.text("by", "key")}{st.text("name", "")}|{who(st, req)}",
+                    limit: count,
+                    per: per,
+                ))
+            _ => continue
+    out
+
+## The 429 reply for a spent quota, or none when every charge has room.
+pub fn refuse(q Quotas, cs List[Charge], now int) msg.Reply?
+    for c in cs
+        if q.used(c.id, c.per, now) >= c.limit
+            wait := q.wait_ms(c.id, c.per, c.limit, now)
+            mut r := msg.text(429, "token quota exceeded; retry later\n")
+            r.set("retry-after", "{(wait + 999) / 1000}")
+            r.set("x-ratelimit-limit-tokens", "{c.limit}")
+            r.set("x-ratelimit-remaining-tokens", "0")
+            return r
+    none
+
+## Counts the reply's tokens against `cs` once its body has been read, as
+## it streams to the client. Adds the remaining-tokens headers.
+pub fn count(q Quotas, cs List[Charge], mut r msg.Reply)
+    if cs.len() == 0
+        return
+    now := time.now_ms()
+    mut left := -1
+    mut lim := 0
+    for c in cs
+        rem := c.limit - q.used(c.id, c.per, now)
+        if left < 0 or rem < left
+            left = if rem < 0 then 0 else rem
+            lim = c.limit
+    r.set("x-ratelimit-limit-tokens", "{lim}")
+    r.set("x-ratelimit-remaining-tokens", "{left}")
+    ctype := r.header("content-type") else ""
+    watch(mut r, ctype, |u| charge_all(q, cs, u))
+
+fn charge_all(q Quotas, cs List[Charge], u Usage)
+    now := time.now_ms()
+    for c in cs
+        q.add(c.id, c.per, now, u.total())
+
+## Calls `seen` with the reply's usage once its body has been read: at
+## once for a body in memory, or when a streamed body ends (or is cut off,
+## with what passed). Other bodies have no usage to read.
+@allow("expr.match.3") pub fn watch(mut r msg.Reply, ctype str, seen fn(Usage))
+    match r.body
+        msg.Body.Data(b) =>
+            mut m := meter(ctype)
+            m.feed(b)
+            u := m.finish()
+            if u.found
+                seen(u)
+        msg.Body.Stream(src) =>
+            st := ref Watched(m: meter(ctype))
+            nx := src.next
+            dn := src.done
+            r.body = msg.Body.Stream(msg.Source(
+                next: || watch_next(st, nx),
+                done: |ok| watch_done(st, dn, seen, ok),
+            ))
+        _ => return
+
+struct Watched
+    m Meter
+
+fn watch_next(st ref Watched, nx fn() bytes ! str) bytes ! str
+    p := nx()?
+    if p.len() > 0
+        st.m.feed(p)
+    p
+
+fn watch_done(st ref Watched, dn fn(bool), seen fn(Usage), ok bool)
+    dn(ok)
+    u := st.m.finish()
+    if u.found
+        seen(u)
+
+@test fn windows_slide()
+    q := new_quotas()
+    q.add("k", 60000, 60000, 900)
+    assert_eq(q.used("k", 60000, 60000), 900)
+    # Half a window later the previous window counts for half.
+    assert_eq(q.used("k", 60000, 150000), 450)
+    q.add("k", 60000, 150000, 100)
+    assert_eq(q.used("k", 60000, 150000), 550)
+    # Two windows later nothing is left.
+    assert_eq(q.used("k", 60000, 300000), 0)
+    assert_eq(q.used("other", 60000, 300000), 0)
+
+@test fn spent_quotas_refuse_with_retry_after()
+    q := new_quotas()
+    cs := [Charge(id: "a", limit: 100, per: 60000)]
+    if got := refuse(q, cs, 1000)
+        assert_eq(got.status, 0)
+    q.add("a", 60000, 1000, 100)
+    r := refuse(q, cs, 2000) else
+        assert(false)
+        return
+    assert_eq(r.status, 429)
+    assert_eq(r.header("retry-after"), "59")
+
+@test fn keys_come_from_the_usual_headers()
+    mut req := msg.Request(method: "POST", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    req.peer = "10.0.0.1:5000"
+    assert_eq(api_key(req), "")
+    req.headers = [msg.Header(name: "x-api-key", value: "abc")]
+    assert_eq(api_key(req), "abc")
+    req.headers = [msg.Header(name: "authorization", value: "Bearer sk-1")]
+    assert_eq(api_key(req), "sk-1")

@@ -5,6 +5,7 @@
 ##
 ## Connections are plain AIL tasks with straight-line code (spec 5.1); the
 ## runtime decides how they share threads.
+use ai
 use config
 use http1
 use msg
@@ -31,6 +32,7 @@ pub struct Shared
 struct Live
     plan route.Plan
     pool proxy.Pool
+    ai ai.State
     limits http1.Limits
     idle_ms int
     ## Per port of the plan: whether cleartext HTTP/2 (h2c with prior
@@ -89,6 +91,10 @@ pub BUILT := {
     "strip_prefix",
     "add_prefix",
     "server",
+    "tokens",
+    "generation_timeout",
+    "stream",
+    "load_header",
     "browse",
     "hide",
     "precompressed",
@@ -130,8 +136,6 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
-        elif s.name == "balance" and s.text("policy", "") == "queue-depth"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"balance queue-depth\" is not built yet")
         elif s.name == "proxy" and odd_scheme(s) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
         unbuilt(s.children, mut out)
@@ -169,6 +173,7 @@ fn live_of(c config.Config, plan route.Plan) Live
     Live(
         plan: plan,
         pool: proxy.new_pool(plan),
+        ai: ai.new_state(),
         limits: lim,
         idle_ms: ms_of(g, "idle_timeout", 75000),
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
@@ -288,6 +293,7 @@ fn reload(path str, sh Shared, started route.Plan)
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),
     )
+    nl.ai = old.ai
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
@@ -437,7 +443,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             ver = sh.version.load()
             live = sh.live.get()
         port := live.plan.ports[index]
-        ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+        ctx := Ctx(plan: live.plan, port: port, ups: live.pool, ai: live.ai)
         mut req := h.req
         req.peer = peer
         req.tls = port.tls
@@ -538,7 +544,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     live := sh.live.get()
     port := live.plan.ports[index]
-    ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+    ctx := Ctx(plan: live.plan, port: port, ups: live.pool, ai: live.ai)
     mut method := ""
     mut target := "/"
     mut authority := ""

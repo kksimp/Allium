@@ -56,6 +56,12 @@ pub struct Stat
     pub healthy bool = true
     ## Smooth weighted round-robin's running weight.
     pub current int = 0
+    ## The queue depth or load the backend last reported (`load_header`),
+    ## when it reported it (`time.now_ms`), and how many requests were in
+    ## flight to it then; `load_at` is 0 before any report.
+    pub load int = 0
+    pub load_at int = 0
+    pub active_at int = 0
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -165,7 +171,11 @@ fn attempt_one(
     conn := connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
-    rd.read_ms = dur_opt(g.opts, "read_timeout", READ_MS)
+    # An LLM route (`generation_timeout`) may wait that long for its first
+    # token; `read_timeout`, when set, still bounds each wait.
+    gen := dur_opt(g.opts, "generation_timeout", 0)
+    deadline := if gen > 0 then time.now_ms() + gen else 0
+    rd.read_ms = dur_opt(g.opts, "read_timeout", if gen > 0 then gen else READ_MS)
     conn.set_timeout(rd.read_ms)
     head := http1.request_head(
         req.method,
@@ -183,6 +193,10 @@ fn attempt_one(
         return err
     if rh.status == 101
         return tunnel_of(pool, g, b, conn, mut rd, rh, v)
+    note_load(pool, g, b, rh.headers)
+    # Server-Sent Events and token streams pass through piece by piece
+    # (spec 3.12), as does any reply on a route with `stream on`.
+    streamed := bool_opt(g.opts, "stream", false) or is_token_stream(rh.headers)
     mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
     connection_named := tokens_of(rh.headers, "connection")
     for hd in rh.headers
@@ -199,7 +213,7 @@ fn attempt_one(
             finish_conn(pool, b, conn, reuse and rd.pending() == 0)
             end(pool, b)
         http1.Framing.Length(n) =>
-            if n <= WHOLE_MAX
+            if n <= WHOLE_MAX and not streamed
                 body := rd.exact(n) else err
                     end(pool, b)
                     conn.close()
@@ -210,14 +224,68 @@ fn attempt_one(
                 end(pool, b)
             else
                 r.length = n
-                r.body = msg.Body.Stream(stream_of(pool, b, rd, 0, n, reuse))
+                r.body = msg.Body.Stream(stream_of(pool, b, rd, 0, n, reuse, deadline))
         http1.Framing.Chunked =>
             r.length = -1
-            r.body = msg.Body.Stream(stream_of(pool, b, rd, 1, 0, reuse))
+            r.body = msg.Body.Stream(stream_of(pool, b, rd, 1, 0, reuse, deadline))
     if rh.until_close
         r.length = -1
-        r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false))
+        r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false, deadline))
+    if streamed
+        # No proxy, cache or browser in between should hold the stream back.
+        if r.header("cache-control") == none
+            r.set("cache-control", "no-cache")
+        r.set("x-accel-buffering", "no")
     r
+
+## Whether a reply is a stream of events or tokens, by its content type.
+fn is_token_stream(hs List[msg.Header]) bool
+    for h in hs
+        if h.name == "content-type"
+            t := h.value.split(";")[0].trim().to_lower()
+            return t == "text/event-stream"
+                or t == "application/x-ndjson"
+                or t == "application/jsonl"
+    false
+
+## Records the load a backend reports in `load_header` (for `balance
+## queue-depth`); `x-queue-depth` when the header is not named.
+fn note_load(pool Pool, g Group, b Backend, hs List[msg.Header])
+    name := load_header_of(g.opts) else return
+    for h in hs
+        if h.name == name
+            n := load_number(h.value) else return
+            with pool.stats as mut m
+                mut s := m.get(b.key) else Stat()
+                s.load = n
+                s.load_at = time.now_ms()
+                s.active_at = s.active
+                m[b.key] = s
+            return
+
+## The header a group's backends report their load in, when the group uses
+## it: `load_header`, or `x-queue-depth` with `balance queue-depth`.
+pub fn load_header_of(opts List[config.Setting]) str?
+    if st := config.find(opts, "load_header")
+        return st.text("name", "").to_lower()
+    bal := config.find(opts, "balance")?
+    if bal.text("policy", "") == "queue-depth"
+        return LOAD_HEADER
+    none
+
+## The header read for load when `load_header` is not set.
+pub LOAD_HEADER := "x-queue-depth"
+
+## A load report as a whole number: `7`, or `0.7` (a fraction of capacity,
+## scaled to per mille).
+pub fn load_number(v str) int?
+    t := v.trim()
+    if n := t.to_int()
+        return if n < 0 then 0 else n
+    x := t.to_float()?
+    if x < 0.0
+        return 0
+    (x * 1000.0).to_int()
 
 ## Reads the backend's reply head, passing over interim `1xx` replies
 ## other than `101` (RFC 9110 15.2). A `101` is an error unless the client
@@ -413,6 +481,9 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
 ## What a streamed body reads from: the backend's reader and how far it is.
 struct Up
     rd http1.Reader
+    ## When the whole reply must have arrived (`generation_timeout`), from
+    ## `time.now_ms`; 0 for no limit.
+    deadline int = 0
     ## 0: `left` bytes remain; 1: chunked (`left` of the current chunk); 2:
     ## until the backend closes.
     mode int
@@ -420,13 +491,27 @@ struct Up
     ended bool = false
 
 ## A body source that reads from the backend as the client is written to.
-fn stream_of(pool Pool, b Backend, rd http1.Reader, mode int, n int, reuse bool) msg.Source
-    st := ref Up(rd: rd, mode: mode, left: n)
+fn stream_of(
+    pool Pool,
+    b Backend,
+    rd http1.Reader,
+    mode int,
+    n int,
+    reuse bool,
+    deadline int,
+) msg.Source
+    st := ref Up(rd: rd, mode: mode, left: n, deadline: deadline)
     msg.Source(next: || next_piece(st), done: |ok| body_done(pool, b, st, ok and reuse))
 
 fn next_piece(st ref Up) bytes ! str
     if st.ended
         return b""
+    if st.deadline > 0
+        left := st.deadline - time.now_ms()
+        if left <= 0
+            return "generation_timeout passed before the reply ended"
+        if left < st.rd.read_ms
+            st.rd.conn.set_timeout(left)
     match st.mode
         0 =>
             if st.left == 0
