@@ -4,6 +4,8 @@
 ##     /healthz     200 "ok", or 503 after /sick (until /well)
 ##     /chunked     a chunked body of three lines
 ##     /big         200,000 bytes of "x"
+##     /auth        forward auth: 200 with Remote-User for "Bearer letmein",
+##                  else a 302 to /login
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -59,6 +61,11 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
         if path == "/ws"
             echo(c, name, method, path, hdrs)
             return
+        if path == "/auth"
+            good := (hdrs.get("authorization") else "") == "Bearer letmein"
+            reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"
+            c.write(reply) else break
+            continue
         while buf.len() < length
             more := c.read_bytes(65536) else return
             if more.len() == 0

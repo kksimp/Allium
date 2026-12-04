@@ -12,6 +12,7 @@
 ## | 4 | `import` finished, but some directives could not be converted |
 ## | 5 | `fmt --check` found a file that is not formatted |
 use config
+use mw
 use server
 use version
 
@@ -37,6 +38,7 @@ pub fn run(words List[str]) int
         "fmt" => fmt(p.opts)
         "import" => import(p.opts)
         "version" => show_version()
+        "hash-password" => hash_password(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
 
 ## The subcommands and their options, which `--help` prints.
@@ -62,7 +64,34 @@ pub fn commands() List[args.Command]
             args.rest("file", "the nginx configuration (such as /etc/nginx/nginx.conf)"),
         ]),
         args.command("version", "print the Allium version and its AIL commit", []),
+        args.command(
+            "hash-password",
+            "read a password on standard input and print its hash for an auth basic file",
+            [args.opt("rounds", "r", "PBKDF2 rounds", "{DEFAULT_ROUNDS}")],
+        ),
     ]
+
+## PBKDF2-SHA256 rounds for new password hashes. OWASP advises 600,000,
+## but AIL's PBKDF2 is not yet fast enough for that to be bearable on each
+## new login (kksimp/ail#2265); raise it with --rounds.
+DEFAULT_ROUNDS := 20000
+
+## Reads one line (the password) and prints the stored form for a line
+## `USER:HASH` of an `auth basic` file.
+fn hash_password(a args.Args) int
+    rounds := a.get("rounds").to_int() else 0
+    if rounds < 1
+        io.eprint("allium hash-password: --rounds must be a positive number")
+        return BAD_USAGE
+    line := io.read_line()
+    pass := line else
+        io.eprint("allium hash-password: no password on standard input")
+        return BAD_USAGE
+    if pass == ""
+        io.eprint("allium hash-password: the password is empty")
+        return BAD_USAGE
+    print(mw.hash_password(pass, rounds))
+    OK
 
 ## The configuration file: a positional word wins over `--config`.
 pub fn config_path(a args.Args) str

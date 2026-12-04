@@ -1,0 +1,271 @@
+## Authentication (spec 3.5): `auth basic FILE [realm R]`, `auth keys FILE
+## [header H]`, `auth jwt KEY [issuer I]` and `auth forward URL`. A request
+## that passes goes on with its user (`{remote_user}`, logs); one that does
+## not gets `401`, or for `forward` the auth service's own answer.
+use config
+use msg
+use std.jwt
+
+## Successful password checks are remembered this long, so a client that
+## sends its password on every request pays for the slow hash once.
+REMEMBER_MS := 300000
+
+## How long the forward-auth service may take.
+FORWARD_MS := 5000
+
+## Loaded credential files and remembered checks, shared by every
+## connection. A file is read again when its size or modification time
+## changes, so editing it needs no reload.
+pub struct Auth
+    files Mutex[Map[str, Loaded]]
+    passed Mutex[Map[str, int]]
+
+struct Loaded
+    mtime int
+    size int
+    text str
+
+pub fn new_auth() Auth
+    Auth(files: Mutex(Map[str, Loaded]()), passed: Mutex(Map[str, int]()))
+
+## What authentication decided.
+pub enum Outcome
+    ## Let in, as this user ("" when the method names none).
+    Pass(user str)
+    ## Refused with this reply.
+    Refuse(reply msg.Reply)
+
+## Applies the `auth` setting of `s`, if any, to `req`.
+pub fn authenticate(a Auth, s List[config.Setting], req msg.Request) Outcome
+    st := config.find(s, "auth") else return Outcome.Pass("")
+    match st.text("kind", "")
+        "basic" => basic(a, st, req)
+        "keys" => keys(a, st, req)
+        "jwt" => bearer_jwt(a, st, req)
+        "forward" => forward(st, req)
+        _ => Outcome.Refuse(msg.error_page(500))
+
+## A `401` that tells the client how to authenticate.
+fn challenge(scheme str) Outcome
+    mut r := msg.error_page(401)
+    r.set("www-authenticate", scheme)
+    Outcome.Refuse(r)
+
+## Basic authentication (RFC 7617) against a file of `user:HASH` lines,
+## where HASH is `$pbkdf2-sha256$ROUNDS$SALT$KEY` (`allium hash-password`
+## writes one).
+fn basic(a Auth, st config.Setting, req msg.Request) Outcome
+    realm := st.text("realm", "restricted").replace("\"", "'")
+    deny := challenge("Basic realm=\"{realm}\", charset=\"UTF-8\"")
+    h := req.header("authorization") else return deny
+    if not h.to_lower().starts_with("basic ")
+        return deny
+    raw := bytes.from_base64(h.slice(6, h.len()).trim()) else return deny
+    pair := raw.text()
+    i := pair.find(":") else return deny
+    user := pair.slice(0, i)
+    pass := pair.slice(i + 1, pair.len())
+    text := load(a, st.text("file", "")) else return Outcome.Refuse(msg.error_page(500))
+    for line in text.lines()
+        t := line.trim()
+        if t == "" or t.starts_with("#")
+            continue
+        j := t.find(":") else continue
+        if t.slice(0, j) != user
+            continue
+        stored := t.slice(j + 1, t.len())
+        memo := hash.sha256("{user}\n{pass}\n{stored}")
+        if remembered(a, memo) or check_password(pass, stored)
+            remember(a, memo)
+            return Outcome.Pass(user)
+        return deny
+    deny
+
+## API keys: a file of `NAME:KEY` lines, or `NAME:sha256:HEX` to keep only
+## the key's SHA-256. The key comes from header `header` (`X-API-Key` by
+## default) or a bearer token.
+fn keys(a Auth, st config.Setting, req msg.Request) Outcome
+    deny := challenge("Bearer")
+    name := st.text("header", "X-API-Key").to_lower()
+    given := req.header(name) else bearer(req) else return deny
+    text := load(a, st.text("file", "")) else return Outcome.Refuse(msg.error_page(500))
+    digest := hash.sha256_bytes(given)
+    mut who := ""
+    for line in text.lines()
+        t := line.trim()
+        if t == "" or t.starts_with("#")
+            continue
+        j := t.find(":") else continue
+        key := t.slice(j + 1, t.len())
+        want := if hex := key.strip_prefix("sha256:") then bytes.from_hex(hex) else hash.sha256_bytes(key)
+        # Every line is compared, in constant time, so timing tells nothing.
+        if crypto.ct_eq(digest, want else b"") and who == ""
+            who = t.slice(0, j)
+    if who == ""
+        return deny
+    Outcome.Pass(who)
+
+## A bearer token (RFC 6750), if the request has one.
+fn bearer(req msg.Request) str?
+    h := req.header("authorization") else return none
+    if h.to_lower().starts_with("bearer ")
+        return h.slice(7, h.len()).trim()
+    none
+
+## A JWT bearer token, verified with the key file: a PEM public key (ES256
+## for P-256, EdDSA for Ed25519) or else an HMAC secret (HS256, HS384,
+## HS512). `exp` and `nbf` are checked; `issuer` when set. The user is the
+## `sub` claim.
+fn bearer_jwt(a Auth, st config.Setting, req msg.Request) Outcome
+    deny := challenge("Bearer")
+    tok := bearer(req) else return deny
+    key := load(a, st.text("key", "")) else return Outcome.Refuse(msg.error_page(500))
+    mut o := jwt.options()
+    o.leeway = 30
+    if st.has("issuer")
+        o.issuer = st.text("issuer", "")
+    got := verify_token(tok, key, o) else return challenge("Bearer error=\"invalid_token\"")
+    Outcome.Pass(got.claims.str("sub") else "")
+
+fn verify_token(tok str, key str, o jwt.Options) jwt.Token ! str
+    if key.contains("-----BEGIN PUBLIC KEY-----")
+        der := pem_body(key) else return "the key file is not PEM"
+        if der.len() == 91 and der[26] == 4
+            point := der[26..]
+            got := jwt.verify_with(
+                tok,
+                "ES256",
+                |m,
+                sig | crypto.ecdsa_p256_verify(point, m, sig),
+                o,
+            ) else err
+                return "{err}"
+            return got
+        if der.len() == 44
+            pk := der[12..]
+            got := jwt.verify_with(
+                tok,
+                "EdDSA",
+                |m,
+                sig | crypto.ed25519_verify(pk, m, sig),
+                o,
+            ) else err
+                return "{err}"
+            return got
+        return "the public key is neither P-256 nor Ed25519"
+    secret := key.trim().to_bytes()
+    got := jwt.verify(tok, secret, [jwt.Alg.HS256, jwt.Alg.HS384, jwt.Alg.HS512], o) else err
+        return "{err}"
+    got
+
+## The DER bytes of the first PEM block in `text`.
+fn pem_body(text str) bytes?
+    mut inside := false
+    mut b64 := List[str]()
+    for line in text.lines()
+        t := line.trim()
+        if t.starts_with("-----BEGIN")
+            inside = true
+        elif t.starts_with("-----END")
+            break
+        elif inside
+            b64.push(t)
+    bytes.from_base64(b64.join(""))
+
+## Forward authentication: the request's method, URI, host and client go to
+## `url` as `X-Forwarded-*` headers, with its `Authorization` and `Cookie`.
+## A `2xx` lets the request in (as `Remote-User`, if the service names one);
+## anything else is sent to the client as the service wrote it.
+fn forward(st config.Setting, req msg.Request) Outcome
+    url := st.text("url", "")
+    mut o := net.options()
+    o.timeout_ms = FORWARD_MS
+    o.max_redirects = 0
+    o.headers["x-forwarded-method"] = req.method
+    o.headers["x-forwarded-proto"] = req.scheme()
+    o.headers["x-forwarded-host"] = req.host
+    o.headers["x-forwarded-uri"] = req.target
+    o.headers["x-forwarded-for"] = req.remote_ip()
+    for name in ["authorization", "cookie"]
+        if v := req.header(name)
+            o.headers[name] = v
+    got := net.request("GET", url, o) else return Outcome.Refuse(msg.error_page(502))
+    if got.status >= 200 and got.status < 300
+        return Outcome.Pass(got.headers.get("remote-user") else "")
+    mut r := msg.text(got.status, got.body)
+    for k, v in got.headers
+        if k == "location" or k == "www-authenticate" or k == "set-cookie" or k == "content-type"
+            r.set(k, v)
+    Outcome.Refuse(r)
+
+## The text of credential file `path`, read again when it changes.
+fn load(a Auth, path str) str?
+    m := fs.metadata(path) else return none
+    with a.files as mut files
+        if got := files.get(path)
+            if got.mtime == m.modified_ms and got.size == m.size
+                return got.text
+    text := fs.read_text(path) else return none
+    with a.files as mut files
+        files[path] = Loaded(mtime: m.modified_ms, size: m.size, text: text)
+    text
+
+fn remembered(a Auth, memo str) bool
+    now := time.mono_ns() / 1000000
+    with a.passed as mut m
+        until := m.get(memo) else return false
+        if until > now
+            return true
+        _ := m.remove(memo)
+    false
+
+fn remember(a Auth, memo str)
+    now := time.mono_ns() / 1000000
+    with a.passed as mut m
+        if m.len() > 10000
+            m.clear()
+        m[memo] = now + REMEMBER_MS
+
+## Whether `pass` matches `stored`, `$pbkdf2-sha256$ROUNDS$SALT$KEY` with
+## SALT and KEY in passlib's base64 (`.` for `+`, no padding).
+pub fn check_password(pass str, stored str) bool
+    parts := stored.split("$")
+    if parts.len() != 5 or parts[1] != "pbkdf2-sha256"
+        return false
+    rounds := parts[2].to_int() else return false
+    if rounds < 1 or rounds > 10000000
+        return false
+    salt := ab64_decode(parts[3]) else return false
+    want := ab64_decode(parts[4]) else return false
+    if want.len() == 0
+        return false
+    got := crypto.pbkdf2_sha256(pass.to_bytes(), salt, rounds, want.len())
+    crypto.ct_eq(got, want)
+
+## A new stored form of `pass`: a random 16-byte salt and `rounds` rounds.
+pub fn hash_password(pass str, rounds int) str
+    salt := crypto.random_bytes(16)
+    key := crypto.pbkdf2_sha256(pass.to_bytes(), salt, rounds, 32)
+    ["", "pbkdf2-sha256", "{rounds}", ab64_encode(salt), ab64_encode(key)].join("$")
+
+fn ab64_encode(b bytes) str
+    b.base64().replace("+", ".").replace("=", "")
+
+fn ab64_decode(s str) bytes?
+    plain := s.replace(".", "+")
+    r := plain.len() % 4
+    padded := if r == 2 then "{plain}==" elif r == 3 then "{plain}=" else plain
+    bytes.from_base64(padded)
+
+@test fn passwords()
+    stored := hash_password("hunter2", 1000)
+    assert(check_password("hunter2", stored))
+    assert(not check_password("hunter3", stored))
+    assert(not check_password("hunter2", "$pbkdf2-sha256$x$y$z"))
+
+@test fn passlib_vector()
+    # Written by Python's hashlib (passlib's format): "password", 1000 rounds.
+    assert(check_password(
+        "password",
+        "$pbkdf2-sha256$1000$MDEyMzQ1Njc4OWFiY2RlZg$hRRjgXWkW8ResfIvBP99J/T4vkgEmMRV/0tJTOjR59I",
+    ))

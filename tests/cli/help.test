@@ -10,5 +10,6 @@ A web server, reverse proxy and load balancer written in AIL.
   fmt                   rewrite configuration files in the canonical layout
   import                convert an nginx configuration to allium.conf
   version               print the Allium version and its AIL commit
+  hash-password         read a password on standard input and print its hash for an auth basic file
   -h, --help            show this help
   -V, --version         show the version

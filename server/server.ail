@@ -30,6 +30,8 @@ pub struct Shared
     pub late Mutex[List[net.Listener]]
     ## Rate-limit state, kept across reloads.
     pub lim mw.Limiter
+    ## Credential files and remembered password checks.
+    pub auth mw.Auth
 
 struct Live
     plan route.Plan
@@ -86,6 +88,7 @@ pub BUILT := {
     "header_down",
     "keepalive",
     "limit",
+    "auth",
     "cors",
     "errors",
     "methods",
@@ -207,6 +210,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         challenges: Mutex(Map[str, str]()),
         late: Mutex(List[net.Listener]()),
         lim: mw.new_limiter(),
+        auth: mw.new_auth(),
     )
     mut opened := List[Open]()
     mut waiting := List[int]()
@@ -448,7 +452,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             ver = sh.version.load()
             live = sh.live.get()
         port := live.plan.ports[index]
-        ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim)
+        ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim, auth: sh.auth)
         mut req := h.req
         req.peer = peer
         req.tls = port.tls
@@ -478,16 +482,16 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             sh.inflight.add(-1)
             if tun := reply.tunnel
                 drop_tunnel(tun)
-            log_one(sh, live, t, req, reply.status, 0, reply.upstream)
+            log_one(sh, live, t, req, reply, 0)
             break
         sh.inflight.add(-1)
         if tun := reply.tunnel
             # A WebSocket: the connection is the tunnel's until it ends, and
             # is logged then, with every byte sent to the client.
             moved := run_tunnel(conn, rd.take(), tun)
-            log_one(sh, live, t, req, reply.status, sent + moved, reply.upstream)
+            log_one(sh, live, t, req, reply, sent + moved)
             break
-        log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+        log_one(sh, live, t, req, reply, sent)
         rd.read_ms = live.header_ms
         if not keep
             break
@@ -528,14 +532,16 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
     ka := m.get(req.path)?
     msg.data(200, "text/plain", ka.to_bytes())
 
-fn log_one(sh Shared, live Live, t Target, req msg.Request, status int, bytes int, upstream str)
+fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, bytes int)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
+    mut r := req
+    r.user = reply.user
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
-        req: req,
-        status: status,
+        req: r,
+        status: reply.status,
         bytes: bytes,
         ms: ms,
-        upstream: upstream,
+        upstream: reply.upstream,
     ))
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
@@ -549,7 +555,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     live := sh.live.get()
     port := live.plan.ports[index]
-    ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim)
+    ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim, auth: sh.auth)
     mut method := ""
     mut target := "/"
     mut authority := ""
@@ -598,7 +604,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     reply := answer(ctx, req, t)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
-    log_one(sh, live, t, req, reply.status, sent, reply.upstream)
+    log_one(sh, live, t, req, reply, sent)
 
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
 fn h2_send(s http2.Stream, method str, r msg.Reply) int

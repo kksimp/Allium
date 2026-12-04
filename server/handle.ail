@@ -15,6 +15,7 @@ pub struct Ctx
     pub port route.Port
     pub ups proxy.Pool
     pub lim mw.Limiter
+    pub auth mw.Auth
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -52,7 +53,9 @@ pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
     mut r := run_chain(ctx, req, t.chosen, v)
     if _ := r.tunnel
         return r
+    user := r.user
     r = mw.error_pages(s, req, v, r)
+    r.user = user
     if c := config.find(s, "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
@@ -65,15 +68,28 @@ fn to_https(req msg.Request) msg.Reply
         return msg.redirect(301, "https://{req.host}{req.target}")
     msg.redirect(308, "https://{req.host}{req.target}")
 
-## Access rules, host redirects, then the handler.
-fn run_chain(ctx Ctx, req msg.Request, ch route.Chosen, v route.Vars) msg.Reply
+## Access rules, CORS preflights, authentication, rate limits, host
+## redirects, then the handler.
+fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.Reply
     s := ch.settings
-    if not allowed(s, req)
+    if not allowed(s, first)
         return msg.error_page(403)
     if c := config.find(s, "cors")
-        if mw.is_preflight(req)
-            if origin := mw.origin_allowed(c, req)
-                return mw.preflight(c, req, origin)
+        if mw.is_preflight(first)
+            if origin := mw.origin_allowed(c, first)
+                return mw.preflight(c, first, origin)
+    mut req := first
+    match mw.authenticate(ctx.auth, s, first)
+        mw.Outcome.Refuse(r) => return r
+        mw.Outcome.Pass(user) => req.user = user
+    mut v := vars
+    v.req = req
+    mut r := after_auth(ctx, req, s, v)
+    r.user = req.user
+    r
+
+## Rate limits, host redirects and the handler, for a request let in.
+fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) msg.Reply
     verdict := mw.check_all(ctx.lim, s, req)
     if not verdict.ok
         mut r := msg.error_page(429)
@@ -90,7 +106,7 @@ fn run_chain(ctx Ctx, req msg.Request, ch route.Chosen, v route.Vars) msg.Reply
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
     match handler.name
-        "respond" => respond(handler)
+        "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
@@ -119,10 +135,10 @@ fn in_ranges(st config.Setting, ip List[u8]) bool
     false
 
 ## `respond STATUS [BODY]`.
-fn respond(st config.Setting) msg.Reply
+fn respond(st config.Setting, v route.Vars) msg.Reply
     code := st.status("status", 200)
     if st.has("body")
-        return msg.text(code, st.text("body", ""))
+        return msg.text(code, route.expand(st.text("body", ""), v))
     if code >= 400
         return msg.error_page(code)
     msg.empty(code)

@@ -57,7 +57,7 @@ pub fn value_of(name str, v Vars) str?
         "protocol" => r.version
         "remote_ip" => r.remote_ip()
         "remote_port" => r.remote_port()
-        "remote_user" => ""
+        "remote_user" => r.user
         "server_port" => "{r.port}"
         "forwarded_for" =>
             if prior := r.header("x-forwarded-for")

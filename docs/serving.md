@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `limit`, `cors`, `errors`, `header`, `expires`, `hsts`, `compress` | `auth`, `rewrite`, `cache`, `crawlers`, `tokens` |
+| Middleware | `allow`, `deny`, `auth`, `limit`, `cors`, `errors`, `header`, `expires`, `hsts`, `compress` | `rewrite`, `cache`, `crawlers`, `tokens` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
 The settings in the "not built" column, and global settings such as `admin`,
@@ -90,15 +90,60 @@ parents') decide what happens.
 1. **Access rules.** `deny` ranges get `403`; once any `allow` is set, only
    its ranges get in.
 2. **CORS preflights** from an allowed origin are answered (`204`).
-3. **Rate limits** delay or refuse the request (`429`).
-4. **Host and path redirects** (`redirect www.example.com -> example.com`,
+3. **Authentication** lets the request in as a user, or refuses it (`401`).
+4. **Rate limits** delay or refuse the request (`429`).
+5. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-5. **The handler** produces the reply: `files`, `respond`, a `redirect` with
+6. **The handler** produces the reply: `files`, `respond`, a `redirect` with
    no `from`, or `proxy`. A route with no handler of its own uses its
    parent's; with none at all, the reply is `404`.
-6. **On the way out:** an `errors` page replaces a listed error, the CORS
+7. **On the way out:** an `errors` page replaces a listed error, the CORS
    headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
    or remove with `-Name`), and `compress`.
+
+## Authentication
+
+```
+/admin/*
+    auth basic /etc/allium/users realm Admin
+/api/*
+    auth keys /etc/allium/api-keys
+/app/*
+    auth jwt /etc/allium/jwt-public.pem issuer https://login.example.com
+/internal/*
+    auth forward http://127.0.0.1:9091/verify
+```
+
+A request that passes goes on as its user: `{remote_user}` in placeholders,
+and the user field of the access log. Credential files are read again when
+they change, so editing one needs no reload.
+
+- **`basic FILE`** (RFC 7617) checks `USER:HASH` lines. `HASH` is
+  `$pbkdf2-sha256$ROUNDS$SALT$KEY`, the format Python's passlib writes;
+  `allium hash-password` makes one from a password on standard input. A
+  successful check is remembered for five minutes, so a browser that sends
+  the password with every request pays for the slow hash once. A refusal is
+  `401` with `WWW-Authenticate: Basic realm="..."`.
+- **`keys FILE`** checks the `X-API-Key` header (or `header NAME`), or a
+  `Bearer` token, against `NAME:KEY` lines, or `NAME:sha256:HEX` to keep
+  only the key's SHA-256. Every line is compared in constant time.
+- **`jwt KEY`** checks a `Bearer` token. A PEM public key in `KEY` means
+  ES256 (P-256) or EdDSA (Ed25519); any other file is an HMAC secret
+  (HS256, HS384, HS512). The algorithm is fixed by the key, never by the
+  token. `exp` and `nbf` are checked with 30 seconds of leeway, and `iss`
+  when `issuer` is set. The user is the `sub` claim.
+- **`forward URL`** asks another service. It gets a `GET` with
+  `X-Forwarded-Method`, `-Proto`, `-Host`, `-Uri` and `-For`, and the
+  client's `Authorization` and `Cookie`. A `2xx` lets the request in (as
+  its `Remote-User` header, when it sends one); anything else, such as a
+  `302` to a login page, goes to the client as the service wrote it, with
+  its `Location`, `WWW-Authenticate` and `Set-Cookie`.
+
+Password hashes use PBKDF2-SHA256 with 20,000 rounds by default. That is
+fewer than OWASP's advice of 600,000, because AIL's PBKDF2 is not yet fast
+enough for that many on each new login
+([kksimp/ail#2265](https://github.com/kksimp/ail/issues/2265)); pass
+`--rounds` to choose more. The cryptography is AIL's own and unaudited.
 
 ## Rate limits
 

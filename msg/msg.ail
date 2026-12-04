@@ -37,6 +37,8 @@ pub struct Request
     pub tls_version str = ""
     ## When the request's head was complete, from `time.mono_ns()`.
     pub start_ns int = 0
+    ## The user `auth` let in, or "".
+    pub user str = ""
 
 ## The first value of header `name` (lower case), if present.
 pub fn Request.header(self, name str) str?
@@ -150,6 +152,8 @@ pub struct Reply
     pub upstream str = ""
     ## Set on a `101` reply that switches the connection to a tunnel.
     pub tunnel Tunnel? = none
+    ## The user `auth` let in, for logs.
+    pub user str = ""
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

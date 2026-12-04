@@ -31,6 +31,9 @@ echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
 echo 'custom not found' > "$work/www/404.html"
+echo "alice:$(echo 'open sesame' | .build/allium hash-password --rounds 1000)" > "$work/users"
+printf 'ci:key-one\nops:sha256:%s\n' "$(printf 'key-two' | openssl dgst -sha256 | sed 's/.*= //')" > "$work/keys"
+printf 'jwt-secret' > "$work/jwt.key"
 head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
@@ -68,6 +71,18 @@ global
         respond 200 "data"
     /pages/*
         errors 404 -> /404.html
+    /basic
+        auth basic $work/users realm Test
+        respond 200 "hi {remote_user}"
+    /keys
+        auth keys $work/keys
+        respond 200 "hi {remote_user}"
+    /jwt
+        auth jwt $work/jwt.key issuer allium-test
+        respond 200 "hi {remote_user}"
+    /fwd
+        auth forward http://127.0.0.1:$b1/auth
+        respond 200 "hi {remote_user}"
     /private/*
         deny all
     /ws
@@ -122,6 +137,32 @@ expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr 
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
 expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
  404"
+
+# Authentication.
+expect "basic none" "$(code "$H/basic")" "401"
+expect "basic challenge" "$(curl_ -I "$H/basic" | tr -d '\r' | grep -i '^www-authenticate:' | cut -d' ' -f2-)" 'Basic realm="Test", charset="UTF-8"'
+expect "basic wrong" "$(code -u 'alice:nope' "$H/basic")" "401"
+expect "basic right" "$(curl_ -u 'alice:open sesame' "$H/basic")" "hi alice"
+expect "keys header" "$(curl_ -H 'X-API-Key: key-one' "$H/keys")" "hi ci"
+expect "keys hashed bearer" "$(curl_ -H 'Authorization: Bearer key-two' "$H/keys")" "hi ops"
+expect "keys wrong" "$(code -H 'X-API-Key: key-three' "$H/keys")" "401"
+if command -v python3 >/dev/null; then
+    tok="$(python3 - "$work/jwt.key" <<'PY'
+import base64, hashlib, hmac, json, sys, time
+e = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+key = open(sys.argv[1], "rb").read()
+def tok(claims):
+    body = e(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + b"." + e(json.dumps(claims).encode())
+    return (body + b"." + e(hmac.new(key, body, hashlib.sha256).digest())).decode()
+now = int(time.time())
+print(tok({"sub": "bob", "iss": "allium-test", "exp": now + 600}), tok({"sub": "bob", "iss": "other", "exp": now + 600}))
+PY
+)"
+    expect "jwt right" "$(curl_ -H "Authorization: Bearer ${tok% *}" "$H/jwt")" "hi bob"
+    expect "jwt issuer" "$(code -H "Authorization: Bearer ${tok#* }" "$H/jwt")" "401"
+fi
+expect "forward in" "$(curl_ -H 'Authorization: Bearer letmein' "$H/fwd")" "hi alice"
+expect "forward out" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/fwd")" "302 $H/login"
 
 # Compression, each algorithm round-tripped by curl.
 for enc in gzip br zstd; do
