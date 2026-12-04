@@ -1,2 +1,4 @@
 # Build output.
 /.build/
+# An older layout kept the AIL toolchain here; it now lives in ~/.cache/allium.
+/.ail/
