@@ -1,0 +1,254 @@
+## Certificate storage on disk (spec 3.4 and 3.9): account keys, certificates,
+## their renewal state and the locks that let several Allium nodes share one
+## directory. Everything is plain files, so a cluster shares it through any
+## shared directory.
+##
+##     ROOT/accounts/ISSUER/ACCOUNT/account.key      the account's P-256 key (PEM)
+##     ROOT/accounts/ISSUER/ACCOUNT/account.json     {"url": ..., "contacts": [...]}
+##     ROOT/certs/ISSUER/NAME/cert.pem               the chain, leaf first
+##     ROOT/certs/ISSUER/NAME/key.pem                the certificate's key
+##     ROOT/certs/ISSUER/NAME/state.json             renewal state (`State`)
+##     ROOT/locks/NAME.lock/                         held while one node works on NAME
+##
+## ISSUER is the directory URL's host and path, ACCOUNT the first contact (or
+## `default`), NAME the certificate's first name with `*` written `wildcard_`.
+## Files are written to a temporary name and renamed, so a reader never sees
+## half a file.
+use std.net.acme as stdacme
+
+## Where certificates live.
+pub struct Store
+    pub root str
+
+## Why storage failed: the path and the reason.
+pub error struct StoreError "{self.path}: {self.message}"
+    pub path str
+    pub message str
+
+## The renewal state of one certificate, kept beside it as `state.json`.
+## Times are Unix seconds; 0 means unset.
+pub struct State
+    pub names List[str]
+    pub not_before int
+    pub not_after int
+    ## When to renew: chosen once per certificate (see `plan`).
+    pub renew_at int
+    ## The renewal window the CA last gave (ARI), and when to ask again.
+    pub ari_start int
+    pub ari_end int
+    pub ari_next int
+    ## Failed attempts in a row, the earliest next attempt, and the last error.
+    pub failures int
+    pub next_try int
+    pub last_error str
+
+impl ToJson for State
+
+impl FromJson for State
+
+## An empty state for `names`.
+pub fn State.fresh(names List[str]) State
+    State(
+        names: names,
+        not_before: 0,
+        not_after: 0,
+        renew_at: 0,
+        ari_start: 0,
+        ari_end: 0,
+        ari_next: 0,
+        failures: 0,
+        next_try: 0,
+        last_error: "",
+    )
+
+## A store rooted at `root` (created when first written).
+pub fn open(root str) Store
+    Store(root: root.strip_suffix("/") else root)
+
+fn io_fail(path str, err fs.IoError) StoreError
+    StoreError(path: path, message: "{err.kind}")
+
+## A file or directory name made safe: letters, digits, `.`, `-` and `_` kept,
+## `*` written `wildcard_`, anything else `_`.
+pub fn safe_name(s str) str
+    mut out := List[str]()
+    for c in s.to_lower().chars()
+        if c == '*'
+            out.push("wildcard_")
+        elif c.is_alpha() or c.is_digit() or c == '.' or c == '-' or c == '_'
+            out.push("{c}")
+        else
+            out.push("_")
+    t := out.join("")
+    if t == "" or t == "." or t == ".." then "_" else t
+
+## The directory name of an ACME directory URL: its host and path.
+pub fn issuer_id(directory str) str
+    rest := directory.strip_prefix("https://") else (directory.strip_prefix("http://") else directory)
+    safe_name(rest.replace("/", "-").strip_suffix("-") else rest.replace("/", "-"))
+
+## The account directory for an issuer and contact list.
+pub fn Store.account_dir(self, directory str, contacts List[str]) str
+    who := if contacts.len() > 0 then safe_name(contacts[0].strip_prefix("mailto:") else contacts[0]) else "default"
+    "{self.root}/accounts/{issuer_id(directory)}/{who}"
+
+## The directory of one certificate.
+pub fn Store.cert_dir(self, directory str, names List[str]) str
+    "{self.root}/certs/{issuer_id(directory)}/{safe_name(names[0])}"
+
+## Writes `text` to `path` through a temporary file and a rename.
+pub fn write_atomic(path str, text str) ! StoreError
+    dir := path.slice(0, path.rfind("/") else 0)
+    if dir != ""
+        fs.make_dir(dir) else err
+            return io_fail(dir, err)
+    tmp := "{path}.tmp-{proc.pid()}"
+    fs.write_text(tmp, text) else err
+        return io_fail(tmp, err)
+    fs.rename(tmp, path) else err
+        try_remove(tmp)
+        return io_fail(path, err)
+
+fn try_remove(path str)
+    fs.remove(path) else return
+
+## The text of `path`, or `none` when there is no such file.
+pub fn read_opt(path str) str? ! StoreError
+    if not fs.exists(path)
+        return none
+    fs.read_text(path) else err
+        return io_fail(path, err)
+
+## The account key for an issuer and contacts: the stored one, or a new one
+## that is stored first (so a crash never loses an account).
+pub fn Store.account_key(self, directory str, contacts List[str]) bytes ! StoreError
+    path := "{self.account_dir(directory, contacts)}/account.key"
+    if text := read_opt(path)?
+        old := stdacme.key_from_pem(text) else err
+            return StoreError(path: path, message: "{err}")
+        return old
+    key := stdacme.new_key()
+    pem := stdacme.key_pem(key) else err
+        return StoreError(path: path, message: "{err}")
+    write_atomic(path, pem)?
+    key
+
+## The stored account URL, or "" when the account was never registered.
+pub fn Store.account_url(self, directory str, contacts List[str]) str ! StoreError
+    path := "{self.account_dir(directory, contacts)}/account.json"
+    found := read_opt(path)?
+    text := found else return ""
+    j := parse_json(text) else return ""
+    j.str("url") else ""
+
+## Records the account URL after registration.
+pub fn Store.save_account(self, directory str, contacts List[str], url str) ! StoreError
+    cs := Json.Arr([Json.Str(c) for c in contacts])
+    j := Json.Obj([
+        JsonMember(key: "url", value: Json.Str(url)),
+        JsonMember(key: "contacts", value: cs),
+    ])
+    write_atomic("{self.account_dir(directory, contacts)}/account.json", j.pretty(2))?
+
+## The stored chain and key of a certificate, when both are there.
+pub fn Store.load_cert(self, directory str, names List[str])(str, str)? ! StoreError
+    dir := self.cert_dir(directory, names)
+    c := read_opt("{dir}/cert.pem")?
+    k := read_opt("{dir}/key.pem")?
+    chain := c else return none
+    key := k else return none
+    (chain, key)
+
+## Stores a new chain and key. The key is written first, then the chain, so a
+## reader that sees the new chain also sees its key.
+pub fn Store.save_cert(self, directory str, names List[str], chain str, key_pem str) ! StoreError
+    dir := self.cert_dir(directory, names)
+    write_atomic("{dir}/key.pem", key_pem)?
+    write_atomic("{dir}/cert.pem", chain)?
+
+## The renewal state of a certificate (`State.fresh` when there is none).
+pub fn Store.load_state(self, directory str, names List[str]) State ! StoreError
+    path := "{self.cert_dir(directory, names)}/state.json"
+    found := read_opt(path)?
+    text := found else return State.fresh(names)
+    j := parse_json(text) else return State.fresh(names)
+    State.from_json(j) else State.fresh(names)
+
+pub fn Store.save_state(self, directory str, s State) ! StoreError
+    write_atomic("{self.cert_dir(directory, s.names)}/state.json", s.to_json().pretty(2))?
+
+## A held lock; `Store.unlock` gives it back.
+pub struct Lock
+    pub path str
+
+## Takes the lock on `name`, for one node of a cluster at a time. A lock
+## older than `stale_s` seconds is taken to belong to a node that died, and is
+## broken. Fails with `held by ...` when another node has it.
+pub fn Store.lock(self, name str, now int, stale_s int) Lock ! StoreError
+    fs.make_dir("{self.root}/locks") else err
+        return io_fail("{self.root}/locks", err)
+    path := "{self.root}/locks/{safe_name(name)}.lock"
+    for attempt in 0..2
+        if made := fs.make_dir_one(path)
+            owner := "{proc.pid()} {os.hostname()} {now}"
+            write_atomic("{path}/owner", owner)?
+            return Lock(path: path)
+        else err
+            if err.kind != fs.IoKind.Exists
+                return io_fail(path, err)
+        owner_text := read_opt("{path}/owner")?
+        held := owner_text else ""
+        parts := held.split(" ")
+        since := if parts.len() == 3 then parts[2].to_int() else 0 else 0
+        if attempt == 0 and since > 0 and now - since > stale_s
+            try_remove("{path}/owner")
+            try_remove(path)
+            continue
+        return StoreError(
+            path: path,
+            message: "held by {if held == "" then "another node" else held}",
+        )
+    StoreError(path: path, message: "could not take the lock")
+
+pub fn Store.unlock(self, l Lock)
+    try_remove("{l.path}/owner")
+    try_remove(l.path)
+
+@test fn names_are_safe()
+    assert_eq(safe_name("*.Example.com"), "wildcard_.example.com")
+    assert_eq(safe_name("../x"), ".._x")
+    assert_eq(
+        issuer_id("https://acme-v02.api.letsencrypt.org/directory"),
+        "acme-v02.api.letsencrypt.org-directory",
+    )
+
+@test fn state_and_files_round_trip() !
+    st := open(test.temp_dir())
+    dir := "https://ca.test/dir"
+    mut s := State.fresh(["a.test", "b.test"])
+    s.not_after = 99
+    s.last_error = "rate limited"
+    st.save_state(dir, s)?
+    assert_eq(st.load_state(dir, ["a.test", "b.test"])?, s)
+    assert_eq(st.load_cert(dir, ["a.test"])?, none)
+    st.save_cert(dir, ["a.test"], "CHAIN", "KEY")?
+    assert_eq(st.load_cert(dir, ["a.test"])?, ("CHAIN", "KEY"))
+    assert_eq(st.account_url(dir, ["mailto:o@a.test"])?, "")
+    st.save_account(dir, ["mailto:o@a.test"], "https://ca.test/acct/1")?
+    assert_eq(st.account_url(dir, ["mailto:o@a.test"])?, "https://ca.test/acct/1")
+    k1 := st.account_key(dir, ["mailto:o@a.test"])?
+    k2 := st.account_key(dir, ["mailto:o@a.test"])?
+    assert_eq(k1, k2)
+
+@test fn locks_exclude_then_go_stale() !
+    st := open(test.temp_dir())
+    l := st.lock("*.a.test", 1000, 600)?
+    _ := st.lock("*.a.test", 1100, 600) else err
+        assert(err.message.starts_with("held by"))
+        Lock(path: "")
+    st.unlock(l)
+    l2 := st.lock("*.a.test", 1200, 600)?
+    # A node that died holding it: after 600 seconds the lock is broken.
+    l3 := st.lock("*.a.test", 1900, 600)?
+    assert_eq(l2.path, l3.path)
+    st.unlock(l3)
