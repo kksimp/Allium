@@ -29,7 +29,7 @@ and none of them is a release.
 | M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | in review |
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | in review |
 | M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket and FastCGI (PHP-FPM); h2c and gRPC backends to come |
-| M6 Automatic HTTPS | ACME with HTTP-01, renewal | in review; DNS-01 and wildcards to come |
+| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review; on-demand TLS and cluster storage to come |
 | M5 Middleware | rate limits, CORS, error pages, compression | in progress |
 | M7 to M9 | dynamic config, HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |

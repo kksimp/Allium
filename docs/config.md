@@ -102,6 +102,9 @@ setting overrides this for its addresses:
 - `tls on` (automatic certificates), `tls internal` (a local certificate
   authority, for development) or `tls CERT KEY` (your own files) turn it on for
   every address not written with `http://` or port 80.
+- `https://localhost` or `https://127.0.0.1` turns it on for that address; its
+  certificate comes from the local CA (see
+  [Automatic HTTPS](automatic-https.md#the-local-ca-tls-internal)).
 - A `tls` block sets the details: protocol versions, ciphers, client
   certificates, OCSP stapling and the ACME DNS provider.
 

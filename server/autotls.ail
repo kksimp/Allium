@@ -40,12 +40,15 @@ pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
             ))
     out
 
-## The names an automatic certificate is obtained for: all of them through
-## DNS-01; through HTTP-01, all but wildcards, which only DNS-01 can prove.
+## The names an automatic certificate is obtained for: all public names
+## through DNS-01; through HTTP-01, all but wildcards, which only DNS-01 can
+## prove. Local names (`localhost`, IP addresses...) go to the local CA.
 pub fn auto_names(c route.Cert) List[str]
+    if c.mode != "auto"
+        return []
     if c.dns.provider != ""
-        return c.names
-    c.names.filter(|n| not n.starts_with("*."))
+        return c.names.filter(|n| not local_name(n))
+    c.names.filter(|n| not n.starts_with("*.") and not local_name(n))
 
 fn text_of_global(c config.Config, name str, slot str, fallback str) str
     st := c.setting(name) else return fallback
@@ -118,12 +121,18 @@ pub fn acme_loop(
             if r.decision == acme.Decision.Obtain or r.decision == acme.Decision.Renew
                 io.eprint("allium: certificate for {a.names.join(", ")} {if r.decision == acme.Decision.Obtain then "obtained" else "renewed"}")
                 changed = true
+        root := storage_root(c)
+        for p in plan.ports
+            for x in p.certs
+                local := internal_names(x)
+                if local.len() > 0 and internal_due(root, local)
+                    changed = true
         if changed
             for i in 0..listeners.len()
                 port := plan.ports[indexes[i]]
                 if not port.tls
                     continue
-                certs := tls_certs(port, auto) else err
+                certs := tls_certs(port, auto, root) else err
                     io.eprint("allium: port {port.port}: {err}")
                     continue
                 if certs.len() > 0

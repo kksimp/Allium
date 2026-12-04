@@ -186,7 +186,7 @@ fn wild_needs_dns(s config.Site, mut out List[str])
         if config.find(tt.children, "cert") != none or config.find(tt.children, "dns") != none
             return
     for a in s.addresses
-        if a.https and a.host.starts_with("*.")
+        if a.https and a.host.starts_with("*.") and not local_name(a.host)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: {a.host} needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`")
             return
 
@@ -199,8 +199,6 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
-        elif s.name == "tls" and s.text("mode", "") == "internal"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"tls internal\" (a local CA) is not built yet")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif (s.name == "proxy" or s.name == "mcp") and odd_scheme(s) != ""
@@ -332,7 +330,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
     first := sh.live.get()
     for chk in proxy.checks_of(first.plan, first.pool)
         g.add(spawn proxy.run_check(first.pool, chk))
-    if auto.len() > 0
+    if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -431,7 +429,7 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
         l := net.listen(addr) else err
             return "can't listen on {addr}: {err}"
         return l
-    certs := tls_certs(port, auto)?
+    certs := tls_certs(port, auto, storage_root(c))?
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
@@ -450,9 +448,9 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
 ## Whether TLS port `port` has only automatic certificates and none of
 ## them has been obtained yet, so it can't open until one arrives.
 fn awaits_cert(port route.Port, auto List[AutoCert]) bool
-    if not port.tls or port.certs.any(|c| c.mode != "auto")
+    if not port.tls or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0)
         return false
-    certs := tls_certs(port, auto) else return false
+    certs := tls_certs(port, auto, "") else return false
     certs.len() == 0
 
 fn port_names(port route.Port) str
@@ -489,11 +487,17 @@ fn wants_tls12(c config.Config) bool
                     return true
     false
 
-## The certificates of a TLS port: files read from disk, and automatic ones
-## from the ACME store when they have been obtained.
-fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
+## The certificates of a TLS port: files read from disk, ones the local CA
+## signs, and automatic ones from the ACME store when they have been
+## obtained.
+fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] ! str
     mut out := List[net.TlsCert]()
     for c in port.certs
+        local := internal_names(c)
+        if local.len() > 0
+            out.push(internal_cert(root, local)?)
+        if c.mode == "internal"
+            continue
         if c.mode == "files"
             cert := fs.read_text(c.cert) else err
                 return "can't read the certificate {c.cert}: {err.kind}"
@@ -501,8 +505,9 @@ fn tls_certs(port route.Port, auto List[AutoCert]) List[net.TlsCert] ! str
                 return "can't read the key {c.key}: {err.kind}"
             out.push(net.TlsCert(cert: cert, key: key))
         else
+            names := auto_names(c)
             for a in auto
-                if a.names == auto_names(c)
+                if names.len() > 0 and a.names == names
                     if got := a.load()
                         out.push(got)
     out

@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -57,6 +57,7 @@ cat > "$work/allium.conf" <<CONF
 global
     bind 127.0.0.1
     metrics 127.0.0.1:$mport
+    storage $work/data
     log $work/logs/access.log format json
     grace 1s
 
@@ -160,6 +161,13 @@ stream :$st3
 stream :$st4
     deny 127.0.0.0/8
     proxy -> 127.0.0.1:$b1
+
+https://app.localhost:$lca, https://127.0.0.1:$lca
+    respond 200 "local"
+
+intra.example.com:$lca
+    tls internal
+    respond 200 "intra"
 
 localhost:$mtls
     tls
@@ -399,6 +407,14 @@ expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$wor
 expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
 expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+
+# The local CA: local names by default, and `tls internal`.
+R="$work/data/pki/local/root.crt"
+expect "local ca root" "$(test -s "$R" && echo yes)" "yes"
+expect "local ca name" "$(curl_ --cacert "$R" --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "local"
+expect "local ca address" "$(curl_ --cacert "$R" "https://127.0.0.1:$lca/")" "local"
+expect "tls internal" "$(curl_ --cacert "$R" --resolve "intra.example.com:$lca:127.0.0.1" "https://intra.example.com:$lca/")" "intra"
+expect "local ca untrusted" "$(curl_ -o /dev/null -w '%{http_code}' --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "000"
 
 # Prometheus metrics.
 curl_ "http://127.0.0.1:$mport/metrics" > "$work/metrics.txt"

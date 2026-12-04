@@ -5,7 +5,8 @@ do (v1 spec, section 3.4). This page explains how that works today and where
 the pieces live. `allium run` gets certificates for every site that uses
 automatic HTTPS, answers the HTTP-01 challenge on port 80, and loads new
 certificates into its TLS listeners without closing them. Wildcard names
-get theirs through DNS-01, with the site's DNS provider.
+get theirs through DNS-01, with the site's DNS provider, and `localhost`,
+IP addresses and internal names get theirs from a local CA.
 
 > **Unaudited.** The ACME, signing and certificate code (Allium's and AIL's)
 > has had no outside security review. See [SECURITY.md](../SECURITY.md).
@@ -75,6 +76,38 @@ the resolver in `/etc/resolv.conf`.
 The DNS client is AIL's standard module `std.net.dns` (queries, RFC 2136
 updates and TSIG), contributed with Allium.
 
+## The local CA (`tls internal`)
+
+No public CA can prove `localhost`, an IP address, or a name like
+`nas.home.arpa`, so HTTPS sites named that way get their certificates from a
+certificate authority that Allium keeps itself. So does any site with
+`tls internal`, whatever its name:
+
+```
+https://localhost:8443, https://127.0.0.1:8443
+    respond "hello"
+
+intranet.example.com
+    tls internal
+    proxy -> 10.0.0.5:8080
+```
+
+The names that go to the local CA without `tls internal` are `localhost` and
+`*.localhost`, IP addresses, names of one label (`nas`), and names under
+`.local`, `.internal`, `.home.arpa`, `.test` and `.invalid`.
+
+- The first time it is needed, Allium makes the root (a P-256 key and a
+  certificate valid for ten years) under `ROOT/pki/local/` and prints its
+  path.
+- Each server certificate lives seven days and is signed again when less
+  than two days are left, so a leaked key is useful only briefly.
+- Browsers and tools trust these certificates once `ROOT/pki/local/root.crt`
+  is added to their trust store (for curl, `--cacert`). Allium doesn't change
+  the system trust store by itself.
+
+The root key never leaves the storage directory. Keep it as private as the
+other keys there: anyone with it can make certificates your machines trust.
+
 ## When certificates renew
 
 - If the CA gives a renewal window (ARI), Allium picks a random time inside
@@ -101,6 +134,8 @@ ROOT/certs/ISSUER/NAME/cert.pem            the certificate chain, leaf first
 ROOT/certs/ISSUER/NAME/key.pem             the certificate's private key
 ROOT/certs/ISSUER/NAME/state.json          renewal state
 ROOT/locks/NAME.lock/                      held while one node renews NAME
+ROOT/pki/local/root.crt, root.key          the local CA's root
+ROOT/pki/local/certs/NAME.crt, NAME.key    a certificate it signed (root after it)
 ```
 
 `ISSUER` is the CA directory's host and path, `ACCOUNT` the first contact
@@ -130,6 +165,6 @@ test at Let's Encrypt's production directory; use its staging directory
 
 - TLS-ALPN-01 from the TLS listener, for hosts where port 80 is closed.
 - More DNS providers (Route 53, Google Cloud DNS, deSEC, and a command hook).
-- On-demand certificates guarded by an `ask` endpoint, a local CA for
-  `localhost` and internal names (`tls internal`), and a key-value store for
-  clusters.
+- On-demand certificates guarded by an `ask` endpoint, and a key-value
+  store for clusters.
+- A command that adds the local CA's root to the system trust store.
