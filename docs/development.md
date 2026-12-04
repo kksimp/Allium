@@ -8,6 +8,11 @@ the code is laid out, and the rules every change follows.
 You need Linux or macOS (ARM64) with `git`, `bash` and `curl`. On Windows, use
 WSL2 for the scripts.
 
+`.gitattributes` checks every text file out with LF line endings, whatever
+`core.autocrlf` says, because the formatter, the golden files and the CLI tests
+compare bytes. On Windows, a clone made before that file existed still has
+CRLF files; clone again to get LF ones.
+
 ```sh
 tools/test.sh
 ```

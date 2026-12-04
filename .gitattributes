@@ -1,0 +1,4 @@
+# Every text file is checked out with LF line endings on every platform, so
+# `ail fmt --check`, the golden files and the CLI tests see the same bytes on
+# Windows (where Git's default core.autocrlf=true would write CRLF).
+* text=auto eol=lf
