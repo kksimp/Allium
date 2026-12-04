@@ -79,6 +79,7 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
     if c := config.find(s, "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
+    replace_body(req, s, mut r)
     finish(req, s, mut r)
     r
 
@@ -94,6 +95,12 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site 
     s := ch.settings
     if not allowed(s, first)
         return msg.error_page(403)
+    if r := mw.country_refusal(s, first)
+        return r
+    if r := method_refusal(s, first)
+        return r
+    if r := maintenance_reply(s)
+        return r
     if c := config.find(s, "crawlers")
         if r := ai.screen_crawlers(ctx.ai, c, first)
             return r
@@ -112,7 +119,9 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site 
     r
 
 ## Rate limits, host redirects and the handler, for a request let in.
-fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars, site str) msg.Reply
+fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars, site str) msg.Reply
+    mut req := first
+    mut v := v0
     verdict := mw.check_all(ctx.lim, s, req)
     if not verdict.ok
         mut r := msg.error_page(429)
@@ -120,6 +129,10 @@ fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars, si
         return r
     if verdict.delay_ms > 0
         time.sleep_ms(verdict.delay_ms)
+    # Extension middleware (`plugin`), in file order.
+    if r := run_plugins(s, mut req)
+        return r
+    v.req = req
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")
@@ -207,7 +220,7 @@ fn run_handler(
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
-        "fastcgi" => fastcgi(ctx, req, s, v, handler)
+        "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
         _ => msg.error_page(501)
 
 ## `fastcgi`: a script runs on the FastCGI server; with `split`, any other
@@ -246,11 +259,8 @@ fn allowed(s List[config.Setting], req msg.Request) bool
     allows.any(|a| in_ranges(a, ip))
 
 fn in_ranges(st config.Setting, ip List[u8]) bool
-    for v in config.many_of(st.get("from"))
-        c := route.parse_cidr(config.text_of(v)) else continue
-        if c.contains(ip)
-            return true
-    false
+    words := [config.text_of(v) for v in config.many_of(st.get("from"))]
+    route.in_any(route.ranges_of(words), ip)
 
 ## `respond STATUS [BODY]`.
 fn respond(st config.Setting, v route.Vars) msg.Reply

@@ -1,0 +1,113 @@
+## `allium service systemd|launchd [CONFIG]` (spec 3.9): prints a systemd
+## unit or a launchd property list that runs this Allium binary with this
+## configuration, to install as the system's own service.
+
+## The binary that is running, as an absolute path: `--bin` when given,
+## else the program's own path, found on `PATH` when it was run by name.
+fn binary_path(given str) str
+    if given != ""
+        return absolute(given)
+    p := env.program()
+    if p.contains("/")
+        return absolute(p)
+    for dir in (env.get("PATH") else "").split(":")
+        if dir != "" and fs.exists("{dir}/{p}")
+            return absolute("{dir}/{p}")
+    "/usr/local/bin/allium"
+
+fn absolute(p str) str
+    if p.starts_with("/")
+        return p
+    cwd := env.cwd()
+    rest := p.strip_prefix("./") else p
+    "{cwd}/{rest}"
+
+## The systemd unit. Allium binds its ports as root and gives root up for
+## the `user` its configuration names; SIGHUP reloads it and SIGTERM stops it
+## after its requests finish.
+pub fn systemd_unit(bin str, conf str) str
+    lines := [
+        "[Unit]",
+        "Description=Allium web server and reverse proxy",
+        "Documentation=https://github.com/kksimp/Allium",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        "ExecStartPre={bin} check --quiet {conf}",
+        "ExecStart={bin} run {conf}",
+        "ExecReload=/bin/kill -HUP $MAINPID",
+        "KillSignal=SIGTERM",
+        "TimeoutStopSec=60",
+        "Restart=on-failure",
+        "RestartSec=2",
+        "LimitNOFILE=1048576",
+        "NoNewPrivileges=true",
+        "PrivateTmp=true",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ]
+    lines.join("\n")
+
+## The launchd property list, for /Library/LaunchDaemons.
+pub fn launchd_plist(bin str, conf str) str
+    lines := [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "    <key>Label</key>",
+        "    <string>us.voltare.allium</string>",
+        "    <key>ProgramArguments</key>",
+        "    <array>",
+        "        <string>{xml(bin)}</string>",
+        "        <string>run</string>",
+        "        <string>{xml(conf)}</string>",
+        "    </array>",
+        "    <key>RunAtLoad</key>",
+        "    <true/>",
+        "    <key>KeepAlive</key>",
+        "    <dict>",
+        "        <key>SuccessfulExit</key>",
+        "        <false/>",
+        "    </dict>",
+        "    <key>SoftResourceLimits</key>",
+        "    <dict>",
+        "        <key>NumberOfFiles</key>",
+        "        <integer>65536</integer>",
+        "    </dict>",
+        "    <key>StandardErrorPath</key>",
+        "    <string>/var/log/allium.log</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    lines.join("\n")
+
+fn xml(s str) str
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+fn service(a args.Args) int
+    if a.rest.len() < 1 or a.rest.len() > 2
+        io.eprint("usage: allium service systemd|launchd [CONFIG] [--bin PATH]")
+        return BAD_USAGE
+    conf := absolute(if a.rest.len() == 2 then a.rest[1] else "/etc/allium/allium.conf")
+    bin := binary_path(a.get("bin"))
+    match a.rest[0]
+        "systemd" => io.write_bytes(systemd_unit(bin, conf).to_bytes())
+        "launchd" => io.write_bytes(launchd_plist(bin, conf).to_bytes())
+        _ =>
+            io.eprint("allium service: {a.rest[0]} is not systemd or launchd (a Windows service needs kksimp/ail#2258)")
+            return BAD_USAGE
+    OK
+
+@test fn service_files()
+    unit := systemd_unit("/usr/local/bin/allium", "/etc/allium/allium.conf")
+    assert(unit.contains("ExecStart=/usr/local/bin/allium run /etc/allium/allium.conf\n"))
+    assert(unit.contains("ExecReload=/bin/kill -HUP $MAINPID\n"))
+    plist := launchd_plist("/opt/a&b/allium", "/etc/allium.conf")
+    assert(plist.contains("<string>/opt/a&amp;b/allium</string>"))
+    assert_eq(absolute("/x"), "/x")

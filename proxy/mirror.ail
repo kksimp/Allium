@@ -1,0 +1,78 @@
+## Request mirroring (spec 3.3): `mirror -> TARGET [percent N]` in a proxy
+## block also sends a copy of each request (or `N` percent of them) to
+## TARGET, for testing a new version with real traffic. The copy is sent
+## in the background after the request is read; its reply is ignored, and
+## a slow or failing mirror never delays or changes the client's reply.
+use config
+use msg
+
+## Copies waiting to be sent; more are dropped.
+MIRROR_QUEUE := 1024
+
+## Copies being sent at once; more are dropped.
+MIRROR_TASKS := 64
+
+## One copy of a request to send.
+pub struct MirrorJob
+    url str
+    method str
+    headers List[msg.Header]
+    body bytes
+
+## The queue a pool's mirrors go through.
+pub fn new_mirror() Channel[MirrorJob]
+    Channel[MirrorJob](MIRROR_QUEUE)
+
+## Queues a copy of `req` for each `mirror` option.
+@allow("expr.match.3") fn mirror_out(pool Pool, opts List[config.Setting], req msg.Request)
+    for m in config.find_all(opts, "mirror")
+        pct := m.int("percent", 100)
+        if pct < 100 and random.int(1, 100) > pct
+            continue
+        v := m.get("to") else continue
+        t := match v
+            config.Value.Dest(d) => d
+            _ => continue
+        port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
+        # The same path the backends get (strip_prefix, add_prefix), under
+        # the mirror's own base path.
+        target := upstream_target(req, opts, Backend(target: t, key: ""))
+        job := MirrorJob(
+            url: "{t.scheme}://{t.host}:{port}{target}",
+            method: req.method,
+            headers: [
+                h
+                for h in req.headers if not HOP.contains(h.name)
+                    and h.name != "host"
+                    and h.name != "content-length"
+            ],
+            body: req.body,
+        )
+        select
+            pool.mirror.send(job) => continue
+            after 0 => continue
+
+## Sends queued copies until the queue closes.
+pub fn mirror_runner(ch Channel[MirrorJob])
+    g := TaskGroup()
+    busy := Atomic(0)
+    while true
+        job := ch.recv() else break
+        if busy.load() >= MIRROR_TASKS
+            continue
+        busy.add(1)
+        g.add(spawn send_copy(job, busy))
+    g.wait_all() else return
+
+fn send_copy(job MirrorJob, busy Atomic[int])
+    mut o := net.options()
+    o.timeout_ms = 30000
+    for h in job.headers
+        o.headers[h.name] = h.value
+    o.headers["x-allium-mirror"] = "1"
+    o.body = job.body.text()
+    if got := net.request(job.method, job.url, o)
+        _ := got
+    else err
+        _ := err
+    busy.add(-1)

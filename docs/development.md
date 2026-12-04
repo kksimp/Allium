@@ -66,7 +66,9 @@ ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
 dns01/                ACME DNS-01 challenges: the Cloudflare and RFC 2136 providers, the propagation check
-cli/                  the command line (docs/cli.md)
+cli/                  the command line (docs/cli.md), including `allium build --with`
+ext/                  the interface extensions implement (docs/extensions.md)
+extensions/           the extensions compiled in: none here; `allium build` rewrites it in its copy
 msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
@@ -74,6 +76,8 @@ files/                static files: path safety, validators, ranges, listings, m
 mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
 ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
+quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
+h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK without a dynamic table (RFC 9204)
 server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS and the local CA, reload, metrics, the admin API
 config/               configuration (docs/config.md): read in this order
   syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
@@ -85,10 +89,11 @@ config/               configuration (docs/config.md): read in this order
   fmt.ail             `allium fmt`
   nginx.ail, import.ail   reading nginx files; `allium import`
   config.ail          the entry points: load, parse, format
-fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
+fuzz.ail              fuzz properties for every parser, including those that read network bytes (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
+tests/extensions/     a sample extension, built into a second binary by the end-to-end tests
 tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail; ai.sh
                       tests the AI gateway against model.ail, a mock model and MCP server
 tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
@@ -138,7 +143,11 @@ clients such as curl and h2load.
   such as each reference nginx configuration converted by `allium import`.
   After a deliberate change, `AIL_UPDATE_GOLDEN=1 $(tools/ail.sh --path) test .`
   rewrites them; review the diff before committing.
-- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`.
+- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`:
+  the configuration, `fmt` and nginx parsers, and the readers of untrusted
+  bytes (PROXY protocol headers, ClientHello server names, FastCGI reply
+  heads, `traceparent`, QUIC frames, packet headers and transport
+  parameters, QPACK field sections and HTTP/3 frames).
   `ail test .` runs each on generated inputs; `tools/fuzz.sh [SECONDS]` runs
   each as a coverage-guided fuzzer and keeps its corpus in `.fuzz-corpus/`, so
   a crash found once is replayed first on every later run. Every parser gets

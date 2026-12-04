@@ -1,0 +1,33 @@
+## Connections per client address (spec 3.5, nginx's `limit_conn`):
+## `max_connections N per_ip M` in the global block closes a new connection
+## from an address that already has `M` open. The counts are spread over
+## `PER_IP_SHARDS` locks and kept only while the limit is set.
+##
+## The address is the connection's own, so behind a load balancer it is
+## the balancer's: leave `per_ip` off there.
+
+PER_IP_SHARDS := 16
+
+pub fn new_per_ip() List[Mutex[Map[str, int]]]
+    [Mutex(Map[str, int]()) for _ in 0..PER_IP_SHARDS]
+
+fn per_ip_shard(sh Shared, ip str) Mutex[Map[str, int]]
+    sh.per_ip[hash.hash64(ip).abs() % sh.per_ip.len()]
+
+## Counts a connection from `ip` in, unless it already has `limit` open.
+fn per_ip_enter(sh Shared, ip str, limit int) bool
+    mut ok := false
+    with per_ip_shard(sh, ip) as mut m
+        n := m.get(ip) else 0
+        if n < limit
+            m[ip] = n + 1
+            ok = true
+    ok
+
+fn per_ip_leave(sh Shared, ip str)
+    with per_ip_shard(sh, ip) as mut m
+        n := m.get(ip) else 0
+        if n <= 1
+            _ := m.remove(ip)
+        else
+            m[ip] = n - 1

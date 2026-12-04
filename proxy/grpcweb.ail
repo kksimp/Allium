@@ -1,0 +1,203 @@
+## gRPC-Web (spec 3.1): a browser's gRPC-Web call, over HTTP/1.1 or
+## HTTP/2, to a `grpc://` or `h2c://` backend, as Envoy's grpc_web filter
+## does. The request goes to the backend as gRPC, and the reply comes back
+## with its trailers as the last frame of the body.
+##
+## `application/grpc-web` (and `+proto`, `+json`, ...) is binary;
+## `application/grpc-web-text` is the same frames in base64, for clients
+## that can't send binary. A trailers frame is the byte 0x80, a 4-byte
+## big-endian length, and the trailers as `name: value\r\n` lines.
+use msg
+
+## The gRPC-Web form of a request: whether it is text (base64), and the
+## content type's suffix (`+proto`), or none when it isn't gRPC-Web.
+struct WebCall
+    text bool
+    suffix str
+
+## The gRPC-Web form of `req`, or none for any other request.
+fn web_call(req msg.Request) WebCall?
+    ct := (req.header("content-type") else return none).to_lower()
+    base := ct.split(";")[0].trim()
+    if base.starts_with("application/grpc-web-text")
+        return WebCall(text: true, suffix: base.slice(25, base.len()))
+    if base.starts_with("application/grpc-web")
+        return WebCall(text: false, suffix: base.slice(20, base.len()))
+    none
+
+## The gRPC request a gRPC-Web request becomes.
+fn to_grpc(req msg.Request, w WebCall) msg.Request ! Failed
+    mut out := req
+    mut hs := List[msg.Header]()
+    for h in req.headers
+        n := h.name.to_lower()
+        if n == "content-type" or n == "content-length" or n == "te"
+            continue
+        hs.push(h)
+    hs.push(msg.Header(name: "content-type", value: "application/grpc{w.suffix}"))
+    hs.push(msg.Header(name: "te", value: "trailers"))
+    out.headers = hs
+    if w.text
+        raw := req.body.to_str() else
+            return failed(400, "the gRPC-Web text body is not base64", false)
+        clean := raw.replace("\r", "").replace("\n", "")
+        out.body = web_unbase64(clean) else
+            return failed(400, "the gRPC-Web text body is not base64", false)
+    out
+
+## Decodes base64 that may be several padded pieces one after another, as
+## gRPC-Web text clients may send.
+fn web_unbase64(s str) bytes?
+    mut out := List[u8]()
+    mut start := 0
+    mut i := 0
+    while i < s.len()
+        # A piece ends after its padding.
+        if s.slice(i, i + 1) == "=" and (i + 1 == s.len() or s.slice(i + 1, i + 2) != "=")
+            piece := bytes.from_base64(s.slice(start, i + 1)) else return none
+            out.push_bytes(piece)
+            start = i + 1
+        i += 1
+    if start < s.len()
+        piece := bytes.from_base64(s.slice(start, s.len())) else return none
+        out.push_bytes(piece)
+    bytes.from_list(out)
+
+## The trailers frame for `ts`.
+fn trailer_frame(ts List[msg.Header]) bytes
+    text := ts.map(|h| "{h.name.to_lower()}: {h.value}\r\n").join("")
+    body := text.to_bytes()
+    n := body.len()
+    mut out := List[u8]()
+    out.push(128)
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    out.push_bytes(body)
+    bytes.from_list(out)
+
+## The state of a gRPC-Web reply body: the backend's body and trailers,
+## and whether the trailers frame has gone. For text, `carry` holds the
+## bytes not yet sent, so each piece is whole base64 groups and padding
+## comes only at the end, which every client decodes.
+struct WebBody
+    src msg.Source
+    trailers Mutex[List[msg.Header]]
+    text bool
+    ended bool = false
+    carry bytes = b""
+
+## Turns the backend's gRPC reply `r` into a gRPC-Web reply.
+fn to_grpc_web(r msg.Reply, w WebCall) msg.Reply
+    mut out := r
+    mut hs := List[msg.Header]()
+    for h in r.headers
+        if h.name.to_lower() == "content-type"
+            continue
+        hs.push(h)
+    kind := if w.text then "application/grpc-web-text" else "application/grpc-web"
+    hs.push(msg.Header(name: "content-type", value: "{kind}{w.suffix}"))
+    out.headers = hs
+    cell := if t := r.trailers then t.cell else Mutex(List[msg.Header]())
+    out.trailers = none
+    out.length = -1
+    match r.body
+        msg.Body.Stream(src) =>
+            st := ref WebBody(src: src, trailers: cell, text: w.text)
+            out.body = msg.Body.Stream(msg.Source(
+                next: || web_piece(st),
+                done: |ok| web_done(st, ok),
+            ))
+        msg.Body.Empty | msg.Body.Data(_) | msg.Body.File(
+            _,
+            _,
+            _,
+            _,
+        ) | msg.Body.Ranges(_, _, _, _) =>
+            out.body = r.body
+    out
+
+fn web_piece(st ref WebBody) bytes ! str
+    while not st.ended
+        next := st.src.next
+        p := next()?
+        if p.len() == 0
+            st.ended = true
+            ts := st.trailers.get()
+            # A Trailers-Only reply has its status in the headers already.
+            tail := if ts.len() > 0 then trailer_frame(ts) else b""
+            if not st.text
+                return tail
+            rest := st.carry.concat(tail)
+            st.carry = b""
+            return rest.base64().to_bytes()
+        if not st.text
+            return p
+        all := st.carry.concat(p)
+        n := all.len() - all.len() % 3
+        st.carry = all[n..all.len()]
+        if n > 0
+            return all[0..n].base64().to_bytes()
+    b""
+
+fn web_done(st ref WebBody, ok bool)
+    done := st.src.done
+    done(ok)
+
+## The reply for a proxy failure (`status` 502, 503, 504, ...): the usual
+## error page, or for a gRPC or gRPC-Web call a Trailers-Only gRPC answer
+## that its client can read, with the code gRPC maps the status to
+## (UNAVAILABLE for 502, 503 and 504).
+fn proxy_error(req msg.Request, status int) msg.Reply
+    ct := (req.header("content-type") else "").to_lower()
+    if not ct.starts_with("application/grpc")
+        return msg.error_page(status)
+    code := match status
+        400 => 13
+        401 => 16
+        403 => 7
+        404 => 12
+        413 => 8
+        429 | 502 | 503 | 504 => 14
+        _ => 2
+    mut r := msg.data(200, ct.split(";")[0].trim(), b"")
+    r.headers.push(msg.Header(name: "grpc-status", value: "{code}"))
+    r.headers.push(msg.Header(
+        name: "grpc-message",
+        value: "{status} {msg.status_text(status)}".replace(" ", "%20"),
+    ))
+    r
+
+@test fn grpc_web_frames()
+    w := web_call(msg.Request(
+        method: "POST",
+        target: "/a.B/C",
+        path: "/a.B/C",
+        query: "",
+        version: "HTTP/1.1",
+        headers: [msg.Header(name: "content-type", value: "application/grpc-web-text+proto")],
+    )) else unreachable("not gRPC-Web")
+    assert(w.text)
+    assert_eq(w.suffix, "+proto")
+    f := trailer_frame([msg.Header(name: "grpc-status", value: "0")])
+    assert_eq(f, b"\x80\x00\x00\x00\x10grpc-status: 0\r\n")
+    assert_eq(web_unbase64("AAAAAA==AA==") else b"x", b"\x00\x00\x00\x00\x00")
+
+@test fn grpc_errors()
+    req := msg.Request(
+        method: "POST",
+        target: "/a.B/C",
+        path: "/a.B/C",
+        query: "",
+        version: "HTTP/2",
+        headers: [msg.Header(name: "content-type", value: "application/grpc")],
+    )
+    r := proxy_error(req, 502)
+    assert_eq(r.status, 200)
+    assert_eq(r.header("grpc-status") else "", "14")
+    plain := proxy_error(
+        msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1"),
+        502,
+    )
+    assert_eq(plain.status, 502)

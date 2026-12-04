@@ -28,11 +28,12 @@ and none of them is a release.
 | M1 Config | grammar, parser, validation, `check`, `fmt`, `import` | in review |
 | M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | in review |
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | in review |
-| M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket and FastCGI (PHP-FPM); h2c and gRPC backends to come |
-| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review; on-demand TLS and cluster storage to come |
-| M5 Middleware | rate limits, auth, CORS, error pages, compression, caching, and the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) | in progress |
-| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), file watch, Prometheus metrics and OpenTelemetry tracing; providers and the dashboard to come |
-| M8 to M9 | HTTP/3, migration | not started |
+| M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with DNS service discovery (SRV, A and AAAA), WebSocket, FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, and TCP and UDP streams |
+| M5 Middleware | authentication, rate limits, CORS, error pages, compression | in review: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) |
+| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review, with cluster storage locks; on-demand TLS to come |
+| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
+| M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | started: QUIC frames, packets and transport parameters, HTTP/3 frames and QPACK; packet protection waits on kksimp/ail#2291 |
+| M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`) |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every
@@ -68,7 +69,7 @@ printf ':8080\n    files .\n' > allium.conf
 - [docs/README.md](docs/README.md) is the index.
 - [docs/config.md](docs/config.md): the configuration format and every setting.
 - [docs/serving.md](docs/serving.md): running Allium: sites, static files, HTTPS, logs and reloads.
-- [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway and FastCGI.
+- [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway, FastCGI, SCGI and uwsgi.
 - [docs/ai.md](docs/ai.md): the AI gateway: model backends, token quotas per key, the semantic cache, the MCP gateway and AI crawler controls.
 - [docs/admin-api.md](docs/admin-api.md): changing a running server's configuration, with dry runs and rollback.
 - [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.

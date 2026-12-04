@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+Connection: keep-alive
+Server: h2o/2.3.0-DEV
+date: Fri, 04 Dec 2026 08:40:23 GMT
+content-type: text/html
+last-modified: Fri, 04 Dec 2026 06:56:07 GMT
+etag: W/"6b126407-18f4a"
+accept-ranges: none
+content-encoding: gzip
+vary: accept-encoding
+transfer-encoding: chunked
+

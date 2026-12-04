@@ -34,12 +34,14 @@ the default once AIL's standard library has Unix sockets.
 
 | Method and path | Does |
 |---|---|
+| `GET /` | the dashboard (below) |
 | `GET /config` | the configuration in force, as JSON (the structured model of spec section 4.5) |
 | `GET /config/text` | the text it was loaded from |
 | `POST /config` | checks the `allium.conf` text in the body and puts it in force |
 | `POST /config?dry_run=1` | only checks it, and shows what would change |
 | `POST /reload` | loads the configuration file again, as `SIGHUP` does |
-| `GET /history` | the last ten configurations put in force |
+| `POST /stop` | finishes the requests in flight and stops, as `SIGTERM` does |
+| `GET /history` | the last configurations put in force (ten, or `history N` in the global block) |
 | `POST /rollback/ID` | puts configuration `ID` of the history in force again |
 | `GET /status` | version, uptime, ports, backend health and certificates |
 | `POST /cache/purge` | removes cached replies: `{"key": "..."}` or `{"prefix": "..."}` |
@@ -95,8 +97,119 @@ $ curl -s http://127.0.0.1:2019/status
 
 `not_after` is `null` for a certificate that has not been obtained yet.
 
+## Dashboard
+
+Opening the admin address in a browser (`http://127.0.0.1:2019/`) shows the
+dashboard: requests a second per site with a two-minute graph, totals and
+`5xx` counts, backend health, certificates and their expiry, and the sites
+and routes in force. It updates every two seconds from `/status`,
+`/metrics` and `/config`, so it shows nothing the API doesn't. With a
+`token_file`, the page asks for the token once and keeps it for the browser
+tab. It may run only its own script, reach only the admin listener, and
+can't be framed by another site.
+
+## Configuration from providers
+
+Sites can also come from a service that knows what should be served, as
+with Traefik's providers:
+
+```
+global
+    provider http https://config.internal/allium every 10s
+    provider consul http://127.0.0.1:8500 key allium/config
+    provider etcd http://127.0.0.1:2379 key allium/config
+    provider redis redis://:PASSWORD@10.0.0.9:6379/0 key allium/config
+```
+
+| Provider | Address | What is read |
+|---|---|---|
+| `http` | a URL | the body of a `GET` |
+| `consul` | Consul's HTTP API | the value at `key` (`GET /v1/kv/KEY?raw`) |
+| `etcd` | etcd's HTTP gateway (v3) | the value at `key` (`POST /v3/kv/range`) |
+| `redis` | `HOST:PORT` or `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]` | the string at `key` (`GET`) |
+| `docker` | the Docker Engine API over HTTP | the labels of the running containers (below) |
+| `kubernetes` | the Kubernetes API over HTTP | the Ingress resources and Gateway API HTTPRoutes (below) |
+
+`key` is `allium/config` unless set. A key that is not set is an empty
+configuration.
+
+The endpoint, or the value at the key, holds sites, routes, upstreams, chains and stream blocks,
+as `allium.conf` text or as the JSON model `GET /config` gives. They are
+added to the file's own; the file keeps the global block, so an endpoint
+can't change who Allium runs as or where this API listens. Allium reads the
+endpoint once before it opens its ports, then every `every` (10 seconds).
+A changed answer goes in force the way a reload does: checked in full,
+refused and logged when it has a problem, applied without dropping a
+connection. When a provider can't be reached, its last good answer stays.
+The history above records the configurations Allium was given; each one is
+served with the providers' current answers added. Adding or removing a
+`provider` line needs a restart.
+
+### Docker
+
+```
+global
+    provider docker http://127.0.0.1:2375
+```
+
+Each running container with an `allium.host` label is served:
+
+| Label | Meaning |
+|---|---|
+| `allium.host` | Site addresses, comma-separated, as in the file: `app.example.com`, `http://app.internal:8080`. Required. |
+| `allium.port` | The container port to send to. Default: the lowest TCP port it exposes. |
+| `allium.path` | A route pattern such as `/api/*`. Default: the whole site. |
+| `allium.network` | The network whose address is used. Default: the first. |
+| `allium.enable` | `false` leaves the container out. |
+
+Containers with the same addresses and path form one group of backends,
+so replicas share the load. Label values are checked before they reach the
+configuration; a container whose labels are not plain addresses, paths and
+numbers is left out and logged. The Docker socket itself
+(`/var/run/docker.sock`) waits on Unix sockets in AIL
+([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)); until then,
+reach it through a socket proxy that serves the API over HTTP and allows
+only `GET /containers/json`.
+
+### Kubernetes
+
+```
+global
+    provider kubernetes http://127.0.0.1:8001
+```
+
+Allium reads `networking.k8s.io/v1` Ingress resources whose
+`ingressClassName` is `allium` or unset. Each rule's host becomes a site
+(with automatic HTTPS), each path a route, and each backend the service's
+cluster name, `SERVICE.NAMESPACE.svc:PORT`. A `Prefix` path matches itself
+and everything under it; `Exact` matches itself. The address is the API
+server over HTTP, as `kubectl proxy` serves it beside Allium in the same pod;
+the API server's HTTPS port waits on TLS client options in AIL
+([kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)). Service
+ports must be numbers, and TLS secrets are not read yet: certificates come
+from ACME.
+
+Gateway API resources (`gateway.networking.k8s.io/v1`) are read too. An
+HTTPRoute attached to a Gateway whose `gatewayClassName` is `allium` is
+served: its `hostnames` (or, without them, its Gateway listeners'
+hostnames) become sites, each rule's `PathPrefix` or `Exact` path match a
+route, and the rule's `backendRefs` an upstream block whose servers carry
+the refs' weights, so a 90/10 canary split works as written. Rules with
+filters, or matches on headers, query parameters or methods, are passed over
+with a message for now. A cluster without the Gateway API installed serves
+its Ingress resources alone.
+
+### Ports and certificates
+
+A provider can add sites, routes and backends but not listening ports, so
+the file must already open the ports its sites use: for HTTPS sites, any
+HTTPS site in the file opens 80 and 443. Names a provider or a reload adds
+get their automatic certificates within seconds, without a restart.
+
 ## Not built yet
 
-- The dashboard (spec 3.7).
 - Patching part of the configuration, and sending it as JSON instead of text.
-- Docker, Kubernetes and key-value configuration providers (spec 3.8).
+- The Docker provider over the Unix socket, and Kubernetes over the API
+  server's HTTPS port (above).
+- TLS to Redis (`rediss://`), and watching a key instead of reading it on a
+  timer.

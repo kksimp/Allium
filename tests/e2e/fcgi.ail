@@ -1,5 +1,7 @@
 ## A small FastCGI responder for the end-to-end tests (tests/e2e/run.sh):
-## `fcgi.ail ADDR` answers on ADDR, keeping connections open as asked.
+## `fcgi.ail ADDR [SCGI_ADDR UWSGI_ADDR]` answers FastCGI on ADDR, keeping
+## connections open as asked, and the same pages over SCGI (CGI headers) and
+## uwsgi (an HTTP/1.1 head, as uWSGI sends) on the others.
 ##
 ##     SCRIPT_NAME /redirect.php   302 to /elsewhere
 ##     SCRIPT_NAME /missing.php    Status: 404
@@ -9,11 +11,14 @@
 
 fn main() !
     a := env.args()
-    if a.len() != 1
-        io.eprint("usage: fcgi.ail ADDR")
+    if a.len() != 1 and a.len() != 3
+        io.eprint("usage: fcgi.ail ADDR [SCGI_ADDR UWSGI_ADDR]")
         io.exit(2)
     l := net.listen(a[0])?
     g := TaskGroup()
+    if a.len() == 3
+        g.add(spawn wire_listen(a[1], false))
+        g.add(spawn wire_listen(a[2], true))
     while true
         c := l.accept() else break
         g.add(spawn serve(c))
@@ -107,11 +112,11 @@ fn nv(b bytes, i int)(int, int)
 
 fn answer(p Map[str, str], body bytes) bytes
     script := p.get("SCRIPT_NAME") else ""
-    if script == "/redirect.php"
+    if script.ends_with("/redirect.php")
         return "Location: /elsewhere\r\n\r\n".to_bytes()
-    if script == "/missing.php"
+    if script.ends_with("/missing.php")
         return "Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nno such page".to_bytes()
-    if script == "/big.php"
+    if script.ends_with("/big.php")
         return "Content-Type: text/plain\r\n\r\n{"y".repeat(100000)}".to_bytes()
     mut lines := List[str]()
     for k in [
@@ -124,7 +129,78 @@ fn answer(p Map[str, str], body bytes) bytes
         "HTTP_HOST",
         "HTTP_PROXY",
         "APP_ENV",
+        "SCGI_SEEN",
+        "HTTP_X_TWICE",
     ]
         lines.push("{k}={p.get(k) else ""}")
     lines.push("BODY={body.text()}")
     "Content-Type: text/plain\r\nX-Fcgi: yes\r\n\r\n{lines.join("\n")}\n".to_bytes()
+
+## SCGI or uwsgi: one request per connection, answered then closed.
+fn wire_listen(addr str, uwsgi bool)
+    l := net.listen(addr) else err
+        io.eprint("fcgi.ail: {addr}: {err}")
+        io.exit(1)
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn wire_serve(c, uwsgi))
+    g.wait_all() else return
+
+fn wire_serve(c net.Conn, uwsgi bool)
+    mut inp := In(conn: c)
+    p := if uwsgi then uwsgi_vars(mut inp) else scgi_vars(mut inp)
+    vars := p else
+        c.close()
+        return
+    n := (vars.get("CONTENT_LENGTH") else "0").to_int() else 0
+    body := inp.exact(n) else b""
+    out := answer(vars, body)
+    if uwsgi
+        # uWSGI answers with a full HTTP/1.1 head.
+        end := out.find(b"\r\n\r\n") else 0
+        head := out[0..end].text()
+        mut status := "200 OK"
+        if head.starts_with("Status: ")
+            status = head.lines()[0].slice(8, head.lines()[0].len())
+        c.write_bytes("HTTP/1.1 {status}\r\nContent-Length: {out.len() - end - 4}\r\n".to_bytes() + out) else
+            c.close()
+            return
+    else
+        c.write_bytes(out) else
+            c.close()
+            return
+    c.close()
+
+fn scgi_vars(mut inp In) Map[str, str]?
+    mut digits := ""
+    while true
+        d := inp.exact(1)?
+        if d[0] == 58
+            break
+        digits = "{digits}{d.text()}"
+    n := digits.to_int()?
+    raw := inp.exact(n + 1)?
+    parts := raw[0..n].text().split("\u{0}")
+    mut out := Map[str, str]()
+    mut i := 0
+    while i + 1 < parts.len()
+        out[parts[i]] = parts[i + 1]
+        i += 2
+    out["SCGI_SEEN"] = out.get("SCGI") else ""
+    out
+
+fn uwsgi_vars(mut inp In) Map[str, str]?
+    h := inp.exact(4)?
+    n := h[1].to_int() | (h[2].to_int() << 8)
+    b := inp.exact(n)?
+    mut out := Map[str, str]()
+    mut i := 0
+    while i < n
+        kl := b[i].to_int() | (b[i + 1].to_int() << 8)
+        k := b[i + 2..i + 2 + kl].text()
+        j := i + 2 + kl
+        vl := b[j].to_int() | (b[j + 1].to_int() << 8)
+        out[k] = b[j + 2..j + 2 + vl].text()
+        i = j + 2 + vl
+    out

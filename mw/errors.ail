@@ -1,6 +1,8 @@
-## Custom error pages (spec 3.5): `errors STATUS... -> PAGE`. When the
-## reply's status is listed, a PAGE path is served from `root` in its place,
-## keeping the status; a PAGE URL (`https://...`) is a `302` to it.
+## Custom error pages (spec 3.5): `errors STATUS... -> PAGE [template]`.
+## When the reply's status is listed, a PAGE path is served from `root` in
+## its place, keeping the status; a PAGE URL (`https://...`) is a `302` to
+## it. With `template`, the page's `{status}`, `{status_text}` and request
+## placeholders are filled in, HTML-escaped.
 use config
 use files
 use msg
@@ -19,8 +21,12 @@ pub fn error_pages(s List[config.Setting], req msg.Request, v route.Vars, r msg.
             return msg.redirect(302, page)
         if not page.starts_with("/")
             return r
-        return page_reply(s, req, v, page, r)
+        got := page_reply(s, req, v, page, r, st.has("template"))
+        return got
     r
+
+## The largest page that `template` fills in.
+TEMPLATE_MAX := 1048576
 
 ## `page` under `root`, with the status of `orig`. If the page itself can't
 ## be served, `orig` stands.
@@ -30,6 +36,7 @@ fn page_reply(
     v route.Vars,
     page str,
     orig msg.Reply,
+    template bool,
 ) msg.Reply
     st := config.find(s, "root") else return orig
     path := page.split("?")[0]
@@ -38,10 +45,16 @@ fn page_reply(
     sub.target = path
     sub.path = path
     sub.query = ""
-    sub.headers = [h for h in req.headers if h.name == "accept-encoding"]
+    sub.headers = if template then [] else [h for h in req.headers if h.name == "accept-encoding"]
     mut got := files.serve(sub, files.Options(root: st.text("path", ".")), v)
     if got.status != 200
         return orig
+    if template
+        text := page_text(mut got) else return orig
+        out := fill(text, v, orig.status).to_bytes()
+        got.body = msg.Body.Data(out)
+        got.length = out.len()
+        got.set("content-length", "{out.len()}")
     got.status = orig.status
     for h in ["etag", "last-modified", "accept-ranges"]
         got.remove(h)
@@ -50,3 +63,70 @@ fn page_reply(
         if h.name == "allow" or h.name == "www-authenticate" or h.name == "retry-after"
             got.set(h.name, h.value)
     got
+
+## The text of a served page, up to TEMPLATE_MAX bytes; none for a larger
+## or binary one (whose file is then closed).
+@allow("expr.match.3") fn page_text(mut r msg.Reply) str?
+    data := match r.body
+        msg.Body.Data(b) => b
+        msg.Body.File(fd, p, off, n) =>
+            if n > TEMPLATE_MAX
+                fs.fd_close(fd)
+                return none
+            got := fs.fd_read(fd, p, off, n) else
+                fs.fd_close(fd)
+                return none
+            fs.fd_close(fd)
+            got
+        _ => return none
+    r.body = msg.Body.Empty
+    data.to_str()
+
+## `text` with each `{name}` that names a placeholder filled in, escaped
+## for HTML. Other braces (CSS, scripts) are left as written.
+pub fn fill(text str, v route.Vars, status int) str
+    if not text.contains("\{")
+        return text
+    parts := text.split("\{")
+    mut out := List[str]()
+    out.push(parts[0])
+    for part in parts[1..]
+        end := part.find("}") else
+            out.push("\{{part}")
+            continue
+        name := part.slice(0, end)
+        got := if is_name(name) then known(name, v, status) else none
+        if value := got
+            out.push(files.esc(value))
+            out.push(part.slice(end + 1, part.len()))
+        else
+            out.push("\{{part}")
+    out.join("")
+
+fn is_name(n str) bool
+    n != ""
+        and n.len() <= 64
+        and n.chars().all(|c| c.is_alnum() or c == '_' or c == '.' or c == '-')
+
+fn known(name str, v route.Vars, status int) str?
+    match name
+        "status" => "{status}"
+        "status_text" => msg.status_text(status)
+        _ => route.value_of(name, v)
+
+@test fn templates_fill_and_escape()
+    req := msg.Request(
+        method: "GET",
+        target: "/<b>?x=1",
+        path: "/<b>",
+        query: "x=1",
+        version: "HTTP/1.1",
+        host: "ex.com",
+        peer: "10.0.0.1:5000",
+    )
+    v := route.Vars(req: req, request_id: "r1")
+    page := "<style>body \{ margin: 0 }</style><h1>\{status} \{status_text}</h1>\{path} \{request_id} \{nope} \{"
+    assert_eq(
+        fill(page, v, 404),
+        "<style>body \{ margin: 0 }</style><h1>404 Not Found</h1>/&lt;b&gt; r1 \{nope} \{",
+    )

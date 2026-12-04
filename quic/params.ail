@@ -1,0 +1,157 @@
+## QUIC transport parameters (RFC 9000 18): what each side announces in
+## the TLS handshake (the quic_transport_parameters extension), as a list
+## of id, length and value. Integer values are variable-length integers.
+
+## The parameters, with RFC 9000's defaults for those not sent.
+pub struct Params
+    pub original_dcid bytes? = none
+    pub max_idle_timeout_ms int = 0
+    pub stateless_reset_token bytes? = none
+    pub max_udp_payload int = 65527
+    pub initial_max_data int = 0
+    pub stream_data_bidi_local int = 0
+    pub stream_data_bidi_remote int = 0
+    pub stream_data_uni int = 0
+    pub max_streams_bidi int = 0
+    pub max_streams_uni int = 0
+    pub ack_delay_exponent int = 3
+    pub max_ack_delay_ms int = 25
+    pub disable_migration bool = false
+    pub active_cid_limit int = 2
+    pub initial_scid bytes? = none
+    pub retry_scid bytes? = none
+
+## Reads the parameters a client sent (RFC 9000 18.2): a client sending a
+## server-only parameter, a value out of range, or one parameter twice, is
+## a TRANSPORT_PARAMETER_ERROR.
+pub fn parse_client_params(b bytes) Params ! QuicError
+    mut c := cursor(b)
+    mut p := Params()
+    mut seen := Set[int]()
+    while c.left() > 0
+        id := c.varint() else return bad_param("truncated")
+        n := c.varint() else return bad_param("truncated")
+        v := c.take(n) else return bad_param("truncated")
+        if not seen.add(id)
+            return bad_param("parameter {id} twice")
+        if id == 0 or id == 2 or id == 13 or id == 16
+            return bad_param("a client sent server parameter {id}")
+        if id == 12
+            if n != 0
+                return bad_param("disable_active_migration with a value")
+            p.disable_migration = true
+            continue
+        if id == 15
+            if n > 20
+                return bad_param("a connection id over 20 bytes")
+            p.initial_scid = v
+            continue
+        if id < 1 or id > 14
+            # Unknown parameters are ignored (18.1), GREASE included.
+            continue
+        mut vc := cursor(v)
+        x := vc.varint() else return bad_param("parameter {id} is not an integer")
+        if vc.left() != 0
+            return bad_param("parameter {id} is longer than its integer")
+        if id == 1
+            p.max_idle_timeout_ms = x
+        elif id == 3
+            if x < 1200
+                return bad_param("max_udp_payload_size under 1200")
+            p.max_udp_payload = x
+        elif id == 4
+            p.initial_max_data = x
+        elif id == 5
+            p.stream_data_bidi_local = x
+        elif id == 6
+            p.stream_data_bidi_remote = x
+        elif id == 7
+            p.stream_data_uni = x
+        elif id == 8 or id == 9
+            if x > 1152921504606846976
+                return bad_param("max streams over 2^60")
+            if id == 8
+                p.max_streams_bidi = x
+            else
+                p.max_streams_uni = x
+        elif id == 10
+            if x > 20
+                return bad_param("ack_delay_exponent over 20")
+            p.ack_delay_exponent = x
+        elif id == 11
+            if x >= 16384
+                return bad_param("max_ack_delay of 2^14 ms or more")
+            p.max_ack_delay_ms = x
+        elif id == 14
+            if x < 2
+                return bad_param("active_connection_id_limit under 2")
+            p.active_cid_limit = x
+    if p.initial_scid == none
+        return bad_param("no initial_source_connection_id")
+    p
+
+fn bad_param(reason str) QuicError
+    QuicError(code: TRANSPORT_PARAMETER_ERROR, reason: reason)
+
+## The wire form of a server's parameters.
+pub fn params_bytes(p Params) bytes
+    mut out := List[u8]()
+    if cid := p.original_dcid
+        put_param(mut out, 0, cid)
+    put_int_param(mut out, 1, p.max_idle_timeout_ms)
+    if t := p.stateless_reset_token
+        put_param(mut out, 2, t)
+    put_int_param(mut out, 3, p.max_udp_payload)
+    put_int_param(mut out, 4, p.initial_max_data)
+    put_int_param(mut out, 5, p.stream_data_bidi_local)
+    put_int_param(mut out, 6, p.stream_data_bidi_remote)
+    put_int_param(mut out, 7, p.stream_data_uni)
+    put_int_param(mut out, 8, p.max_streams_bidi)
+    put_int_param(mut out, 9, p.max_streams_uni)
+    put_int_param(mut out, 10, p.ack_delay_exponent)
+    put_int_param(mut out, 11, p.max_ack_delay_ms)
+    if p.disable_migration
+        put_param(mut out, 12, b"")
+    put_int_param(mut out, 14, p.active_cid_limit)
+    if cid := p.initial_scid
+        put_param(mut out, 15, cid)
+    if cid := p.retry_scid
+        put_param(mut out, 16, cid)
+    bytes.from_list(out)
+
+fn put_param(mut out List[u8], id int, v bytes)
+    put_varint(mut out, id)
+    put_varint(mut out, v.len())
+    out.push_bytes(v)
+
+fn put_int_param(mut out List[u8], id int, v int)
+    put_param(mut out, id, varint_bytes(v))
+
+@test fn params_round_trip()
+    p := Params(
+        max_idle_timeout_ms: 30000,
+        initial_max_data: 1048576,
+        stream_data_bidi_remote: 262144,
+        max_streams_bidi: 100,
+        max_streams_uni: 3,
+        initial_scid: b"\x01\x02\x03\x04",
+    )
+    got := parse_client_params(params_bytes(p)) else err
+        unreachable("{err}")
+    assert_eq(got.max_idle_timeout_ms, 30000)
+    assert_eq(got.initial_max_data, 1048576)
+    assert_eq(got.stream_data_bidi_remote, 262144)
+    assert_eq(got.max_streams_bidi, 100)
+    assert_eq(got.max_udp_payload, 65527)
+
+@test fn bad_params()
+    # A server-only parameter, a duplicate, a payload size under 1200, and
+    # no initial_source_connection_id.
+    for b in [
+        b"\x00\x01\x05\x0f\x00",
+        b"\x01\x01\x05\x01\x01\x05\x0f\x00",
+        b"\x03\x02\x44\x00\x0f\x00",
+        b"\x01\x01\x05",
+    ]
+        got := parse_client_params(b) else continue
+        unreachable("accepted bad parameters ({got.max_idle_timeout_ms})")

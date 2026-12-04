@@ -83,8 +83,8 @@ pub fn AutoCert.load(self) net.TlsCert?
 ## waiting for it.
 pub fn acme_loop(
     c config.Config,
-    plan route.Plan,
-    auto List[AutoCert],
+    plan0 route.Plan,
+    auto0 List[AutoCert],
     open List[net.Listener],
     open_ports List[int],
     waiting List[int],
@@ -107,9 +107,19 @@ pub fn acme_loop(
     mut listeners := open
     mut indexes := open_ports
     mut pending := waiting
+    # The certificates follow the configuration in force: a reload or a
+    # provider can add names, which get their certificates at once.
+    mut plan := plan0
+    mut auto := auto0
+    mut served := [a.names.join(",") for a in auto0]
     g := TaskGroup()
     while not sh.stopping.load()
-        mut changed := false
+        plan = sh.live.get().plan
+        auto = auto_certs(c, plan)
+        now_names := [a.names.join(",") for a in auto]
+        # New names may already have stored certificates to load.
+        mut changed := now_names != served
+        served = now_names
         for a in auto
             if sh.stopping.load()
                 break
@@ -158,10 +168,15 @@ pub fn acme_loop(
                 io.eprint("allium: serving port {port.port}")
             pending = still
         pause := if pending.len() > 0 then 60000 else 3600000
+        names := [a.names.join(",") for a in auto]
         mut waited := 0
         while waited < pause and not sh.stopping.load()
             time.sleep_ms(1000)
             waited += 1000
+            if waited % 5000 == 0
+                now := [a.names.join(",") for a in auto_certs(c, sh.live.get().plan)]
+                if now != names
+                    break
     g.wait_all() else return
 
 ## The open listeners and what their certificates come from.

@@ -81,7 +81,7 @@ pub fn kind_name(kind str) str
         "addr" => "an address (such as :8080, 127.0.0.1:2019 or unix:/run/allium.sock)"
         "url" => "a URL"
         "path" => "a path"
-        "cidr" => "an IP address or range (such as 10.0.0.0/8)"
+        "cidr" => "an IP address or range (such as 10.0.0.0/8), all or private"
         "hostname" => "a host name"
         "match" => "a path (such as /api/*) or a pattern (such as ~ \\.php$)"
         _ => kind
@@ -212,13 +212,32 @@ pub fn split_host_port(s str)(str, str)
         return (s, "")
     (s.slice(0, i), s.slice(i + 1, s.len()))
 
+## The schemes Allium proxies to itself. Any other scheme is an extension's
+## protocol (docs/extensions.md); `allium check` refuses one that no
+## extension in the binary serves.
+pub SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "ws", "wss"]
+
+## Whether `s` is written as a URL scheme: a letter, then letters, digits,
+## `+`, `-` or `.` (RFC 3986), in lower case.
+fn is_scheme_name(s str) bool
+    if s == "" or s == "unix"
+        return false
+    cs := s.chars()
+    if not (cs[0] >= 'a' and cs[0] <= 'z')
+        return false
+    for c in cs
+        if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '+' or c == '-' or c == '.')
+            return false
+    true
+
 fn default_port(scheme str) int
     match scheme
         "https" | "grpcs" | "wss" => 443
         _ => 80
 
 ## A backend: `host:port`, `:port` (this machine), `SCHEME://host[:port][/path]`
-## with scheme http, https, h2c, grpc, grpcs, ws or wss, `unix:/path`, or the
+## with scheme http, https, h2c, grpc, grpcs, ws, wss or an extension's,
+## `unix:/path`, or the
 ## name of an upstream.
 pub fn read_target(s str) Target ! str
     if s.starts_with("unix:")
@@ -229,7 +248,8 @@ pub fn read_target(s str) Target ! str
     if s.contains("://")
         parts := s.split("://", 2)
         scheme := parts[0]
-        if not ["http", "https", "h2c", "grpc", "grpcs", "ws", "wss"].contains(scheme)
+        builtin := SCHEMES.contains(scheme)
+        if not builtin and not is_scheme_name(scheme)
             return "\"{scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss"
         rest := parts[1]
         slash := rest.find("/") else rest.len()
@@ -238,6 +258,8 @@ pub fn read_target(s str) Target ! str
         host, port_text := split_host_port(hp)
         if host == ""
             return "\"{s}\" has no host"
+        if port_text == "" and not builtin
+            return "\"{s}\": an extension protocol's address needs a port"
         port := if port_text == "" then default_port(scheme) else read_port(port_text)?
         return Target(scheme: scheme, host: host, port: port, path: path)
     host, port_text := split_host_port(s)
@@ -270,7 +292,7 @@ fn read_url(s str) Value ! str
 
 ## An IPv4 or IPv6 address, optionally with `/BITS`, or `all`.
 fn read_cidr(s str) Value ! str
-    if s == "all"
+    if s == "all" or s == "private"
         return Value.Text(s)
     parts := s.split("/")
     if parts.len() > 2
@@ -365,7 +387,14 @@ fn check_regex(re str) ! Fail
     assert_eq(read_target("[::1]:8080")?, Target(scheme: "http", host: "::1", port: 8080))
     assert_eq((read_target("app.local") else Target(scheme: "bad")).scheme, "bad")
     assert_eq((read_target("app:99999") else Target(scheme: "bad")).scheme, "bad")
-    assert_eq((read_target("ftp://x:1") else Target(scheme: "bad")).scheme, "bad")
+    assert_eq(read_target("redis://cache:6379/0")?, Target(
+        scheme: "redis",
+        host: "cache",
+        port: 6379,
+        path: "/0",
+    ))
+    assert_eq((read_target("redis://cache") else Target(scheme: "bad")).scheme, "bad")
+    assert_eq((read_target("Ftp://x:1") else Target(scheme: "bad")).scheme, "bad")
 
 @test fn reads_matchers()
     assert_eq(read_path_match("/api/*")?, Matcher.Prefix("/api/"))

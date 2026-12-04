@@ -1,0 +1,25 @@
+# `service systemd` prints a unit that runs the given binary and file.
+args: service systemd /etc/allium/allium.conf --bin /usr/local/bin/allium
+exit: 0
+---
+[Unit]
+Description=Allium web server and reverse proxy
+Documentation=https://github.com/kksimp/Allium
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/allium check --quiet /etc/allium/allium.conf
+ExecStart=/usr/local/bin/allium run /etc/allium/allium.conf
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

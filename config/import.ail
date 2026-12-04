@@ -303,6 +303,8 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
     mut upstreams := List[Node]()
     mut sites := List[Node]()
     mut inherited := List[NDir]()
+    mut trusted := List[str]()
+    mut trusted_at := -1
     # First pass: what servers refer to by name.
     for d in dirs
         match d.name
@@ -347,11 +349,32 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
                 self.skip(d, "Allium has no variables to define")
                 global.push(unmapped_node(d, "Allium has no variables to define"))
             "types" => self.drop(d, "Allium has the MIME types built in")
+            "set_real_ip_from" =>
+                ranges := [a for a in d.args if not a.starts_with("unix:")]
+                if ranges.len() == 0
+                    self.skip(d, "Allium has no Unix sockets yet")
+                elif trusted_at < 0
+                    trusted.extend(ranges)
+                    global.push(self.mapped(d, ["trusted_proxies"].concat(commas(ranges))))
+                    trusted_at = global.len() - 1
+                else
+                    trusted.extend(ranges)
+                    self.drop(d, "merged into the trusted_proxies line")
+            "real_ip_header" =>
+                if d.args.len() > 0 and d.args[0] == "proxy_protocol"
+                    self.skip(d, "PROXY protocol in is built for stream blocks only")
+                elif d.args.len() > 0 and d.args[0].to_lower() != "x-forwarded-for"
+                    global.push(self.mapped(d, ["client_ip_header", d.args[0]]))
+                else
+                    self.drop(d, "X-Forwarded-For is Allium's default")
+            "real_ip_recursive" => self.drop(d, "Allium always reads past trusted addresses")
             _ =>
                 if reason := NOT_NEEDED.get(d.name)
                     self.drop(d, reason)
                 else
                     inherited.push(d)
+    if trusted_at >= 0
+        global[trusted_at].tokens = toks(["trusted_proxies"].concat(commas(trusted)))
     (global, upstreams, sites)
 
 fn Converter.zone(mut self, d NDir)
@@ -489,8 +512,9 @@ fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
     for l in locations
         kids.push(self.location(l, regexes))
     if not kids.any(
-        |k| ["proxy", "files", "fastcgi", "respond", "redirect"].contains(k.head()),
-    ) and has_root(site_body)
+        |k| ["proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "redirect"].contains(k.head()),
+    )
+        and has_root(site_body)
         kids.push(node([word("files")], []))
     mut site := node(toks(commas(addrs)), kids)
     site.lead = d.lead
@@ -504,6 +528,8 @@ fn override(dirs List[NDir]) List[NDir]
         "add_header",
         "proxy_set_header",
         "fastcgi_param",
+        "scgi_param",
+        "uwsgi_param",
         "allow",
         "deny",
         "error_page",
@@ -646,10 +672,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     proxy_line = out.len() - 1
                 else
                     out.push(unmapped_node(d, "the target uses variables"))
-            "fastcgi_pass" =>
-                out.push(self.mapped(d, ["fastcgi", "->", target_text(a[0], self.upstream_names)]))
+            "fastcgi_pass" | "scgi_pass" | "uwsgi_pass" =>
+                kind := d.name.strip_suffix("_pass") else "fastcgi"
+                out.push(self.mapped(d, [kind, "->", target_text(a[0], self.upstream_names)]))
                 fastcgi_line = out.len() - 1
-            "fastcgi_param" =>
+            "fastcgi_param" | "scgi_param" | "uwsgi_param" =>
                 if a.len() >= 2 and (a[0] == "SCRIPT_FILENAME" or a[0] == "PATH_INFO")
                     self.drop(d, "Allium sets {a[0]} from root and the request path")
                 elif a.len() >= 2
@@ -668,7 +695,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     fastcgi_kids.push(self.mapped(d, ["split", suffix]))
                 else
                     self.skip(d, "only the .php split is converted")
-            "fastcgi_read_timeout" => fastcgi_kids.push(self.time_setting(d, "read_timeout"))
+            "fastcgi_read_timeout" | "scgi_read_timeout" | "uwsgi_read_timeout" => fastcgi_kids.push(
+                self.time_setting(d, "read_timeout"),
+            )
             "fastcgi_intercept_errors" | "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
                 d,
                 "Allium handles FastCGI buffering and errors itself",
@@ -711,6 +740,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     proxy_kids.push(self.mapped(d, ["stream", "on"]))
                 else
                     self.drop(d, "buffering is on by default")
+            "proxy_request_buffering" =>
+                if a.len() > 0 and a[0] == "off"
+                    proxy_kids.push(self.mapped(d, ["stream_requests", "on"]))
+                else
+                    self.drop(d, "request buffering is on by default")
             "proxy_cache" =>
                 if a.len() > 0 and a[0] == "off"
                     self.drop(d, "caching is off by default")
@@ -825,7 +859,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     self.drop(d, "TLS follows from the listen line")
             "http2" => out.push(self.mapped(d, ["http2", a[0]]))
             "http3" => out.push(self.mapped(d, ["http3", a[0]]))
-            "add_trailer" | "if" | "set" | "map" | "sub_filter" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
+            "sub_filter" =>
+                if a.len() == 2
+                    out.push(self.mapped(d, ["replace", a[0], a[1]]))
+                else
+                    self.skip(d, "sub_filter takes two arguments")
+            "sub_filter_once" => self.drop(d, "Allium's replace changes every match")
+            "sub_filter_types" => self.drop(d, "Allium's replace applies to every text type")
+            "limit_except" if d.block.len() == 1
+                and d.block[0].name == "deny"
+                and d.block[0].args == ["all"] =>
+                out.push(self.mapped(d, ["methods"].concat(commas(a))))
+            "add_trailer" | "if" | "set" | "map" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
                 self.skip(d, "no Allium equivalent")
                 out.push(unmapped_node(d, "no Allium equivalent"))
             "include" =>
@@ -1102,6 +1147,8 @@ fn Converter.stream_server(mut self, d NDir) Node
     mut proxy_idx := -1
     mut cert := ""
     mut key := ""
+    mut udp_listens := 0
+    mut tcp_listens := 0
     for e in d.block
         a := e.args
         match e.name
@@ -1113,7 +1160,9 @@ fn Converter.stream_server(mut self, d NDir) Node
                 if a[1..].contains("proxy_protocol")
                     kids.push(node(toks(["proxy_protocol", "on"]), []))
                 if a[1..].contains("udp")
-                    self.skip(e, "UDP stream proxying is not in Allium v1")
+                    udp_listens += 1
+                else
+                    tcp_listens += 1
             "proxy_pass" =>
                 kids.push(self.mapped(e, ["proxy", "->", target_text(a[0], self.upstream_names)]))
                 proxy_idx = kids.len() - 1
@@ -1133,6 +1182,13 @@ fn Converter.stream_server(mut self, d NDir) Node
         kids[proxy_idx].children = proxy_kids
     if cert != ""
         kids.insert(0, node(toks(["tls", cert, key]), []))
+    if udp_listens > 0 and tcp_listens == 0
+        kids.insert(0, node(toks(["protocol", "udp"]), []))
+    elif udp_listens > 0
+        self.skip(
+            d,
+            "a stream server listening on both TCP and UDP becomes TCP only; copy the block with `protocol udp` for UDP",
+        )
     mut n := node(toks(cat(["stream"], commas(addrs))), kids)
     n.lead = d.lead
     n
@@ -1174,6 +1230,8 @@ pub VARS := {
     "realip_remote_addr": "remote_ip",
     "remote_port": "remote_port",
     "remote_user": "remote_user",
+    "geoip_country_code": "country",
+    "geoip2_data_country_code": "country",
     "server_port": "server_port",
     "request_method": "method",
     "proxy_add_x_forwarded_for": "forwarded_for",

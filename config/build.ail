@@ -193,13 +193,13 @@ fn block_name(n Node, mut ps Problems) str
             at: pos(ch),
         ))
     st := settings(rest, "U", false, mut ps)
-    if servers.len() == 0 and name != ""
+    if servers.len() == 0 and name != "" and not st.any(|x| x.name == "discover")
         ps.add_hint(
             n.file,
             n.line,
             n.col,
             "upstream \"{name}\" has no servers",
-            "add `server host:port` lines under it",
+            "add `server host:port` lines under it, or a `discover` line",
         )
     Upstream(name: name, servers: servers, settings: st, at: pos(n))
 

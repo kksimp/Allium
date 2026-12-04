@@ -10,12 +10,21 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: 2 sites, 5 routes, 1 upstream`, or every problem in the file. |
 | `allium fmt [FILE...]` | Rewrites configuration files in the standard layout. `--check` changes nothing and prints the files that need it. |
 | `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
+| `allium reload [FILE]` | Asks the server running `FILE` to load it again, through its admin API (`POST /reload`). The new configuration is checked first; on a problem the server keeps the old one and the command prints why (exit 1). |
+| `allium stop [FILE]` | Asks the server running `FILE` to finish the requests in flight (up to `grace`) and stop, through its admin API (`POST /stop`). |
 | `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
+| `allium build --with DIR [-o FILE]` | Builds an Allium binary with extensions compiled in: each `--with` names an extension directory or git URL. See [extensions.md](extensions.md). |
+| `allium service systemd\|launchd [FILE]` | Prints a systemd unit or a launchd property list that runs this binary with `FILE` (`/etc/allium/allium.conf` by default). See [Running as a service](#running-as-a-service). |
 
 `FILE` is the configuration file, `allium.conf` in the current directory by
 default. `-c FILE` (or `--config FILE`) names it the way nginx's `-c` does; a
 file named directly wins over `-c`.
+
+`reload` and `stop` reach the server through the `admin` address in the
+file's global block, with its `token_file` when there is one, so they work
+the same on every platform. Without an admin API, send the process `SIGHUP`
+or `SIGTERM` instead.
 
 Options:
 
@@ -23,8 +32,40 @@ Options:
 - `fmt --check`: report the files that are not formatted (exit 5) instead of rewriting them.
 - `import -o FILE`: write the result to `FILE`; `import --all`: also list the
   directives left out because Allium needs no setting for them.
+- `service --bin PATH`: the binary the service runs, instead of this one.
+- `build -w DIR`, `build --with DIR`: an extension to compile in (repeat it for more);
+  `build -o FILE`: the binary to write (`allium` by default); `build --src DIR`:
+  the Allium source to build (found from this binary by default); `build --ail PATH`:
+  the AIL compiler (by default the one the source pins).
 - `-h`, `--help`: the commands, or one command's options (`allium check --help`).
 - `-V`, `--version`: the same as `allium version`.
+
+## Running as a service
+
+On Linux with systemd:
+
+```
+allium service systemd /etc/allium/allium.conf | sudo tee /etc/systemd/system/allium.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now allium
+```
+
+The unit checks the file before each start, runs `allium run`, reloads with
+`systemctl reload allium` (`SIGHUP`), and stops gracefully on `SIGTERM`.
+Allium starts as root so it can bind ports below 1024; name a `user` in the
+global block to give root up once the ports are open.
+
+On macOS with launchd:
+
+```
+allium service launchd /etc/allium/allium.conf | sudo tee /Library/LaunchDaemons/us.voltare.allium.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/us.voltare.allium.plist
+```
+
+launchd starts it at boot and again if it exits with an error; its messages
+go to `/var/log/allium.log`. `allium reload` and `allium stop` work as
+usual. A Windows service is not built yet (it needs
+[kksimp/ail#2258](https://github.com/kksimp/ail/issues/2258)).
 
 ## Errors
 

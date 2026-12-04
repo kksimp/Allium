@@ -1,0 +1,8 @@
+## The extensions compiled into this build (spec 3.11). A plain build has
+## none; `allium build --with DIR` writes this file again in a copy of
+## the source, with one `use` and one entry per extension.
+use ext
+
+## Every extension of this build.
+pub fn all() List[ext.Extension]
+    []

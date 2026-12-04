@@ -1,0 +1,147 @@
+## SCGI and uwsgi (spec 3.3): `scgi [match] -> TARGET` and
+## `uwsgi [match] -> TARGET` send requests to application servers such as
+## Gunicorn-style SCGI servers and uWSGI. They take the settings of a
+## `fastcgi` block (`root`, `split`, `index`, `param`) and send the same
+## CGI/1.1 variables; only the framing on the wire differs.
+##
+## Neither protocol keeps a connection for a second request: each request
+## gets its own connection, and the reply ends when the server closes it.
+## The reply is CGI headers (`Status:`), or, as uWSGI sends, a full HTTP/1.x
+## response head, whose framing is then followed.
+use config
+use http1
+use msg
+use route
+
+## The longest uwsgi packet header and variable (16-bit sizes).
+UWSGI_MAX := 65535
+
+## The SCGI request (SCGI 1.0, section 2): a netstring of NUL-terminated
+## names and values, `CONTENT_LENGTH` first and `SCGI 1` beside it, then the
+## body.
+pub fn scgi_request(params List[(str, str)], body bytes) bytes
+    mut h := List[u8]()
+    for kv in [("CONTENT_LENGTH", "{body.len()}"), ("SCGI", "1")]
+        h.push_bytes(kv.0.to_bytes())
+        h.push(0)
+        h.push_bytes(kv.1.to_bytes())
+        h.push(0)
+    for kv in params
+        if kv.0 == "CONTENT_LENGTH" or kv.0 == "SCGI"
+            continue
+        h.push_bytes(kv.0.to_bytes())
+        h.push(0)
+        h.push_bytes(kv.1.to_bytes())
+        h.push(0)
+    mut out := List[u8]()
+    out.push_bytes("{h.len()}:".to_bytes())
+    out.push_bytes(bytes.from_list(h))
+    out.push(44)
+    out.push_bytes(body)
+    bytes.from_list(out)
+
+## The uwsgi request (modifier 0, WSGI): a 4-byte header with the size of
+## the variables, the variables as 16-bit little-endian sized pairs, then
+## the body. Fails when the variables don't fit the 16-bit sizes.
+pub fn uwsgi_request(params List[(str, str)], body bytes) bytes ! str
+    mut v := List[u8]()
+    for kv in params
+        k := kv.0.to_bytes()
+        x := kv.1.to_bytes()
+        if k.len() > UWSGI_MAX or x.len() > UWSGI_MAX
+            return "the uwsgi variable {kv.0} is longer than {UWSGI_MAX} bytes"
+        u16_le(mut v, k.len())
+        v.push_bytes(k)
+        u16_le(mut v, x.len())
+        v.push_bytes(x)
+    if v.len() > UWSGI_MAX
+        return "the request's uwsgi variables are longer than {UWSGI_MAX} bytes"
+    mut out := List[u8]()
+    out.push(0)
+    u16_le(mut out, v.len())
+    out.push(0)
+    out.push_bytes(bytes.from_list(v))
+    out.push_bytes(body)
+    bytes.from_list(out)
+
+fn u16_le(mut out List[u8], n int)
+    out.push((n & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+
+## One attempt against backend `b` over SCGI or uwsgi (`h.name`).
+fn wire_attempt(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    params List[(str, str)],
+    proto str,
+) msg.Reply ! Failed
+    payload := if proto == "uwsgi"
+        uwsgi_request(params, req.body) else err
+            return failed(431, "{b.key}: {err}", false)
+    else
+        scgi_request(params, req.body)
+    conn := dial_backend(b, g.opts)?
+    begin(pool, b)
+    mut rd := http1.reader(conn)
+    rd.read_ms = dur_opt(g.opts, "read_timeout", READ_MS)
+    conn.set_timeout(rd.read_ms)
+    conn.write_bytes(payload) else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "write to {b.key}: {err}", true)
+    hb := rd.head_bytes(FCGI_HEAD_MAX, false) else err
+        end(pool, b)
+        conn.close()
+        return failed(
+            if err.message.contains("timed") then 504 else 502,
+            "read from {b.key}: {err}",
+            false,
+        )
+    head := hb else
+        end(pool, b)
+        conn.close()
+        return failed(502, "{b.key} closed the connection without a reply", true)
+    mut r := msg.Reply(status: 200)
+    mut mode := 2
+    mut left := 0
+    if head.starts_with(b"HTTP/")
+        rh := http1.parse_response(head, req.method) else err
+            end(pool, b)
+            conn.close()
+            return failed(502, "{b.key}: {err}", false)
+        r.status = rh.status
+        for hd in rh.headers
+            if not HOP.contains(hd.name) and hd.name != "content-length"
+                r.headers.push(hd)
+        match rh.framing
+            http1.Framing.NoBody => mode = 0
+            http1.Framing.Length(n) =>
+                mode = 0
+                left = n
+            http1.Framing.Chunked => mode = 1
+        if rh.until_close
+            mode = 2
+    else
+        r = cgi_reply(head)
+    r.handler = proto
+    r.upstream = b.target.text()
+    if mode == 0 and left == 0
+        r.length = 0
+        conn.close()
+        end(pool, b)
+        return r
+    r.length = if mode == 0 then left else -1
+    r.body = msg.Body.Stream(stream_of(pool, b, rd, mode, left, false, 0))
+    r
+
+@test fn frames_scgi()
+    got := scgi_request([("CONTENT_LENGTH", ""), ("REQUEST_METHOD", "POST")], b"hi")
+    assert_eq(got, b"44:CONTENT_LENGTH\x002\x00SCGI\x001\x00REQUEST_METHOD\x00POST\x00,hi")
+
+@test fn frames_uwsgi()
+    got := uwsgi_request([("A", "bc")], b"x") else b""
+    assert_eq(got, b"\x00\x07\x00\x00\x01\x00A\x02\x00bcx")
+    long := "v".repeat(UWSGI_MAX + 1)
+    assert_eq(uwsgi_request([("A", long)], b"") else b"refused", b"refused")

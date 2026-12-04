@@ -100,6 +100,32 @@ pub fn Cidr.contains(self, ip List[u8]) bool
     mask := (255 << (8 - left)) & 255
     (ip[i].to_int() & mask) == (self.addr[i].to_int() & mask)
 
+## The ranges `private` stands for: loopback, RFC 1918, carrier-grade NAT,
+## link-local and IPv6 unique local addresses.
+pub PRIVATE := [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "::1",
+    "fc00::/7",
+    "fe80::/10",
+]
+
+## The ranges a list of words names: CIDRs, addresses, `all` and `private`.
+pub fn ranges_of(words List[str]) List[Cidr]
+    mut out := List[Cidr]()
+    for w in words
+        if w == "private"
+            for p in PRIVATE
+                if c := parse_cidr(p)
+                    out.push(c)
+        elif c := parse_cidr(w)
+            out.push(c)
+    out
+
 ## Whether `ip` is inside any of `ranges`.
 pub fn in_any(ranges List[Cidr], ip List[u8]) bool
     ranges.any(|c| c.contains(ip))
@@ -113,6 +139,10 @@ pub fn in_any(ranges List[Cidr], ip List[u8]) bool
     assert(not one.contains(parse_ip("192.168.1.8")?))
     v6 := parse_cidr("2001:db8::/32")?
     assert(v6.contains(parse_ip("2001:db8:1::5")?))
+    p := ranges_of(["private"])
+    assert(in_any(p, parse_ip("172.20.0.9")?))
+    assert(in_any(p, parse_ip("::1")?))
+    assert(not in_any(p, parse_ip("8.8.8.8")?))
     assert(not v6.contains(parse_ip("2001:db9::1")?))
     lo := parse_cidr("::1")?
     assert(lo.contains(parse_ip("[::1]")?))

@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Content-Encoding: gzip
+Content-Type: text/html; charset=utf-8
+Etag: "dnbr33uis9j2-26ve-gzip"
+Last-Modified: Fri, 04 Dec 2026 06:56:07 GMT
+Server: Caddy
+Vary: Accept-Encoding
+Date: Fri, 04 Dec 2026 08:43:12 GMT
+Transfer-Encoding: chunked
+

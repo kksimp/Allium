@@ -1,0 +1,267 @@
+## Country rules from a local MaxMind DB file (spec 3.5, geo-blocking):
+## `geoip PATH` in the global block names a GeoLite2 or GeoIP2 Country (or
+## City) database, and `allow_countries` and `deny_countries` in a site,
+## route or chain answer `403` by the client's country. `{country}` gives
+## the ISO code to headers, routes and logs.
+##
+## The reader follows the MaxMind DB format 2.0: a binary search tree over
+## the address bits, then a data section of typed values. The file is read
+## into memory once, at start and on reload.
+use config
+use msg
+use route
+
+## The MaxMind DB metadata marker, searched for from the file's end.
+MMDB_MARKER := b"\xab\xcd\xefMaxMind.com"
+
+## An open database: the file's bytes and what its metadata says.
+pub struct GeoDb
+    pub path str = ""
+    data bytes = b""
+    nodes int = 0
+    record int = 0
+    v6 bool = false
+    tree_end int = 0
+    v4_start int = 0
+
+## No database: every lookup answers "".
+pub fn no_geoip() GeoDb
+    GeoDb()
+
+## Opens the database at `path`.
+pub fn open_geoip(path str) GeoDb ! str
+    data := fs.read_bytes(path) else err
+        return "geoip {path}: can't read it: {err.kind}"
+    geodb_of(data, path)
+
+## The database in `data` (the bytes of file `path`).
+pub fn geodb_of(data bytes, path str) GeoDb ! str
+    at := marker_at(data) else return "geoip {path}: not a MaxMind DB file (no metadata marker)"
+    meta := mmdb_value(data, at + MMDB_MARKER.len(), at + MMDB_MARKER.len()) else err
+        return "geoip {path}: bad metadata: {err}"
+    nodes := meta.int("node_count") else return "geoip {path}: the metadata has no node_count"
+    record := meta.int("record_size") else return "geoip {path}: the metadata has no record_size"
+    if record != 24 and record != 28 and record != 32
+        return "geoip {path}: record size {record} is not 24, 28 or 32"
+    mut db := GeoDb(
+        path: path,
+        data: data,
+        nodes: nodes,
+        record: record,
+        v6: (meta.int("ip_version") else 4) == 6,
+        tree_end: nodes * record / 4,
+    )
+    if db.tree_end + 16 > at
+        return "geoip {path}: the search tree runs past the data"
+    # IPv4 addresses live under ::/96 in an IPv6 tree.
+    mut node := 0
+    if db.v6
+        for _ in 0..96
+            if node >= nodes
+                break
+            node = record_of(db, node, 0)
+    db.v4_start = node
+    db
+
+fn marker_at(data bytes) int?
+    lo := (data.len() - 131072).max(0)
+    mut i := data.len() - MMDB_MARKER.len()
+    while i >= lo
+        if data[i] == 0xab and data[i..i + MMDB_MARKER.len()] == MMDB_MARKER
+            return i
+        i -= 1
+    none
+
+## Record `side` (0 left, 1 right) of tree node `node`.
+fn record_of(db GeoDb, node int, side int) int
+    d := db.data
+    match db.record
+        24 =>
+            at := node * 6 + side * 3
+            be(d, at, 3)
+        28 =>
+            at := node * 7
+            if side == 0
+                ((d[at + 3].to_int() >> 4) << 24) | be(d, at, 3)
+            else
+                ((d[at + 3].to_int() & 15) << 24) | be(d, at + 4, 3)
+        _ => be(d, node * 8 + side * 4, 4)
+
+fn be(d bytes, at int, n int) int
+    mut v := 0
+    for i in 0..n
+        v = (v << 8) | d[at + i].to_int()
+    v
+
+## The ISO country code of `ip`, or "" when the database doesn't know it.
+pub fn country_of(db GeoDb, ip str) str
+    if db.nodes == 0
+        return ""
+    addr := route.parse_ip(ip) else return ""
+    v4 := addr[0..12] == [0.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+    mut node := if v4 then db.v4_start else 0
+    first := if v4 then 96 else 0
+    if not v4 and not db.v6
+        return ""
+    for bit in first..128
+        if node >= db.nodes
+            break
+        b := (addr[bit / 8].to_int() >> (7 - bit % 8)) & 1
+        node = record_of(db, node, b)
+    if node <= db.nodes
+        return ""
+    off := db.tree_end + 16 + (node - db.nodes - 16)
+    v := mmdb_value(db.data, off, db.tree_end + 16) else return ""
+    for key in ["country", "registered_country"]
+        if c := v.get(key)
+            if code := c.str("iso_code")
+                return code
+    ""
+
+## The value at `at` of the data section starting at `base`, as JSON.
+fn mmdb_value(d bytes, at int, base int) Json ! str
+    got := decode_at(d, at, base, 0)?
+    got.0
+
+## Decodes one value; its JSON and the offset after it. `depth` stops
+## a malformed file from recursing without end.
+fn decode_at(d bytes, at0 int, base int, depth int)(Json, int) ! str
+    if depth > 32
+        return "the data nests too deep"
+    if at0 >= d.len()
+        return "a value runs past the end of the file"
+    mut at := at0
+    c := d[at].to_int()
+    at += 1
+    mut kind := c >> 5
+    if kind == 0
+        if at >= d.len()
+            return "a value runs past the end of the file"
+        kind = 7 + d[at].to_int()
+        at += 1
+    if kind == 1
+        # A pointer into the data section.
+        ss := (c >> 3) & 3
+        vvv := c & 7
+        need := ss + 1
+        if at + need > d.len()
+            return "a pointer runs past the end of the file"
+        p := match ss
+            0 => (vvv << 8) | d[at].to_int()
+            1 => ((vvv << 16) | be(d, at, 2)) + 2048
+            2 => ((vvv << 24) | be(d, at, 3)) + 526336
+            _ => be(d, at, 4)
+        got := decode_at(d, base + p, base, depth + 1)?
+        return (got.0, at + need)
+    mut size := c & 31
+    if kind != 14 and size >= 29
+        extra := size - 28
+        if at + extra > d.len()
+            return "a size runs past the end of the file"
+        size = match extra
+            1 => 29 + d[at].to_int()
+            2 => 285 + be(d, at, 2)
+            _ => 65821 + be(d, at, 3)
+        at += extra
+    if kind != 7 and kind != 11 and kind != 14 and at + size > d.len()
+        return "a value runs past the end of the file"
+    match kind
+        2 => (Json.Str(d[at..at + size].text()), at + size)
+        3 =>
+            if size != 8
+                return "a double is not 8 bytes"
+            (Json.Num(d[at..at + 8].f64_be(0)), at + 8)
+        4 => (Json.Str(d[at..at + size].hex()), at + size)
+        5 | 6 | 8 | 9 => (Json.Num(be(d, at, size.min(8)).to_float()), at + size)
+        10 => (Json.Str(d[at..at + size].hex()), at + size)
+        7 =>
+            mut o := Json.Obj([])
+            mut p := at
+            for _ in 0..size
+                k := decode_at(d, p, base, depth + 1)?
+                x := decode_at(d, k.1, base, depth + 1)?
+                key := k.0.as_str() else return "a map key is not a string"
+                o.set(key, x.0)
+                p = x.1
+            (o, p)
+        11 =>
+            mut items := List[Json]()
+            mut p := at
+            for _ in 0..size
+                x := decode_at(d, p, base, depth + 1)?
+                items.push(x.0)
+                p = x.1
+            (Json.Arr(items), p)
+        14 => (Json.Bool(size != 0), at)
+        15 =>
+            if size != 4
+                return "a float is not 4 bytes"
+            (Json.Num(d[at..at + 4].f32_be(0)), at + 4)
+        _ => return "unknown data type {kind}"
+
+## The `403` of `allow_countries` or `deny_countries` for `req`, whose
+## `country` was looked up when it arrived; none when it may in.
+pub fn country_refusal(s List[config.Setting], req msg.Request) msg.Reply?
+    deny := config.find(s, "deny_countries")
+    allow := config.find(s, "allow_countries")
+    if deny == none and allow == none
+        return none
+    cc := req.country
+    if d := deny
+        if d.texts("codes").map(|x| x.to_upper()).contains(cc)
+            return msg.error_page(403)
+    if a := allow
+        if not a.texts("codes").map(|x| x.to_upper()).contains(cc)
+            return msg.error_page(403)
+    none
+
+## tests/e2e/mkmmdb.py with 203.0.113.0/24=ZZ 198.51.100.0/24=YY
+## 2001:db8::/32=XX.
+pub TINY_MMDB := [
+    "0000010000a80000020000a800000300008b0000040000a80000050000a80000060000a80000070000a80000080000a8",
+    "0000090000a800000a0000a800000b0000a800000c0000a800000d0000a800000e0000a800000f0000a80000100000a8",
+    "0000110000a80000120000a80000130000a80000140000a80000150000a80000160000a80000170000a80000180000a8",
+    "0000190000a800001a0000a800001b0000a800001c0000a800001d0000a800001e0000a800001f0000a80000200000a8",
+    "0000210000a80000220000a80000230000a80000240000a80000250000a80000260000a80000270000a80000280000a8",
+    "0000290000a800002a0000a800002b0000a800002c0000a800002d0000a800002e0000a800002f0000a80000300000a8",
+    "0000310000a80000320000a80000330000a80000340000a80000350000a80000360000a80000370000a80000380000a8",
+    "0000390000a800003a0000a800003b0000a800003c0000a800003d0000a800003e0000a800003f0000a80000400000a8",
+    "0000410000a80000420000a80000430000a80000440000a80000450000a80000460000a80000470000a80000480000a8",
+    "0000490000a800004a0000a800004b0000a800004c0000a800004d0000a800004e0000a800004f0000a80000500000a8",
+    "0000510000a80000520000a80000530000a80000540000a80000550000a80000560000a80000570000a80000580000a8",
+    "0000590000a800005a0000a800005b0000a800005c0000a800005d0000a800005e0000a800005f0000a80000600000a8",
+    "0000a80000610000a80000620000630000a80000640000a80000780000650000660000a80000a80000670000a8000068",
+    "0000690000a800006a0000a800006b0000a800006c0000a800006d0000a800006e0000a800006f0000a80000700000a8",
+    "0000710000a80000a80000720000a80000730000a80000740000750000a80000760000a80000770000a80000a80000b8",
+    "0000a80000790000a800007a00007b0000a800007c0000a800007d0000a80000a800007e0000a800007f0000800000a8",
+    "0000810000a80000a80000820000a80000830000840000a80000a80000850000a80000860000870000a80000880000a8",
+    "0000a800008900008a0000a80000ce0000a800008c0000a800008d0000a800008e0000a800008f0000a80000900000a8",
+    "0000910000a80000920000a80000930000a80000940000a80000950000a80000960000a80000970000a80000a8000098",
+    "0000990000a800009a0000a800009b0000a800009c0000a80000a800009d0000a800009e00009f0000a80000a80000a0",
+    "0000a80000a10000a20000a80000a80000a30000a80000a40000a80000a50000a60000a80000a70000a80000e40000a8",
+    "00000000000000000000000000000000e147636f756e747279e14869736f5f636f6465425a5ae147636f756e747279e1",
+    "4869736f5f636f6465425959e147636f756e747279e14869736f5f636f6465425858abcdef4d61784d696e642e636f6d",
+    "e74a6e6f64655f636f756e74c1a84b7265636f72645f73697a65c1184a69705f76657273696f6ec1064d646174616261",
+    "73655f7479706553416c6c69756d2d546573742d436f756e7472795b62696e6172795f666f726d61745f6d616a6f725f",
+    "76657273696f6ec1025b62696e6172795f666f726d61745f6d696e6f725f76657273696f6ec0496c616e677561676573",
+    "010442656e",
+]
+
+@test fn looks_up_countries()
+    db := geodb_of(bytes.from_hex(TINY_MMDB.join("")) else b"", "tiny") else err
+        unreachable("{err}")
+    assert_eq(country_of(db, "203.0.113.77"), "ZZ")
+    assert_eq(country_of(db, "198.51.100.1"), "YY")
+    assert_eq(country_of(db, "2001:db8::5"), "XX")
+    assert_eq(country_of(db, "192.0.2.1"), "")
+    assert_eq(country_of(db, "not an ip"), "")
+    assert_eq(country_of(GeoDb(), "203.0.113.77"), "")
+
+@test fn refuses_broken_files()
+    assert_eq((geodb_of(b"nothing here", "x") else GeoDb(path: "bad")).path, "bad")
+    good := bytes.from_hex(TINY_MMDB.join("")) else b""
+    # Cut anywhere, the file is refused or reads as nothing; never a trap.
+    for n in [0, 10, 100, 600, 900, good.len() - 5]
+        cut := good[0..n]
+        db := geodb_of(cut, "x") else continue
+        _ := country_of(db, "203.0.113.77")

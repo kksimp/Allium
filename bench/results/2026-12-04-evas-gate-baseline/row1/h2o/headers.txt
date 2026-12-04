@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Connection: keep-alive
+Content-Length: 1024
+Server: h2o/2.3.0-DEV
+date: Fri, 04 Dec 2026 07:37:51 GMT
+content-type: application/octet-stream
+last-modified: Fri, 04 Dec 2026 06:56:06 GMT
+etag: "6b126406-400"
+accept-ranges: bytes
+

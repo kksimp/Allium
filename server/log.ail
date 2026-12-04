@@ -1,6 +1,10 @@
 ## Access logs (spec 3.7): common, combined and JSON formats or a template,
 ## per site or route, written by one task per file so requests never wait
 ## on the disk.
+##
+## A file rolls over when it reaches `roll SIZE` or is `every DURATION`
+## old: `access.log` becomes `access.log.1`, the older ones move up one, and
+## those past `keep` (5) are removed.
 use config
 use msg
 use route
@@ -14,6 +18,11 @@ pub struct Logs
 pub struct LogFile
     pub path str
     pub ch Channel[str]
+    ## Roll over at this size (bytes) or age (ms); 0 for never.
+    pub roll int = 0
+    pub every int = 0
+    ## Rolled files kept.
+    pub keep int = 5
 
 ## What one finished request is logged with.
 pub struct Entry
@@ -49,26 +58,108 @@ fn add_paths(ss List[config.Setting], mut out List[str])
             if p != "off" and p != "stdout" and p != "stderr" and not out.contains(p)
                 out.push(p)
 
-## Writes the lines sent to `ch` to `path` until the channel is closed,
-## flushing whenever no more lines are waiting.
-pub fn writer(path str, ch Channel[str])
+## The log files of a configuration, with their roll-over settings (the
+## first `log` line naming a file sets them).
+pub fn log_files(c config.Config) List[LogFile]
+    mut out := List[LogFile]()
+    mut all := List[config.Setting]()
+    collect_logs(c.global, mut all)
+    for site in c.sites
+        collect_logs(site.settings, mut all)
+        collect_route_logs(site.routes, mut all)
+    for p in paths_of(c)
+        mut f := LogFile(path: p, ch: Channel[str](4096))
+        if st := all.find(|x| x.text("to", "") == p)
+            f.roll = st.size("roll", 0)
+            f.every = st.duration("every", 0)
+            f.keep = st.int("keep", 5)
+        out.push(f)
+    out
+
+fn collect_logs(ss List[config.Setting], mut out List[config.Setting])
+    for s in ss
+        if s.name == "log"
+            out.push(s)
+
+fn collect_route_logs(rs List[config.Route], mut out List[config.Setting])
+    for r in rs
+        collect_logs(r.settings, mut out)
+        collect_route_logs(r.routes, mut out)
+
+## Writes the lines sent to `f.ch` to `f.path` until the channel is closed,
+## flushing whenever no more lines are waiting, and rolling the file over
+## as its settings say.
+pub fn writer(f LogFile)
+    path := f.path
+    ch := f.ch
     mut w := file.append(path) else err
         io.eprint("allium: can't open the access log {path}: {err}")
         for _ in ch
             continue
         return
+    mut size := log_size(path)
+    mut opened := time.now_ms()
     while true
         line := ch.recv() else break
+        if due(f, size, opened, time.now_ms())
+            w.close() else err
+                io.eprint("allium: can't close the access log {path}: {err}")
+            roll_files(path, f.keep)
+            w = file.append(path) else err
+                io.eprint("allium: can't open the access log {path}: {err}")
+                for _ in ch
+                    continue
+                return
+            size = 0
+            opened = time.now_ms()
         w.write_line(line) else err
             io.eprint("allium: can't write the access log {path}: {err}")
+        size += line.len() + 1
         while true
             more := ch.try_recv() else break
             w.write_line(more) else err
                 io.eprint("allium: can't write the access log {path}: {err}")
+            size += more.len() + 1
         w.flush() else err
             io.eprint("allium: can't write the access log {path}: {err}")
     w.close() else err
         io.eprint("allium: can't close the access log {path}: {err}")
+
+## Whether a file of `size` bytes opened at `opened` is due to roll over.
+fn due(f LogFile, size int, opened int, now int) bool
+    (f.roll > 0 and size >= f.roll) or (f.every > 0 and now - opened >= f.every)
+
+## Moves `path` to `path.1`, `path.1` to `path.2` and so on, removing what
+## would pass `keep`.
+fn roll_files(path str, keep int)
+    if keep < 1
+        quiet_remove(path)
+        return
+    quiet_remove("{path}.{keep}")
+    mut i := keep - 1
+    while i >= 1
+        quiet_rename("{path}.{i}", "{path}.{i + 1}")
+        i -= 1
+    fs.rename(path, "{path}.1") else err
+        io.eprint("allium: can't roll the access log {path} over: {err}")
+
+fn log_size(path str) int
+    m := fs.metadata(path) else return 0
+    m.size
+
+## Removes or renames a file that may not be there.
+fn quiet_remove(path str)
+    fs.remove(path) else return
+
+fn quiet_rename(from str, to str)
+    fs.rename(from, to) else return
+
+@test fn rolls_by_size_and_age()
+    f := LogFile(path: "x", ch: Channel[str](1), roll: 100, every: 1000)
+    assert(not due(f, 99, 0, 999))
+    assert(due(f, 100, 0, 1))
+    assert(due(f, 0, 0, 1000))
+    assert(not due(LogFile(path: "x", ch: Channel[str](1)), 1 << 40, 0, 1 << 40))
 
 ## Logs `e` as the `log` setting in force says (with the global one as the
 ## fallback).

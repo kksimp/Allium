@@ -64,7 +64,7 @@ fn begin_trace(mut req msg.Request, g List[config.Setting])
 
 ## The trace id, parent span id and flags of a `traceparent` value
 ## (version 00, W3C Trace Context), or an empty list when it is not one.
-fn parse_traceparent(v str) List[str]
+pub fn parse_traceparent(v str) List[str]
     parts := v.trim().split("-")
     if parts.len() < 4 or parts[0].len() != 2 or parts[0] == "ff"
         return []

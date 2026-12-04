@@ -80,6 +80,9 @@ fn key_of(st config.Setting, req msg.Request) str
         "host" => req.host
         "header" => req.header(st.text("name", "").to_lower()) else ""
         "key" => api_key(req) else req.remote_ip()
+        # The user `auth` let in (a basic user, an API key's name, a JWT's
+        # `sub`, forward auth's Remote-User); the IP for anyone else.
+        "user" => if req.user != "" then "user {req.user}" else req.remote_ip()
         _ => req.remote_ip()
 
 ## The API key a request carries, if any.

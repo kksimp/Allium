@@ -1,0 +1,1 @@
+skipped: no Allium config for static rows yet

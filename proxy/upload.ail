@@ -1,0 +1,58 @@
+## Sending a streamed request body to an HTTP/1.1 backend
+## (`stream_requests on`, spec 3.1): each piece is written as it arrives
+## from the client, as is for a `Content-Length` body and in chunks for a
+## chunked one, so a large upload never sits whole in memory.
+use msg
+
+## Writes the body `up` to `conn`, after the request head. A failure of
+## the client's side (a body over `max_body`, a closed connection) is the
+## client's status; a failure to write is 502. Neither can be retried, as
+## the body has been read.
+fn send_upload(conn net.Conn, up msg.Upload) ! Failed
+    next := up.src.next
+    done := up.src.done
+    while true
+        p := next() else err
+            done(false)
+            status := if err.contains("over the limit") then 413 else 400
+            return failed(status, "the request body: {err}", false)
+        if p.len() == 0
+            break
+        mut out := p
+        if up.length < 0
+            out = "{p.len().to_hex()}\r\n".to_bytes().concat(p).concat(b"\r\n")
+        conn.write_bytes(out) else err
+            done(false)
+            return failed(502, "writing the request body: {err}", false)
+    if up.length < 0
+        conn.write_bytes(b"0\r\n\r\n") else err
+            done(false)
+            return failed(502, "writing the request body: {err}", false)
+    done(true)
+
+## Whether `req` has a streamed body, which can be read once only.
+fn has_upload(req msg.Request) bool
+    if _ := req.upload
+        return true
+    false
+
+## `req` with a streamed body read into `body`, for backends that take the
+## body whole.
+fn whole_body(req msg.Request) msg.Request ! Failed
+    up := req.upload else return req
+    next := up.src.next
+    done := up.src.done
+    mut parts := List[u8]()
+    while true
+        p := next() else err
+            done(false)
+            status := if err.contains("over the limit") then 413 else 400
+            return failed(status, "the request body: {err}", false)
+        if p.len() == 0
+            break
+        parts.push_bytes(p)
+    done(true)
+    mut out := req
+    out.body = bytes.from_list(parts)
+    out.upload = none
+    out

@@ -62,6 +62,12 @@ pub struct Stat
     pub load int = 0
     pub load_at int = 0
     pub active_at int = 0
+    ## When the backend came back up (Unix ms; 0 if never down), for
+    ## `slow_start`.
+    pub up_since int = 0
+    ## The moving average of its time to a reply head, in microseconds
+    ## (0 before its first answer), for `least-time`.
+    pub time_us int = 0
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -72,6 +78,14 @@ pub struct Pool
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
     pub stop Atomic[bool]
+    ## Copies of requests for `mirror` targets (proxy/mirror.ail).
+    pub mirror Channel[MirrorJob]
+    ## Recent requests of the groups with `breaker` or `retry_budget`
+    ## (proxy/breaker.ail).
+    pub groups Mutex[Map[str, GroupStat]]
+    ## Backends found by upstreams' `discover` lines (proxy/discover.ail),
+    ## by `UPSTREAM|KIND|NAME`.
+    pub found Mutex[Map[str, List[config.Server]]]
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -89,7 +103,15 @@ pub fn new_pool(plan route.Plan) Pool
     mut ups := Map[str, config.Upstream]()
     for u in plan.upstreams
         ups[u.name] = u
-    Pool(idle: new_idle(), stats: Mutex(Map[str, Stat]()), upstreams: ups, stop: Atomic(false))
+    Pool(
+        idle: new_idle(),
+        stats: Mutex(Map[str, Stat]()),
+        upstreams: ups,
+        stop: Atomic(false),
+        mirror: new_mirror(),
+        groups: Mutex(Map[str, GroupStat]()),
+        found: Mutex(Map[str, List[config.Server]]()),
+    )
 
 ## The backends and options a proxy setting names.
 pub struct Group
@@ -118,6 +140,14 @@ pub struct Group
                                 max_fails: sv.max_fails,
                                 key: "{u.name}|{sv.target.text()}",
                             ))
+                    if _ := config.find(u.settings, "discover")
+                        for sv in discovered(pool, u)
+                            backends.push(Backend(
+                                target: sv.target,
+                                weight: sv.weight,
+                                backup: sv.backup,
+                                key: "{u.name}|{sv.target.text()}",
+                            ))
                     opts = route.merge(u.settings, opts)
                 else
                     backends.push(Backend(target: t, key: t.text()))
@@ -140,22 +170,46 @@ pub fn forward(
 ) msg.Reply
     g := group_of(pool, h)
     if g.backends.len() == 0
-        return msg.error_page(502)
+        return proxy_error(req, 502)
+    left := circuit_open(pool, g)
+    if left > 0
+        mut r := proxy_error(req, 503)
+        r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
+        return r
+    mirror_out(pool, g.opts, req)
+    # HTTP/2 and extension backends take a streamed body whole: read it once, here, so
+    # any backend of the group may be tried with it.
+    mut sent := req
+    if has_upload(req)
+        and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc" or is_ext_scheme(x.target))
+        sent = whole_body(req) else err
+            return proxy_error(req, err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
     for attempt in 0..retries + 1
-        b := choose(pool, g, req, tried) else break
+        if attempt > 0 and not retry_allowed(pool, g)
+            break
+        b := choose(pool, g, sent, tried) else break
         tried.push(b.key)
-        r := attempt_one(pool, g, b, req, s, v) else err
+        began := time.mono_ns()
+        r := attempt_one(pool, g, b, sent, s, v) else err
+            # A streamed body the client broke off, or sent over the limit,
+            # is the client's failure, not the backend's.
+            if err.status < 500
+                last = err.status
+                break
             note_failure(pool, g, b)
             last = if err.status == 504 then 504 else 502
             if not err.retry
                 break
             continue
         note_success(pool, b)
-        return r
-    msg.error_page(last)
+        note_time(pool, b, (time.mono_ns() - began) / 1000)
+        note_outcome(pool, g, r.status >= 500)
+        return sticky_reply(g.opts, b, sent, r)
+    note_outcome(pool, g, true)
+    proxy_error(req, last)
 
 ## Why a backend attempt failed, and whether another backend may be tried
 ## (only when nothing of the request reached this one).
@@ -176,10 +230,14 @@ fn attempt_one(
     s List[config.Setting],
     v route.Vars,
 ) msg.Reply ! Failed
+    if b.target.scheme == "h2c" or b.target.scheme == "grpc"
+        return h2_attempt(pool, g, b, req, v)
+    if is_ext_scheme(b.target)
+        return ext_attempt(pool, g, b, req)
     # With `proxy_protocol on` every connection starts with the client's
     # addresses (PROXY protocol v1), so it serves that client only.
-    pp := bool_opt(g.opts, "proxy_protocol", false)
-    conn := if pp then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
+    pp := pp_version(g.opts)
+    conn := if pp > 0 then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
     # A model may think for minutes before its reply head: on a route with
@@ -196,16 +254,22 @@ fn attempt_one(
         up_headers(req, g, b, v),
     )
     mut out := if req.body.len() > 0 then head + req.body else head
-    if pp
-        out = proxy_header(req).to_bytes() + out
+    if pp > 0
+        out = pp_bytes(req, pp) + out
     conn.write_bytes(out) else err
         end(pool, b)
         conn.close()
-        return failed(502, "write to {b.key}: {err}", true)
+        return failed(502, "write to {b.key}: {err}", not has_upload(req))
+    if up := req.upload
+        send_upload(conn, up) else err
+            end(pool, b)
+            conn.close()
+            return failed(err.status, "{b.key}: {err.message}", false)
     rh := reply_head(mut rd, req, b) else err
         end(pool, b)
         conn.close()
-        return err
+        # A streamed body has been read, so it can't go to another backend.
+        return failed(err.status, err.message, err.retry and not has_upload(req))
     if rh.status == 101
         return tunnel_of(pool, g, b, conn, mut rd, rh, v)
     rd.read_ms = gap
@@ -223,7 +287,7 @@ fn attempt_one(
             continue
         r.headers.push(hd)
     edit_headers(mut r.headers, g.opts, "header_down", v)
-    reuse := rh.keep_alive and not pp
+    reuse := rh.keep_alive and pp == 0
     match rh.framing
         http1.Framing.NoBody =>
             r.length = 0
@@ -304,7 +368,7 @@ pub fn load_number(v str) int?
         return 0
     (x * 1000.0).to_int()
 
-## The PROXY protocol v1 line for `req`'s connection: the client's
+## The PROXY protocol v1 line for `req`'s connection (v2 is in ppv2.ail): the client's
 ## address and Allium's, as HAProxy's spec (section 2.1) writes them.
 pub fn proxy_header(req msg.Request) str
     src := split_addr(req.peer)
@@ -428,20 +492,51 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
             or h.name == "x-forwarded-proto"
             or h.name == "x-forwarded-host"
             or h.name == "content-length"
+            or h.name == "forwarded"
             continue
         out.push(h)
     prior := req.header_all("x-forwarded-for").join(", ")
-    xff := if prior == "" then req.remote_ip() else "{prior}, {req.remote_ip()}"
+    # The address this connection came from: the trusted proxy's, when the
+    # client's came from its header (server/realip.ail).
+    hop := if req.direct != "" then msg.ip_of(req.direct) else req.remote_ip()
+    xff := if prior == "" then hop else "{prior}, {hop}"
     out.push(msg.Header(name: "x-forwarded-for", value: xff))
     out.push(msg.Header(name: "x-forwarded-proto", value: req.scheme()))
     if req.host != ""
         out.push(msg.Header(name: "x-forwarded-host", value: host_header(req)))
-    if req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
+    prior_fwd := req.header_all("forwarded").join(", ")
+    if bool_opt(g.opts, "forwarded", false)
+        hop_fwd := forwarded_element(
+            hop,
+            req.scheme(),
+            if req.host != "" then host_header(req) else "",
+        )
+        fwd := if prior_fwd == "" then hop_fwd else "{prior_fwd}, {hop_fwd}"
+        out.push(msg.Header(name: "forwarded", value: fwd))
+    elif prior_fwd != ""
+        out.push(msg.Header(name: "forwarded", value: prior_fwd))
+    if up := req.upload
+        if up.length >= 0
+            out.push(msg.Header(name: "content-length", value: "{up.length}"))
+        else
+            out.push(msg.Header(name: "transfer-encoding", value: "chunked"))
+    elif req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
         out.push(msg.Header(name: "content-length", value: "{req.body.len()}"))
     if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
         out.push(msg.Header(name: "connection", value: "upgrade"))
         out.push(msg.Header(name: "upgrade", value: "websocket"))
     edit_headers(mut out, g.opts, "header_up", v)
+    out
+
+## One `Forwarded` element (RFC 7239 4): `for`, `proto` and `host`. An
+## IPv6 address is bracketed and quoted (section 6); a host with a port is
+## quoted, since `:` is not a token character.
+pub fn forwarded_element(ip str, proto str, host str) str
+    who := if ip.contains(":") then "\"[{ip}]\"" else ip
+    mut out := "for={who};proto={proto}"
+    if host != ""
+        clean := host.replace("\\", "").replace("\"", "")
+        out = "{out};host=\"{clean}\""
     out
 
 ## The client's Host header as sent (with its port), or the parsed host.
@@ -622,6 +717,7 @@ fn note_failure(pool Pool, g Group, b Backend)
         s.fails += 1
         if after > 0 and s.fails >= after
             s.down_until = now + timeout
+            s.up_since = now + timeout
         m[b.key] = s
 
 fn note_success(pool Pool, b Backend)
@@ -644,6 +740,13 @@ pub fn dur_opt(opts List[config.Setting], name str, fallback int) int
 pub fn bool_opt(opts List[config.Setting], name str, fallback bool) bool
     st := config.find(opts, name) else return fallback
     st.on("bool", fallback)
+
+@test fn forwarded_elements()
+    assert_eq(
+        forwarded_element("192.0.2.43", "https", "ex.com"),
+        "for=192.0.2.43;proto=https;host=\"ex.com\"",
+    )
+    assert_eq(forwarded_element("2001:db8::1", "http", ""), "for=\"[2001:db8::1]\";proto=http")
 
 @test fn proxy_protocol_lines()
     mut r := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")

@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Server: nginx/1.30.8
+Date: Fri, 04 Dec 2026 08:52:09 GMT
+Content-Type: text/plain
+Content-Length: 1024
+Connection: keep-alive
+Last-Modified: Fri, 04 Dec 2026 06:56:06 GMT
+ETag: "6b126406-400"
+Accept-Ranges: bytes
+

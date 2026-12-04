@@ -45,7 +45,7 @@ pub CONTEXTS := {
     "X": "a tls block",
     "F": "a files block",
     "K": "a cache block",
-    "A": "a fastcgi block",
+    "A": "a fastcgi, scgi or uwsgi block",
     "O": "a cors block",
     "W": "a crawlers block",
     "M": "an mcp block",
@@ -54,7 +54,7 @@ pub CONTEXTS := {
 
 ## The settings that answer a request themselves. A site or route has at
 ## most one; the others pass the request on.
-pub HANDLERS := {"proxy", "files", "fastcgi", "respond", "mcp"}
+pub HANDLERS := {"proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "mcp"}
 
 ## Every setting.
 pub SPECS := all_specs()
@@ -72,6 +72,9 @@ fn all_specs() List[Spec]
     [
         # The global block.
         s("admin", "G", ["at:addr|off [token_file path]"], "Where the admin API listens (off by default); a public address needs a bearer token file."),
+        s("geoip", "G", ["path"], "A MaxMind DB country (or city) database, for allow_countries, deny_countries and \{country}."),
+        s("trusted_proxies", "G", ["from:cidr..."], "Believe these proxies (load balancers, CDNs) about the client's address."),
+        s("client_ip_header", "G", ["name:any"], "The header trusted proxies name the client in: X-Forwarded-For by default, or Forwarded (RFC 7239)."),
         s("bind", "G", ["host:any"], "The local address every port listens on; all IPv4 addresses (0.0.0.0) by default."),
         s("email", "GX", ["str"], "The contact address for ACME certificate accounts."),
         s("acme_ca", "GX", ["url"], "The ACME directory URL; Let's Encrypt by default."),
@@ -81,8 +84,8 @@ fn all_specs() List[Spec]
         s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
         s("metrics", "G", ["at:addr|off"], "Where the Prometheus metrics endpoint listens."),
         s("tracing", "G", ["url [sample float]"], "Send OpenTelemetry traces to this OTLP/HTTP endpoint."),
-        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any]"], "A dynamic configuration source."),
-        s("max_connections", "GT", ["int"], "The most client connections open at once."),
+        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [key str] [every duration]", "kind:plugin name:word [endpoint:any] [every duration]"], "A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider."),
+        s("max_connections", "GT", ["int [per_ip int]"], "The most client connections open at once, in all and (global only) from one address."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
         s("grace", "G", ["duration"], "How long a reload or shutdown waits for requests in flight."),
@@ -92,7 +95,7 @@ fn all_specs() List[Spec]
         s("idle_timeout", "GST", ["duration"], "How long an idle keep-alive connection stays open."),
         s("header_timeout", "GS", ["duration"], "How long a client may take to send its request headers."),
         s("max_body", "GSR", ["size"], "The largest request body accepted (413 above it)."),
-        s("log", "GSR", ["to:off|path [format common|combined|json] [template str]"], "Where access logs go, and their format."),
+        s("log", "GSR", ["to:off|path [format common|combined|json] [template str] [roll size] [every duration] [keep int]"], "Where access logs go, their format, and when the file rolls over."),
         # Sites.
         blk("tls", "ST", "X", ["mode:off|on|internal", "cert:path key:path", "[]"], "HTTPS: off, automatic (on), a local CA (internal), or a certificate and key."),
         s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),
@@ -105,43 +108,67 @@ fn all_specs() List[Spec]
         s("try", "SR", ["paths:any..."], "Try these paths in order and serve the first that exists; =404 ends with a status."),
         blk("proxy", "SRT", "P", ["[match] -> to:target..."], "Send requests to these backends."),
         blk("fastcgi", "SR", "A", ["[match] -> to:target"], "Send requests to a FastCGI server such as PHP-FPM."),
+        blk("scgi", "SR", "A", ["[match] -> to:target"], "Send requests to an SCGI server."),
+        blk("uwsgi", "SR", "A", ["[match] -> to:target"], "Send requests to a uwsgi server such as uWSGI."),
         blk("mcp", "SR", "M", ["[match] -> to:target..."], "Gateway to Model Context Protocol servers."),
         s("respond", "SR", ["status [body:str]"], "Answer with this status and body."),
         many("redirect", "SRC", ["[from:any] -> to:any [status]"], "Redirect (from a host or path) to a URL; 301 by default."),
+        s("maintenance", "SRC", ["bool [retry duration]"], "Answer 503 instead of running the handler, with Retry-After when retry is set."),
+        many("replace", "SRC", ["from:any to:any"], "Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML)."),
         many("rewrite", "SRC", ["match -> to:any"], "Change the request path before routing goes on."),
-        many("errors", "SR", ["status:status... -> page:any"], "Serve this page for these error statuses."),
+        many("errors", "SR", ["status:status... -> page:any [template]"], "Serve this page for these error statuses; `template` fills in its placeholders."),
         blk("cache", "SR", "K", ["[bool]"], "Cache responses in memory (and on disk)."),
         s("expires", "SRC", ["max_age:duration|off"], "Set Cache-Control max-age (and Expires) on responses."),
         # Middleware.
         many("header", "SRC", ["name:any [value:any]"], "Set a response header, or remove it with -Name."),
-        many("limit", "SRC", ["rate per by:ip|key|host [burst int] [nodelay]", "rate per by:header name:any [burst int] [nodelay]"], "Rate-limit requests per client IP, API key, host or header value."),
+        many("limit", "SRC", ["rate per by:ip|key|host|user [burst int] [nodelay]", "rate per by:header name:any [burst int] [nodelay]"], "Rate-limit requests per client IP, API key, host, signed-in user or header value."),
         many("tokens", "SRC", ["rate per by:key|ip", "rate per by:header name:any"], "Limit LLM tokens per API key, counted from responses."),
-        s("auth", "SRC", ["kind:basic|keys file:path [realm str] [header str]", "kind:jwt key:path [issuer str]", "kind:forward url"], "Require authentication: basic users, API keys, JWT, or a forward-auth service."),
+        s("auth", "SRC", ["kind:basic|keys file:path [realm str] [header str]", "kind:jwt key:path [issuer str]", "kind:forward url", "kind:oidc issuer:url client client:any secret secret:path [scope str] [claim str] [session duration] [callback str] [logout str]"], "Require authentication: basic users, API keys, JWT, a forward-auth service, or an OpenID Connect login."),
+        s("allow_countries", "SRC", ["codes:word..."], "Allow only clients from these countries (ISO codes, by geoip); others get 403."),
+        s("deny_countries", "SRC", ["codes:word..."], "Refuse clients from these countries (ISO codes, by geoip) with 403."),
         many("allow", "SRCT", ["from:cidr..."], "Allow these client addresses; once any allow is set, others get 403."),
         many("deny", "SRCT", ["from:cidr..."], "Refuse these client addresses with 403."),
         blk("compress", "SRC", "Z", ["algorithms:off|gzip|br|zstd..."], "Compress responses with the first algorithm the client accepts."),
         blk("cors", "SRC", "O", ["origins:off|any..."], "Answer CORS requests from these origins (* for any)."),
         blk("crawlers", "SRC", "W", ["default:allow|block|pay"], "What AI crawlers get: allowed, blocked, or HTTP 402."),
+        many("plugin", "SRC", ["name:word", "name:word args:any..."], "Run middleware NAME from an extension compiled in with allium build --with, with these arguments."),
         many("use", "SRC", ["chains:name..."], "Apply these middleware chains."),
         # Proxy blocks (and upstreams, which share them).
-        s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
-        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend."),
+        s("balance", "PUM", ["policy:round-robin|least-conn|least-time|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
+        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status] [service str]"], "Active health checks: request this path on each backend, with tcp only connect, or with grpc ask the gRPC health service."),
+        many("mirror", "P", ["-> to:target [percent int]"], "Also send a copy of each request (or this percent of them) to this backend; its reply is ignored."),
+        s("breaker", "PUA", ["percent:int [window duration] [min int] [open duration]"], "Answer 503 for a while, without asking a backend, once this percent of recent requests failed."),
+        s("retry_budget", "PUA", ["percent:int [min int]"], "Let retries add at most this percent to recent requests, plus min a second."),
+        s("slow_start", "PU", ["duration"], "Ramp a backend that comes back up from almost no requests to its full weight over this time."),
+        Spec(
+            name: "sni",
+            where: "T",
+            many: true,
+            block: "P",
+            forms: ["hosts:any... -> to:target..."],
+            doc: "Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted.",
+        ),
+        s("sticky", "PU", ["kind:cookie name:any [ttl duration]"], "Send each client back to the backend that answered it first, by a cookie."),
         s("retries", "PUM", ["int"], "How many other backends to try when one fails."),
         s("connect_timeout", "PUM", ["duration"], "How long to wait for a backend connection."),
         s("generation_timeout", "PM", ["duration"], "How long an LLM response may stream, separate from read_timeout."),
         s("stream", "PM", ["bool"], "Pass the response through unbuffered (Server-Sent Events, token streams)."),
+        s("stream_requests", "PU", ["bool"], "Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients)."),
         s("websocket", "PU", ["bool"], "Whether WebSocket upgrades are proxied (on by default)."),
         many("header_up", "PUM", ["name:any [value:any]"], "Set a header on requests to the backend, or remove it with -Name."),
         many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
         s("keepalive", "PUM", ["int"], "Idle connections kept open to each backend."),
         s("tls_verify", "PU", ["bool"], "Whether backend certificates are verified (on by default)."),
         s("pass_host", "PUM", ["bool"], "Send the client's Host header to the backend (on by default)."),
+        s("forwarded", "PUM", ["bool"], "Also send the standard Forwarded header (RFC 7239) to the backend (off by default)."),
         s("fail_after", "PUM", ["int"], "Mark a backend down after this many failed requests in a row."),
         s("fail_timeout", "PUM", ["duration"], "How long a failed backend stays marked down."),
         s("strip_prefix", "PM", ["path:any"], "Remove this prefix from the path before proxying."),
         s("add_prefix", "PM", ["path:any"], "Add this prefix to the path before proxying."),
         s("load_header", "PU", ["name:any"], "The backend response header that reports its queue depth or load."),
-        s("proxy_protocol", "TPU", ["bool"], "Read (stream) or send (proxy) the PROXY protocol header."),
+        s("protocol", "T", ["proto:tcp|udp"], "Whether the stream relays TCP connections (the default) or UDP datagrams."),
+        s("proxy_protocol", "TPU", ["bool", "version:v1|v2"], "Read (stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header."),
+        many("discover", "U", ["kind:srv name:any [scheme word] [every duration] [resolver any]", "kind:dns name:any port:int [scheme word] [every duration] [resolver any]"], "Find backends in DNS: SRV records, or the A and AAAA records of a name on a port, looked up again every 30s (or every)."),
         many("server", "U", ["target [weight int] [max_fails int] [backup] [down]"], "One backend of the upstream."),
         # tls blocks.
         s("cert", "X", ["path"], "The certificate chain file (PEM)."),
@@ -178,12 +205,13 @@ fn all_specs() List[Spec]
         s("semantic", "K", ["mode:exact|similar"], "Cache LLM responses by normalised request (exact) or by similarity."),
         s("embeddings", "K", ["url [model any]"], "The embeddings endpoint used by semantic similar, and the model it is asked for."),
         s("threshold", "K", ["float"], "How similar two requests must be (0 to 1) for semantic similar."),
-        s("methods", "KO", ["names:word..."], "The methods cached (cache) or allowed (cors)."),
+        s("methods", "SRCKO", ["names:word..."], "The methods allowed (others get 405), cached (cache) or allowed across origins (cors)."),
         # fastcgi blocks.
-        many("param", "A", ["name:any value:any"], "Set a FastCGI parameter."),
+        many("param", "A", ["name:any value:any"], "Set a CGI variable sent to the server."),
         s("split", "A", ["suffix:any"], "Split PATH_INFO after this suffix, such as .php."),
         # cors blocks.
         s("headers", "O", ["names:any..."], "The request headers allowed."),
+        s("expose", "O", ["names:any..."], "The response headers a page may read (Access-Control-Expose-Headers)."),
         s("credentials", "O", ["bool"], "Allow credentials."),
         s("max_age", "O", ["duration"], "How long browsers may cache the preflight answer."),
         # crawlers blocks.
@@ -450,7 +478,7 @@ pub fn fit_spec(sp Spec, toks List[Token], end_col int) Fit
     best
 
 ## The forms of a setting as shown in a hint and in docs/config.md:
-## `limit RATE per ip|key|host [burst NUMBER] [nodelay]`, one per form.
+## `limit RATE per ip|key|host|user [burst NUMBER] [nodelay]`, one per form.
 pub fn usage(sp Spec) str
     [human(sp.name, f) for f in sp.forms].join("  or  ")
 
@@ -551,7 +579,7 @@ pub fn settings_markdown() str
         "X": "tls blocks",
         "F": "files blocks",
         "K": "cache blocks",
-        "A": "fastcgi blocks",
+        "A": "fastcgi, scgi and uwsgi blocks",
         "O": "cors blocks",
         "Z": "compress blocks",
         "W": "crawlers blocks",

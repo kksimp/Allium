@@ -74,7 +74,7 @@ CONF
 # Pebble's own HTTPS certificate comes from its test CA; loopback skips any proxy.
 export SSL_CERT_FILE="$peb/src/test/certs/pebble.minica.pem" NO_PROXY='*' no_proxy='*'
 unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy
-.build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
+.build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
 for _ in $(seq 300); do grep -q "serving port $https" "$work/allium.err" && break; sleep 0.2; done
 for _ in $(seq 300); do grep -q "certificate for alpn.example.test obtained" "$work/allium.err" && break; sleep 0.2; done
 
@@ -95,6 +95,18 @@ expect "updates signed and applied" "$(grep -c "^update _acme-challenge.example.
 expect "record removed" "$(tail -n 1 "$work/dns.log")" "update _acme-challenge.example.test. []"
 expect "tls-alpn-01" "$(curl -s --noproxy '*' --max-time 10 --cacert "$work/root.pem" --resolve "alpn.example.test:5001:127.0.0.1" https://alpn.example.test:5001/)" "alpn alpn.example.test"
 expect "nothing refused" "$(grep -c refused "$work/dns.log")" "0"
+
+# A name added by a reload gets its certificate without a restart.
+cat >> "$work/allium.conf" <<CONF
+
+alpn2.example.test:5001
+    tls
+        challenge tls-alpn-01
+    respond 200 "added {host}"
+CONF
+kill -HUP "$apid"
+for _ in $(seq 300); do grep -q "alpn2.example.test obtained" "$work/allium.err" && break; sleep 0.2; done
+expect "name added by a reload" "$(curl -s --noproxy '*' --max-time 10 --cacert "$work/root.pem" --resolve "alpn2.example.test:5001:127.0.0.1" https://alpn2.example.test:5001/)" "added alpn2.example.test"
 
 echo "acme: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

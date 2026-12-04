@@ -27,8 +27,16 @@ pub struct Request
     pub host str = ""
     ## The request body, read in full (bounded by `max_body`).
     pub body bytes = b""
+    ## On a route with `stream_requests on`, the body as it arrives instead
+    ## (and `body` is empty): read by the proxy while it sends.
+    pub upload Upload? = none
     ## The client's address and port, `ip:port`.
     pub peer str = ""
+    ## The client's country (ISO code) from the `geoip` database, or "".
+    pub country str = ""
+    ## The connection's own address when `peer` came from a trusted proxy's
+    ## forwarding header (server/realip.ail), else "".
+    pub direct str = ""
     ## Allium's own address on the connection, `ip:port`.
     pub local str = ""
     ## Whether the connection is TLS.
@@ -136,6 +144,12 @@ pub struct Source
     pub next fn() bytes ! str
     pub done fn(bool)
 
+## A request body read while it is sent on (`stream_requests on`).
+pub struct Upload
+    pub src Source
+    ## The body's length, or -1 when the client sent it chunked.
+    pub length int
+
 ## A connection taken over by a `101 Switching Protocols` reply: once the
 ## reply is sent, bytes go both ways between the client and `conn`
 ## unchanged. `early` is what the backend sent after its reply head, and
@@ -146,6 +160,10 @@ pub struct Tunnel
     ## Idle limit: the tunnel closes after this long with no byte either way.
     pub idle_ms int
     pub done fn()
+
+## Trailers that are known only once a body has been read.
+pub struct Trailers
+    pub cell Mutex[List[Header]]
 
 ## A reply: what a handler returns and a protocol writer sends.
 pub struct Reply
@@ -167,6 +185,9 @@ pub struct Reply
     pub notes List[Mutex[List[Header]]] = []
     ## The user `auth` let in, for logs.
     pub user str = ""
+    ## Trailers to send after the body (to HTTP/2 clients), which the
+    ## body's source fills in when it ends: an HTTP/2 backend's, for gRPC.
+    pub trailers Trailers? = none
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

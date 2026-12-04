@@ -62,4 +62,5 @@ fn get(path str, query str) msg.Request
     assert_eq((b.path, b.query), ("/user", "id=42"))
     c := rewrite(s, get("/x", "")) else get("", "")
     assert_eq(c.path, "/y")
-    assert(rewrite(s, get("/other", "")) == none)
+    d := rewrite(s, get("/other", "")) else get("/none", "")
+    assert_eq(d.path, "/none")

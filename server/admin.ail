@@ -27,7 +27,8 @@ use route
 use version
 use std.net.acme as stdacme
 
-## How many applied configurations are kept for rollback.
+## How many applied configurations are kept for rollback, unless
+## `history` says.
 HISTORY := 10
 
 ## The largest request body the admin API reads.
@@ -55,7 +56,7 @@ fn remember(sh Shared, source str, text str, c config.Config) int
             text: text,
             json: c.to_json().to_text(),
         ))
-        while h.len() > HISTORY
+        while h.len() > sh.keep.load()
             _ := h.remove_at(0)
     id
 
@@ -101,6 +102,43 @@ fn open_admin(c config.Config) List[AdminListen] ! str
         return "admin: can't listen on {a.at}: {err}"
     [AdminListen(l: l, a: a)]
 
+## `allium reload` and `allium stop`: asks the server running the
+## configuration at `path` to reload it or to stop, through its admin API
+## (`POST /reload`, `POST /stop`). Returns the exit code: 0 when it was
+## done, 1 when it was refused or no server answered.
+pub fn ask_running(path str, what str) int
+    c := config.load(path) else err
+        io.eprint("{err}")
+        return 1
+    mut a := admin_of(c) else
+        io.eprint("allium {what}: {path} has no admin API; add `admin 127.0.0.1:2019` to its global block, or send the process {if what == "stop" then "SIGTERM" else "SIGHUP"}")
+        return 1
+    mut o := net.options()
+    o.timeout_ms = 30000
+    if a.token_file != ""
+        t := fs.read_text(a.token_file) else err
+            io.eprint("allium {what}: can't read the token file {a.token_file}: {err.kind}")
+            return 1
+        o.headers["authorization"] = "Bearer {t.trim()}"
+    url := "http://{a.at}/{what}"
+    got := net.request("POST", url, o) else err
+        io.eprint("allium {what}: no server answered at {a.at}: {err}")
+        return 1
+    if got.status >= 300
+        mut msgs := List[str]()
+        doc := parse_json(got.body) else Json.Null
+        errs := doc.arr("errors") else List[Json]()
+        for e in errs
+            if t := e.as_str()
+                msgs.push(t)
+        if msgs.len() == 0
+            msgs.push("the server answered {got.status}")
+        for m in msgs
+            io.eprint("allium {what}: {m}")
+        return 1
+    print(if what == "stop" then "allium: stopping" else "allium: reloaded {path}")
+    0
+
 ## Answers admin requests until the listener closes.
 fn admin_loop(al AdminListen, path str, started route.Plan, sh Shared)
     g := TaskGroup()
@@ -134,7 +172,10 @@ fn admin_conn(conn net.Conn, a Admin, path str, started route.Plan, sh Shared)
     send_admin(conn, admin_answer(r, a, path, started, sh))
 
 fn send_admin(conn net.Conn, r AdminReply)
-    conn.write("HTTP/1.1 {r.status} {reason(r.status)}\r\ncontent-type: {r.ctype}\r\ncontent-length: {r.body.byte_len()}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{r.body}") else
+    # The dashboard may run only its own inline script, talk only to this
+    # listener, and never be framed by another page.
+    guard := "content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+    conn.write("HTTP/1.1 {r.status} {reason(r.status)}\r\ncontent-type: {r.ctype}\r\ncontent-length: {r.body.byte_len()}\r\ncache-control: no-store\r\n{guard}connection: close\r\n\r\n{r.body}") else
         conn.close()
         return
     conn.close()
@@ -208,7 +249,9 @@ fn admin_refusal(r AdminReq, a Admin) AdminReply?
                 status: 403,
                 body: json_error(["requests from web pages are refused"]),
             )
-    if a.token != ""
+    # The dashboard page holds no data: it asks for the token itself.
+    page := r.method == "GET" and (r.path == "/" or r.path == "/dashboard")
+    if a.token != "" and not page
         got := r.headers.get("authorization") else ""
         if not crypto.ct_eq(hash.sha256_bytes(got), hash.sha256_bytes("Bearer {a.token}"))
             return AdminReply(status: 401, body: json_error(["a bearer token is needed"]))
@@ -220,6 +263,8 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
         return no
     get := r.method == "GET" or r.method == "HEAD"
     post := r.method == "POST"
+    if (r.path == "/" or r.path == "/dashboard") and get
+        return AdminReply(status: 200, body: DASHBOARD, ctype: "text/html; charset=utf-8")
     if r.path == "/config" and get
         h := sh.history.get()
         if h.len() == 0
@@ -245,6 +290,13 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
             return AdminReply(status: 400, body: json_error(["{err}"]))
         text := fs.read_text(path) else ""
         return apply_reply(c, text, "reload", false, started, sh)
+    if r.path == "/stop" and post
+        select
+            sh.control.send("TERM") => return AdminReply(
+                status: 202,
+                body: "\{\"ok\":true,\"stopping\":true}",
+            )
+            after 0 => return AdminReply(status: 202, body: "\{\"ok\":true,\"stopping\":true}")
     if r.path == "/history" and get
         mut items := List[Json]()
         for e in sh.history.get()
@@ -295,9 +347,12 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
             ctype: "text/plain; version=0.0.4; charset=utf-8",
         )
     known := [
+        "/",
+        "/dashboard",
         "/config",
         "/config/text",
         "/reload",
+        "/stop",
         "/history",
         "/status",
         "/cache/purge",

@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Accept-Ranges: bytes
+Content-Length: 1024
+Content-Type: text/plain
+Date: Fri, 04 Dec 2026 08:06:01 GMT
+Etag: "6b126406-400"
+Last-Modified: Fri, 04 Dec 2026 06:56:06 GMT
+Server: nginx/1.30.8
+Via: 1.1 Caddy
+

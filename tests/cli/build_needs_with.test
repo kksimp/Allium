@@ -1,0 +1,5 @@
+# `allium build` needs at least one extension.
+args: build
+exit: 2
+---
+allium build: name at least one extension with --with DIR

@@ -48,6 +48,8 @@ pub struct Cert
     pub dns Dns
     ## The ACME challenge without a DNS provider: `http-01` or `tls-alpn-01`.
     pub challenge str = "http-01"
+    ## Whether OCSP answers are stapled to it (`ocsp` in the tls block).
+    pub ocsp bool = true
 
 ## A DNS provider for DNS-01 challenges.
 pub struct Dns
@@ -153,8 +155,16 @@ fn Port.set_client_ca(mut self, t config.Setting?) bool ! str
     self.seen_ca = true
     true
 
-## The certificate source a site's `tls` setting names.
+## The certificate source a site's `tls` setting names, with its `ocsp`
+## choice.
 fn cert_of(t config.Setting?) Cert
+    mut c := cert_source(t)
+    if s := t
+        if o := config.find(s.children, "ocsp")
+            c.ocsp = o.on("bool", true)
+    c
+
+fn cert_source(t config.Setting?) Cert
     s := t else return Cert(names: [], mode: "auto", dns: Dns())
     if s.has("cert")
         return Cert(

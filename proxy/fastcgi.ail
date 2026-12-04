@@ -113,7 +113,8 @@ fn fcgi_index(h config.Setting, s List[config.Setting]) List[str]
     st := config.find(h.children, "index") else config.find(s, "index") else return ["index.php"]
     st.texts("names")
 
-## Sends `req` to the FastCGI servers of setting `h` to run `sc`.
+## Sends `req` to the FastCGI, SCGI or uwsgi servers of setting `h` (by
+## its name) to run `sc`.
 @allow("expr.match.3")
 pub fn fastcgi(
     pool Pool,
@@ -129,22 +130,41 @@ pub fn fastcgi(
     g := group_of(pool, h)
     if g.backends.len() == 0
         return msg.error_page(502)
+    left := circuit_open(pool, g)
+    if left > 0
+        return circuit_reply(left)
     params := cgi_params(req, h, s, v, file, name, info)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
     for attempt in 0..retries + 1
+        if attempt > 0 and not retry_allowed(pool, g)
+            break
         b := choose(pool, g, req, tried) else break
         tried.push(b.key)
-        r := fcgi_attempt(pool, g, b, req, params) else err
+        r := attempt_cgi(pool, g, b, req, params, h.name) else err
             note_failure(pool, g, b)
             last = if err.status == 504 then 504 else 502
             if not err.retry
                 break
             continue
         note_success(pool, b)
+        note_outcome(pool, g, r.status >= 500)
         return r
+    note_outcome(pool, g, true)
     msg.error_page(last)
+
+fn attempt_cgi(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    params List[(str, str)],
+    proto str,
+) msg.Reply ! Failed
+    if proto == "fastcgi"
+        return fcgi_attempt(pool, g, b, req, params)
+    wire_attempt(pool, g, b, req, params, proto)
 
 ## The CGI/1.1 variables (RFC 3875 4.1) for `req`, then the `param` lines.
 fn cgi_params(
@@ -191,7 +211,18 @@ fn cgi_params(
         # let a header pose as another.
         if hd.name.contains("_")
             continue
-        p.push(("HTTP_{hd.name.to_upper().replace("-", "_")}", hd.value))
+        var := "HTTP_{hd.name.to_upper().replace("-", "_")}"
+        # A header sent more than once becomes one variable (RFC 3875
+        # 4.1.18), its values joined as HTTP/2 joins cookies.
+        mut joined := false
+        for i in 0..p.len()
+            if p[i].0 == var
+                sep := if hd.name == "cookie" then "; " else ", "
+                p[i] = (var, "{p[i].1}{sep}{hd.value}")
+                joined = true
+                break
+        if not joined
+            p.push((var, hd.value))
     if req.host != "" and not req.headers.any(|x| x.name == "host")
         p.push(("HTTP_HOST", req.host))
     for st in config.find_all(h.children, "param")
@@ -341,7 +372,7 @@ fn fcgi_attempt(
     r
 
 ## Where the header block of `out` ends (after its blank line), or -1.
-fn blank_line(out List[u8]) int
+pub fn blank_line(out List[u8]) int
     n := out.len()
     for i in 0..n
         if out[i] != 10
@@ -354,7 +385,7 @@ fn blank_line(out List[u8]) int
 
 ## The reply the CGI headers describe (RFC 3875 6.3): `Status`, or `302`
 ## for a `Location` alone, else `200`.
-fn cgi_reply(head bytes) msg.Reply
+pub fn cgi_reply(head bytes) msg.Reply
     mut r := msg.Reply(status: 200)
     mut status := 0
     for line in head.text().lines()

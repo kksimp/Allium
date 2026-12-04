@@ -51,10 +51,32 @@ pub struct Shared
     ## because it fell behind.
     spans Channel[str]
     spans_dropped Atomic[int]
+    ## Client connections open now, and the most allowed at once
+    ## (`max_connections`, 0 for no limit).
+    conns Atomic[int]
+    max_conns Atomic[int]
+    ## `max_connections ... per_ip M` (0 for no limit), and the counts per
+    ## address (server/perip.ail).
+    max_per_ip Atomic[int]
+    per_ip List[Mutex[Map[str, int]]]
+    ## The task pool's size when Allium started, for a configuration
+    ## without `workers`.
+    threads0 int
+    ## How many configurations the history keeps (`history`).
+    keep Atomic[int]
     ## Held while a configuration is being put in force.
     applying Atomic[bool]
     ## Health checks of reloaded configurations, for `check_runner`.
     checks Channel[CheckJob]
+    ## Signals sent through the admin API (`POST /stop`), read beside the
+    ## operating system's.
+    control Channel[str]
+    ## The configuration from the file (or the admin API) before the
+    ## providers' parts are added, with its text, and each provider's last
+    ## good answer.
+    base Mutex[config.Config]
+    base_text Mutex[str]
+    provided Mutex[List[config.Config]]
 
 struct Live
     plan route.Plan
@@ -67,6 +89,8 @@ struct Live
     header_ms int
     ## The address listeners open on (`bind`).
     bind str
+    ## The `geoip` database, empty when none is set.
+    geo mw.GeoDb
     ## The stream blocks, as JSON: a reload may not change them.
     streams str
 
@@ -90,6 +114,14 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "sni",
+    "disk",
+    "slow_start",
+    "discover",
+    "mirror",
+    "sticky",
+    "history",
+    "max_connections",
     "user",
     "tracing",
     "watch",
@@ -133,9 +165,25 @@ pub BUILT := {
     "dns",
     "client_ca",
     "proxy_protocol",
+    "protocol",
+    "workers",
+    "plugin",
+    "stream_requests",
     "metrics",
     "bind",
     "fastcgi",
+    "scgi",
+    "uwsgi",
+    "breaker",
+    "retry_budget",
+    "trusted_proxies",
+    "maintenance",
+    "replace",
+    "provider",
+    "geoip",
+    "allow_countries",
+    "deny_countries",
+    "client_ip_header",
     "param",
     "split",
     "generation_timeout",
@@ -159,8 +207,11 @@ pub BUILT := {
     "headers",
     "credentials",
     "max_age",
+    "expose",
     "websocket",
     "pass_host",
+    "ocsp",
+    "forwarded",
     "fail_after",
     "fail_timeout",
     "strip_prefix",
@@ -182,6 +233,7 @@ pub fn not_built(c config.Config) List[str]
     bad := admin_problem(c)
     if bad != ""
         out.push(bad)
+    out.extend(unknown_plugins(c))
     for s in c.sites
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
@@ -190,8 +242,8 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(u.settings, mut out)
         for sv in u.servers
             sc := sv.target.scheme
-            if sc != "http" and sc != "https"
-                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http or https")
+            if not BACKEND_SCHEMES.contains(sc) and not proxy.is_ext_scheme(sv.target)
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c or grpc")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
@@ -201,8 +253,12 @@ pub fn not_built(c config.Config) List[str]
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
         if stream_has_tls(st) and reads_proxy_header(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
-        if config.find(st.settings, "proxy") == none
+        if is_udp(st)
+            out.extend(udp_unbuilt(c, st))
+        if config.find(st.settings, "proxy") == none and not routes_by_sni(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream needs a `proxy -> TARGET` line")
+        if routes_by_sni(st) and stream_has_tls(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: `sni` passes TLS through to the backends, so the stream can't also have `tls`")
     out
 
 ## A wildcard site with an automatic certificate needs a DNS provider:
@@ -228,21 +284,32 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
+        elif s.name == "provider" and s.text("endpoint", "").starts_with("unix:")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: providers over Unix sockets are not built yet; use an http:// address")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
-        elif (s.name == "proxy" or s.name == "mcp") and odd_scheme(s) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" backends are not built yet; use http or https")
-        elif s.name == "fastcgi" and odd_scheme(s) != "" and odd_scheme(s) != "https"
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{odd_scheme(s)}\" FastCGI servers are not built yet; use host:port")
+        elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c or grpc")
+        elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
+        elif [
+            "fastcgi",
+            "scgi",
+            "uwsgi",
+        ].contains(s.name) and bad_scheme(s, ["http", "https"]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" {s.name} servers are not built yet; use host:port")
         unbuilt(s.children, mut out)
 
-## The first backend scheme of a `proxy` setting other than http and
-## https, or "".
-@allow("expr.match.3") fn odd_scheme(s config.Setting) str
+## The backend schemes `proxy` serves.
+BACKEND_SCHEMES := ["http", "https", "h2c", "grpc"]
+
+## The first backend scheme of setting `s` that is not in `allowed`, or "".
+@allow("expr.match.3") fn bad_scheme(s config.Setting, allowed List[str]) str
     for v in config.many_of(s.get("to"))
         match v
             config.Value.Dest(t) =>
-                if t.scheme != "http" and t.scheme != "https"
+                # An extension's scheme is checked by `unknown_plugins`.
+                if t.scheme != "" and not allowed.contains(t.scheme) and not proxy.is_ext_scheme(t)
                     return t.scheme
             _ => continue
     ""
@@ -258,10 +325,16 @@ pub fn run(path str) int
             io.eprint(p)
         io.eprint("allium: {path} uses settings this build of Allium can't serve yet")
         return 1
-    plan := route.build_plan(c) else err
+    gp := geo_problem(c)
+    if gp != ""
+        io.eprint(gp)
+        return 1
+    provided := first_provided(c.global)
+    full := merged(c, provided)
+    plan := route.build_plan(full) else err
         io.eprint("allium: {path}: {err}")
         return 1
-    serve(c, plan, path)
+    serve(full, plan, path, c, provided)
 
 fn live_of(c config.Config, plan route.Plan) Live
     g := c.global
@@ -274,8 +347,21 @@ fn live_of(c config.Config, plan route.Plan) Live
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
+        geo: geo_of(c),
         streams: [st.to_json().to_text() for st in c.streams].join("\n"),
     )
+
+## The `geoip` database of `c` (checked before), or an empty one.
+fn geo_of(c config.Config) mw.GeoDb
+    st := c.setting("geoip") else return mw.no_geoip()
+    mw.open_geoip(st.text("path", "")) else mw.no_geoip()
+
+## Why the `geoip` database of `c` can't be used, or "".
+fn geo_problem(c config.Config) str
+    st := c.setting("geoip") else return ""
+    _ := mw.open_geoip(st.text("path", "")) else err
+        return "{st.at.file}:{st.at.line}:{st.at.col}: {err}"
+    ""
 
 ## The `bind` address, or every IPv4 address.
 fn bind_host(c config.Config) str
@@ -291,10 +377,17 @@ struct Open
     l net.Listener
     index int
 
-fn serve(c config.Config, plan route.Plan, path str) int
+## Serves `c` (the file's `base` with what the providers serve added) until
+## stopped.
+fn serve(
+    c config.Config,
+    plan route.Plan,
+    path str,
+    base config.Config,
+    provided List[config.Config],
+) int
     mut logs := Logs()
-    for p in paths_of(c)
-        logs.files.push(LogFile(path: p, ch: Channel[str](4096)))
+    logs.files = log_files(c)
     sh := Shared(
         live: Mutex(live_of(c, plan)),
         version: Atomic(0),
@@ -315,9 +408,20 @@ fn serve(c config.Config, plan route.Plan, path str) int
         applying: Atomic(false),
         spans: Channel[str](SPAN_QUEUE),
         spans_dropped: Atomic(0),
+        conns: Atomic(0),
+        max_conns: Atomic(0),
+        max_per_ip: Atomic(0),
+        per_ip: new_per_ip(),
+        threads0: task.threads(),
+        keep: Atomic(HISTORY),
+        control: Channel[str](4),
+        base: Mutex(base),
+        base_text: Mutex(fs.read_text(path) else ""),
+        provided: Mutex(provided),
     )
     sh.ai.cache.configure(c)
-    _ := remember(sh, "start", fs.read_text(path) else "", c)
+    limits_of(c, sh)
+    _ := remember(sh, "start", fs.read_text(path) else "", base)
     mut opened := List[Open]()
     mut waiting := List[int]()
     auto := auto_certs(c, plan)
@@ -340,6 +444,13 @@ fn serve(c config.Config, plan route.Plan, path str) int
         io.eprint("allium: {err}")
         for o in opened
             o.l.close()
+        return 1
+    udps := open_udp(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        for s in streams
+            s.l.close()
         return 1
     with sh.late as mut late
         for s in streams
@@ -376,24 +487,34 @@ fn serve(c config.Config, plan route.Plan, path str) int
     for s in streams
         for _ in 0..ACCEPTORS
             g.add(spawn stream_accept_loop(s, sh))
+    for u in udps
+        g.add(spawn udp_loop(u, sh))
     for ml in scrape_at
         g.add(spawn metrics_loop(ml, sh))
     for al in admins
         g.add(spawn admin_loop(al, path, plan, sh))
     g.add(spawn check_runner(sh.checks))
+    sources := http_providers(c.global)
+    if sources.len() > 0
+        g.add(spawn providers_loop(sources, sh, plan))
     g.add(spawn export_loop(sh.spans, sh))
     if w := c.setting("watch")
         if w.on("bool", false)
             g.add(spawn watch_loop(path, c.files, sh, plan))
     for f in logs.files
-        g.add(spawn writer(f.path, f.ch))
+        g.add(spawn writer(f))
     for o in opened
         for _ in 0..ACCEPTORS
             g.add(spawn accept_loop(o.l, o.index, sh))
     first := sh.live.get()
-    for chk in proxy.checks_of(first.plan, first.pool)
+    g.add(spawn proxy.mirror_runner(first.pool.mirror))
+    for chk in proxy
+        .checks_of(first.plan, first.pool)
+        .concat(proxy.stream_checks(c.streams, first.pool))
         g.add(spawn proxy.run_check(first.pool, chk))
-    if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
+    if auto.len() > 0
+        or sources.len() > 0
+        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -403,15 +524,25 @@ fn serve(c config.Config, plan route.Plan, path str) int
             waiting,
             sh,
         ))
+    if wants_stapling(c, plan, auto, [o.index for o in opened])
+        g.add(spawn ocsp_loop(c, [o.l for o in opened], [o.index for o in opened], sh))
     mut addrs := [o.l.addr() for o in opened]
     addrs.extend([s.l.addr() for s in streams])
+    addrs.extend(["{s.u.addr()}/udp" for s in udps])
     ports := addrs.join(", ")
     if ports == ""
         io.eprint("allium: serving {path}; no port is open until its certificate arrives")
     else
         io.eprint("allium: serving {path} on {ports}")
     while true
-        sig := signals.recv() else break
+        mut sig := ""
+        select
+            got := signals.recv() => sig = got
+            asked := sh.control.recv() =>
+                sig = asked
+                # Let the admin API's answer reach its client first.
+                time.sleep_ms(100)
+            closed => break
         if sig == "HUP"
             reload(path, sh, plan)
             continue
@@ -431,6 +562,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
     (sh.live.get()).pool.stop.store(true)
     sh.checks.close()
+    (sh.live.get()).pool.mirror.close()
     sh.spans.close()
     for f in logs.files
         f.ch.close()
@@ -493,6 +625,9 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
     mut problems := not_built(c)
     if problems.len() > 0
         return problems
+    gp := geo_problem(c)
+    if gp != ""
+        return [gp]
     plan := route.build_plan(c) else err
         return [err]
     want := ["{p.port}/{p.tls}" for p in plan.ports].sorted()
@@ -521,27 +656,58 @@ fn apply(c config.Config, text str, source str, sh Shared, started route.Plan) i
     sh.applying.store(false)
     got
 
+## Puts `c` (the file's configuration, or one sent to the admin API) in
+## force, with what the providers serve added (server/provider.ail).
 fn apply_now(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
-    problems := check_new(c, sh, started)
+    full := merged(c, sh.provided.get())
+    problems := check_new(full, sh, started)
     if problems.len() > 0
         return problems.join("\n")
-    plan := route.build_plan(c) else err
+    plan := route.build_plan(full) else err
         return err
     old := sh.live.get()
-    mut nl := live_of(c, plan)
+    mut nl := live_of(full, plan)
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         stats: old.pool.stats,
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),
+        mirror: old.pool.mirror,
+        groups: old.pool.groups,
+        found: old.pool.found,
     )
     sh.ai.cache.configure(c)
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
-    for chk in proxy.checks_of(nl.plan, nl.pool)
+    for chk in proxy.checks_of(nl.plan, nl.pool).concat(proxy.stream_checks(full.streams, nl.pool))
         sh.checks.send(CheckJob(pool: nl.pool, chk: chk))
+    limits_of(c, sh)
+    sh.base.set(c)
+    sh.base_text.set(text)
+    # The history keeps what Allium was given; a provider's answers are
+    # added to each entry live, so they get none of their own.
+    if source.starts_with("provider ")
+        return sh.applied.load()
     remember(sh, source, text, c)
+
+## Puts the global `max_connections` and `history` of `c` in force.
+fn limits_of(c config.Config, sh Shared)
+    mc := if m := c.setting("max_connections") then m.int("int", 0) else 0
+    sh.max_conns.store(mc)
+    sh.max_per_ip.store(if m := c.setting("max_connections") then m.int("per_ip", 0) else 0)
+    keep := if h := c.setting("history") then h.int("int", HISTORY) else HISTORY
+    sh.keep.store(if keep < 1 then 1 else keep)
+    task.set_threads(workers_of(c, sh.threads0))
+
+## The task pool size `workers` asks for: a number, every core (`auto`),
+## or `fallback` without the setting.
+fn workers_of(c config.Config, fallback int) int
+    w := c.setting("workers") else return fallback
+    if w.text("count", "") == "auto"
+        return task.cores_logical()
+    n := w.int("count", fallback)
+    if n < 1 then 1 elif n > 64 then 64 else n
 
 ## A health check for the check runner to start.
 struct CheckJob
@@ -634,11 +800,23 @@ fn wants_tls12(c config.Config) bool
 ## signs, and automatic ones from the ACME store when they have been
 ## obtained.
 fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] ! str
-    mut out := List[net.TlsCert]()
+    got := tls_flagged(port, auto, root, true)?
+    [p.0 for p in got]
+
+## The pairs of `tls_certs`, each with whether OCSP answers are stapled to
+## it. Without `local`, a local-CA certificate is an empty stand-in, so the
+## others keep their places without one being made.
+fn tls_flagged(
+    port route.Port,
+    auto List[AutoCert],
+    root str,
+    local bool,
+) List[(net.TlsCert, bool)] ! str
+    mut out := List[(net.TlsCert, bool)]()
     for c in port.certs
-        local := internal_names(c)
-        if local.len() > 0
-            out.push(internal_cert(root, local)?)
+        inside := internal_names(c)
+        if inside.len() > 0
+            out.push((if local then internal_cert(root, inside)? else net.TlsCert(cert: "", key: ""), false))
         if c.mode == "internal"
             continue
         if c.mode == "files"
@@ -646,19 +824,19 @@ fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] !
                 return "can't read the certificate {c.cert}: {err.kind}"
             key := fs.read_text(c.key) else err
                 return "can't read the key {c.key}: {err.kind}"
-            out.push(net.TlsCert(cert: cert, key: key))
+            out.push((net.TlsCert(cert: cert, key: key), c.ocsp))
         else
             names := auto_names(c)
             mut found := false
             for a in auto
                 if names.len() > 0 and a.names == names
                     if got := a.load()
-                        out.push(got)
+                        out.push((got, c.ocsp))
                         found = true
             # TLS-ALPN-01 is answered on this port, so it opens before the
             # first certificate arrives, with a stand-in from the local CA.
             if not found and names.len() > 0 and c.challenge == "tls-alpn-01" and root != ""
-                out.push(internal_cert(root, names)?)
+                out.push((if local then internal_cert(root, names)? else net.TlsCert(cert: "", key: ""), false))
     out
 
 ## Accepts connections on `l` until it is closed, serving each in a task.
@@ -671,8 +849,28 @@ fn accept_loop(l net.Listener, index int, sh Shared)
             if err.kind == net.NetKind.Closed
                 break
             continue
-        g.add(spawn serve_conn(conn, index, sh))
+        limit := sh.max_conns.load()
+        if limit > 0 and sh.conns.load() >= limit
+            conn.close()
+            continue
+        per_ip := sh.max_per_ip.load()
+        mut ip := ""
+        if per_ip > 0
+            ip = msg.ip_of(conn.peer())
+            if not per_ip_enter(sh, ip, per_ip)
+                conn.close()
+                continue
+        sh.conns.add(1)
+        g.add(spawn serve_counted(conn, index, sh, ip))
     g.wait_all() else return
+
+## Serves `conn`, then counts it out (and out of its address's count, when
+## `ip` was counted).
+fn serve_counted(conn net.Conn, index int, sh Shared, ip str)
+    serve_conn(conn, index, sh)
+    sh.conns.add(-1)
+    if ip != ""
+        per_ip_leave(sh, ip)
 
 ## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
 fn serve_conn(conn net.Conn, index int, sh Shared)
@@ -711,6 +909,8 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    # The body being streamed for the request in hand (`stream_requests`).
+    mut uploads := List[ref Uploading]()
     while not sh.stopping.load()
         got := rd.next_head(live.limits) else err
             refuse(conn, err, sh, live, peer, index)
@@ -737,18 +937,38 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.client_name = client
         req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
+        real_client(mut req, live.plan.global)
+        req.country = mw.country_of(live.geo, req.remote_ip())
         begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
-            req.body = rd.read_body(h.framing, max_body(t)) else err
-                refuse(conn, err, sh, live, peer, index)
-                break
+            if streams_requests(t, live)
+                st := start_upload(rd, h.framing, max_body(t)) else err
+                    refuse(conn, err, sh, live, peer, index)
+                    break
+                uploads.push(st)
+                req.upload = upload_of(st, h.framing)
+            else
+                req.body = rd.read_body(h.framing, max_body(t)) else err
+                    refuse(conn, err, sh, live, peer, index)
+                    break
+        if live.h2c[index] and uploads.len() == 0
+            if settings := h2c_settings(req)
+                serve_upgraded(conn, rd.take(), index, sh, req, settings)
+                return
         sh.inflight.add(1)
         reply := challenge(sh, req) else answer(ctx, req, t)
         mut keep := h.keep_alive and not sh.stopping.load()
+        for st in uploads
+            # The connection goes on only if the body was read to its end.
+            if st.bs.done
+                rd = st.bs.rd
+            else
+                keep = false
+        uploads = []
         if reply.length < 0 and req.version == "HTTP/1.0"
             keep = false
         x := http1.Exchange(
@@ -895,6 +1115,8 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     body := s.read_all() else err
@@ -926,7 +1148,11 @@ fn h2_send(s http2.Stream, method str, r msg.Reply) int
         hs["content-length"] = "{r.length}"
     s.respond(r.status, hs) else return 0
     sent := h2_body(s, r.body, msg.bodiless(method, r.status))
-    s.finish(Map[str, str]()) else return sent
+    mut ts := Map[str, str]()
+    if tr := r.trailers
+        for t in tr.cell.get()
+            ts[t.name] = t.value
+    s.finish(ts) else return sent
     sent
 
 fn h2_body(s http2.Stream, body msg.Body, skip bool) int
@@ -991,3 +1217,17 @@ fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
         sent += piece.len()
     done(true)
     sent
+
+@test fn workers_setting()
+    four := config.parse("global\n    workers 4\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(four, 8), 4)
+    many := config.parse("global\n    workers 500\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(many, 8), 64)
+    auto := config.parse("global\n    workers auto\n\n:80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(auto, 8), task.cores_logical())
+    none_set := config.parse(":80\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    assert_eq(workers_of(none_set, 8), 8)

@@ -1,5 +1,6 @@
 ## Authentication (spec 3.5): `auth basic FILE [realm R]`, `auth keys FILE
-## [header H]`, `auth jwt KEY [issuer I]` and `auth forward URL`. A request
+## [header H]`, `auth jwt KEY [issuer I]`, `auth forward URL` and `auth oidc
+## ISSUER client ID secret FILE` (mw/oidc.ail). A request
 ## that passes goes on with its user (`{remote_user}`, logs); one that does
 ## not gets `401`, or for `forward` the auth service's own answer.
 use config
@@ -19,6 +20,7 @@ FORWARD_MS := 5000
 pub struct Auth
     files Mutex[Map[str, Loaded]]
     passed Mutex[Map[str, int]]
+    providers Mutex[Map[str, Provider]]
 
 struct Loaded
     mtime int
@@ -26,7 +28,11 @@ struct Loaded
     text str
 
 pub fn new_auth() Auth
-    Auth(files: Mutex(Map[str, Loaded]()), passed: Mutex(Map[str, int]()))
+    Auth(
+        files: Mutex(Map[str, Loaded]()),
+        passed: Mutex(Map[str, int]()),
+        providers: Mutex(Map[str, Provider]()),
+    )
 
 ## What authentication decided.
 pub enum Outcome
@@ -43,6 +49,7 @@ pub fn authenticate(a Auth, s List[config.Setting], req msg.Request) Outcome
         "keys" => keys(a, st, req)
         "jwt" => bearer_jwt(a, st, req)
         "forward" => forward(st, req)
+        "oidc" => oidc(a, st, req)
         _ => Outcome.Refuse(msg.error_page(500))
 
 ## A `401` that tells the client how to authenticate.

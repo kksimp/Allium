@@ -1,0 +1,194 @@
+## The response cache's disk tier (spec 3.6): `disk PATH [max SIZE]` in a
+## `cache` block also keeps replies in files under PATH, so they outlive a
+## restart and can hold more than memory. A memory miss looks on disk, and
+## a disk hit is brought back into memory. When the files pass `max` (1 GiB
+## by default), the least recently used go first.
+##
+## Each entry is one file, `PATH/XX/HASH` (HASH the SHA-256 of the key): a
+## line of JSON (key, status, headers, `Vary` values, and the times in Unix
+## milliseconds) followed by the body.
+use config
+use msg
+use route
+
+## The disk space a `disk` setting may use when `max` doesn't say.
+DEFAULT_DISK := 1073741824
+
+## A `disk` setting: where and how much.
+struct Disk
+    dir str
+    max int
+
+fn disk_of(c config.Setting) Disk?
+    d := config.find(c.children, "disk") else return none
+    Disk(dir: d.text("path", ""), max: d.size("max", DEFAULT_DISK))
+
+fn disk_path(d Disk, key str) str
+    h := hash.sha256(key)
+    "{d.dir}/{h.slice(0, 2)}/{h}"
+
+## Writes `e` to disk under `key`, then trims the directory if it is over
+## its size.
+fn disk_put(cache Cache, d Disk, key str, e Stored)
+    now := now_ms()
+    wall := time.now_ms()
+    mut meta := Json.Obj([])
+    meta.set("key", Json.Str(key))
+    meta.set("status", Json.Num(e.status.to_float()))
+    meta.set("headers", Json.Arr([disk_pair(h) for h in e.headers]))
+    meta.set("vary", Json.Arr([disk_pair(h) for h in e.vary]))
+    meta.set("at", Json.Num((wall + e.at - now).to_float()))
+    meta.set("fresh", Json.Num((wall + e.fresh_until - now).to_float()))
+    meta.set("stale", Json.Num((wall + e.stale_until - now).to_float()))
+    data := "{meta.to_text()}\n".to_bytes() + e.body
+    path := disk_path(d, key)
+    dir := path.slice(0, path.rfind("/") else 0)
+    fs.make_dir(dir) else return
+    old := if m := fs.metadata(path) then m.size else 0
+    tmp := "{path}.tmp-{proc.pid()}-{cache.tick.add(1)}"
+    fs.write_bytes(tmp, data) else return
+    fs.rename(tmp, path) else
+        fs.remove(tmp) else return
+        return
+    mut used := 0
+    with cache.disks as mut m
+        before := m.get(d.dir) else -1
+        if before >= 0
+            used = before + data.len() - old
+            m[d.dir] = used
+    if used < 0 or used == 0
+        used = disk_scan(cache, d)
+    if used > d.max
+        disk_trim(cache, d, d.max * 9 / 10)
+
+fn disk_pair(h msg.Header) Json
+    Json.Arr([Json.Str(h.name), Json.Str(h.value)])
+
+## The entry stored on disk for `key`, if it is there and not past its
+## stale time; reading it marks it recently used.
+@allow("expr.match.3") fn disk_get(cache Cache, d Disk, key str) Stored?
+    # Remember the directory, so a purge reaches it (its size is counted
+    # at the first write).
+    with cache.disks as mut m
+        if not m.contains(d.dir)
+            m[d.dir] = -1
+    path := disk_path(d, key)
+    data := fs.read_bytes(path) else return none
+    nl := data.find(b"\n") else return none
+    meta := parse_json(data[0..nl].text()) else return none
+    if (meta.str("key") else "") != key
+        return none
+    now := now_ms()
+    wall := time.now_ms()
+    stale := disk_num(meta, "stale")
+    if stale <= wall
+        return none
+    fs.set_modified(path, wall) else return none
+    body := data[nl + 1..data.len()]
+    headers := disk_pairs(meta.get("headers") else Json.Null)
+    Stored(
+        status: disk_num(meta, "status"),
+        headers: headers,
+        body: body,
+        at: now - (wall - disk_num(meta, "at")),
+        fresh_until: now + (disk_num(meta, "fresh") - wall),
+        stale_until: now + (stale - wall),
+        vary: disk_pairs(meta.get("vary") else Json.Null),
+        used: cache.tick.add(1),
+        size: body.len() + headers.map(|h| h.name.len() + h.value.len() + 4).sum() + key.len() + 128,
+    )
+
+@allow("expr.match.3") fn disk_num(j Json, name str) int
+    v := j.get(name) else return 0
+    match v
+        Json.Num(x) => x.to_int()
+        _ => 0
+
+@allow("expr.match.3") fn disk_pairs(j Json) List[msg.Header]
+    mut out := List[msg.Header]()
+    match j
+        Json.Arr(items) =>
+            for it in items
+                match it
+                    Json.Arr(p) =>
+                        if p.len() == 2
+                            out.push(msg.Header(name: disk_text(p[0]), value: disk_text(p[1])))
+                    _ => continue
+        _ => return out
+    out
+
+@allow("expr.match.3") fn disk_text(j Json) str
+    match j
+        Json.Str(s) => s
+        _ => ""
+
+## Every entry file under the directory, with its time and size.
+fn disk_files(d Disk) List[(int, str, int)]
+    mut out := List[(int, str, int)]()
+    files := fs.walk(d.dir) else return out
+    for f in files
+        if f.contains(".tmp-")
+            continue
+        m := fs.metadata(f) else continue
+        if not m.is_dir
+            out.push((m.modified_ms, f, m.size))
+    out
+
+## Counts the directory's bytes and records them; the count.
+fn disk_scan(cache Cache, d Disk) int
+    used := disk_files(d).map(|x| x.2).sum()
+    with cache.disks as mut m
+        m[d.dir] = used
+    used
+
+## Removes the least recently used files until `target` bytes are left.
+fn disk_trim(cache Cache, d Disk, target int)
+    files := disk_files(d).sorted(by: |x| x.0)
+    mut used := files.map(|x| x.2).sum()
+    for f in files
+        if used <= target
+            break
+        fs.remove(f.1) else continue
+        used -= f.2
+    with cache.disks as mut m
+        m[d.dir] = used
+
+## Removes the disk entries of `key`, or with `prefix` every entry whose key
+## starts with it, from every directory this cache has used; how many went.
+fn disk_purge(cache Cache, key str, prefix bool) int
+    mut n := 0
+    for dir in cache.disks.get().keys()
+        d := Disk(dir: dir, max: 0)
+        if not prefix
+            fs.remove(disk_path(d, key)) else continue
+            n += 1
+            continue
+        for f in disk_files(d)
+            data := fs.read_bytes(f.1) else continue
+            nl := data.find(b"\n") else continue
+            meta := parse_json(data[0..nl].text()) else continue
+            if (meta.str("key") else "").starts_with(key)
+                fs.remove(f.1) else continue
+                n += 1
+    if n > 0
+        for dir in cache.disks.get().keys()
+            _ := disk_scan(cache, Disk(dir: dir, max: 0))
+    n
+
+@test fn survives_a_restart()
+    dir := "{env.get("TMPDIR") else "/tmp"}/allium-disk-{proc.pid()}"
+    c := cache_rule("cache\n        ttl 1m\n        disk {dir} max 1mb")
+    req := get_req("/d")
+    first := new_cache()
+    _ := store(first, c, "GETa.test/d", req, msg.text(200, "on disk"))
+    # A new cache, as after a restart: the memory is empty, the disk is not.
+    second := new_cache()
+    got := lookup(second, c, req, route.Vars(req: req))
+    assert_eq(status_of(got), "fresh")
+    other := get_req("/other")
+    assert_eq(status_of(lookup(second, c, other, route.Vars(req: other))), "miss")
+    # One entry in memory (brought back by the hit) and one on disk.
+    assert_eq(purge(second, "GETa.test/", true), 2)
+    assert_eq(status_of(lookup(new_cache(), c, req, route.Vars(req: req))), "miss")
+    for f in fs.walk(dir) else []
+        fs.remove(f) else continue

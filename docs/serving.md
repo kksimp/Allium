@@ -33,19 +33,19 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC and gRPC-Web backends, streamed request bodies (`stream_requests`) | HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
-| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `user` (giving root up after binding) | socket handoff |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
+| Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
 The settings in the "not built" column, and global settings such as
-`workers`, stop `allium run` with the message above.
+`http3` and `error_log`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -65,7 +65,8 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   are listened on needs a restart. With `watch on` in the global block,
   saving the file (or a file it includes) reloads it the same way, within
   about a second. The [admin API](admin-api.md) does the same over HTTP,
-  with dry runs and rollback.
+  with dry runs and rollback, and `allium reload` asks for it from the
+  command line on any platform.
 - **Running as root:** `user NAME [group GROUP]` in the global block lets
   Allium start as root, open its ports (80 and 443 need root on most Unix
   systems), and then run on as `NAME`. Everything after that runs as that
@@ -75,7 +76,7 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   could not be opened later. Not available on Windows.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
-  default), and exits.
+  default), and exits. `allium stop` does the same through the admin API.
 
 ## How a request finds its site
 
@@ -111,6 +112,55 @@ rewrite ~ ^/u/(\d+)$ -> /user?id={1}
 after it. A target with a `?` replaces the query; otherwise the query is
 kept. The first matching line applies; more than ten rewrites for one
 request is a loop and gets `500`.
+
+## Behind a load balancer or CDN
+
+When Allium sits behind another proxy, every connection comes from that
+proxy, so the client's own address has to be read from a header the proxy
+adds. `trusted_proxies` names the proxies whose header is believed:
+
+```
+global
+    trusted_proxies 10.0.0.0/8, 2001:db8::/32
+    client_ip_header X-Forwarded-For
+```
+
+A request from one of those ranges takes its client address from
+`client_ip_header` (`X-Forwarded-For` unless set; `CF-Connecting-IP` or
+`X-Real-IP` for proxies that send those, or `Forwarded`, whose `for=`
+values are read). The addresses are read from the
+right, passing over trusted ones, so a client can't slip in an address of
+its own choosing at the left. That address is then the one that `allow`,
+`deny`, `limit`, `when ip`, `{remote_ip}`, access logs and backends see. A
+request from anywhere else keeps its connection's address, and the forwarding
+header it sent is dropped. `private` stands for the loopback, private and
+link-local ranges, which suits a load balancer on the same network.
+
+## Countries
+
+```
+global
+    geoip /var/lib/GeoIP/GeoLite2-Country.mmdb
+
+shop.example.com
+    deny_countries KP, IR
+    header X-Country {country}
+    /eu/*
+        allow_countries DE, FR, NL, IE
+        proxy -> 10.0.0.8:8080
+```
+
+`geoip` names a MaxMind DB file: GeoLite2 or GeoIP2, Country or City.
+Allium reads it with its own reader at start and on each reload, so
+updating the file (with `geoipupdate`, say) takes a reload. Each request is
+looked up once, by its client address (the real one behind
+[trusted proxies](#behind-a-load-balancer-or-cdn)). `deny_countries`
+answers `403` to clients from the listed countries, and `allow_countries`
+answers `403` to everyone else, including addresses the database doesn't
+know. Codes are ISO 3166 two-letter codes, in any case. `{country}` gives
+the code to headers, `when` routes and log templates, and is empty when the
+address isn't in the database. The database is the one licensed piece: it
+comes from MaxMind under their terms, not with Allium.
 
 ## The order of work for one request
 
@@ -151,6 +201,8 @@ from outside its published addresses. See [ai.md](ai.md#ai-crawlers).
     auth jwt /etc/allium/jwt-public.pem issuer https://login.example.com
 /internal/*
     auth forward http://127.0.0.1:9091/verify
+/team/*
+    auth oidc https://accounts.google.com client 1234.apps.googleusercontent.com secret /etc/allium/google.secret callback /team/.callback
 ```
 
 A request that passes goes on as its user: `{remote_user}` in placeholders,
@@ -177,6 +229,43 @@ they change, so editing one needs no reload.
   its `Remote-User` header, when it sends one); anything else, such as a
   `302` to a login page, goes to the client as the service wrote it, with
   its `Location`, `WWW-Authenticate` and `Set-Cookie`.
+- **`oidc ISSUER client ID secret FILE`** signs visitors in with an
+  OpenID Connect provider (Google, Microsoft Entra ID, Okta, Keycloak,
+  Authentik and the rest). See below.
+
+### OpenID Connect login
+
+A visitor with no session is sent to the provider with the authorization
+code flow and PKCE. The provider sends them back to the callback path,
+Allium trades the code for an ID token, and the visitor gets a session
+cookie and returns to the page they asked for. Later requests pass as the
+token's `email` claim.
+
+| Option | Default | What it does |
+|---|---|---|
+| `scope S` | `"openid email"` | The scopes asked for. |
+| `claim NAME` | `email` | The claim that names the user (`sub` when it is missing). |
+| `session D` | `12h` | How long a session lasts. |
+| `callback PATH` | `/.allium/oidc/callback` | Where the provider sends visitors back. Register `https://HOST` + this path with the provider. It must be inside the area the `auth` line covers. |
+| `logout PATH` | `/.allium/oidc/logout` | Ends the session and redirects to `/`. |
+
+- The provider's endpoints come from `ISSUER/.well-known/openid-configuration`,
+  read once an hour. The issuer must be `https://`; plain `http://` is
+  allowed only on this machine (`127.0.0.1`, `localhost`, `[::1]`).
+- The ID token comes straight from the token endpoint over TLS, so the
+  provider's certificate vouches for it, as OpenID Connect Core 3.1.3.7
+  allows; its signature is not checked. Its issuer, audience, expiry and
+  nonce are. A token whose `email_verified` is `false` is refused when the
+  user is the `email` claim.
+- The session cookie, `allium_session`, is `HttpOnly`, `SameSite=Lax` and
+  (over HTTPS) `Secure`. It is sealed with ChaCha20-Poly1305 under a key derived
+  from the client secret, so it can't be read or forged, and every Allium
+  with the same secret accepts it.
+- A request other than `GET` or `HEAD` without a session gets `401`, not a
+  redirect.
+- Anyone the provider signs in gets in. To admit only your organization,
+  restrict the application at the provider (an internal Google Workspace
+  app, a single Entra ID tenant, a Keycloak realm).
 
 Password hashes use PBKDF2-SHA256 with 20,000 rounds by default. That is
 fewer than OWASP's advice of 600,000, because AIL's PBKDF2 is not yet fast
@@ -195,8 +284,10 @@ api.example.com
 
 Each `limit` line counts requests per key: the client's address (`ip`), the
 `host`, a header's value, or the API key (`key`: `X-API-Key`, or a
-`Bearer` token, else the client's address). A request without the header a
-line counts by is not limited by that line.
+`Bearer` token, else the client's address), or the signed-in `user` (the
+name `auth` let in: a basic user, an API key's name, a JWT's `sub` or forward
+auth's `Remote-User`; the client's address for anyone not signed in). A
+request without the header a line counts by is not limited by that line.
 
 A line allows `RATE`, plus `burst` more at once (none by default). Requests
 are spaced out at the rate: one that comes early, but within the burst,
@@ -213,6 +304,7 @@ machines.
     cors https://app.example.com, https://admin.example.com
         methods GET, POST, DELETE
         headers Content-Type, Authorization
+        expose X-Request-Id
         credentials on
         max_age 1h
 ```
@@ -222,7 +314,9 @@ A preflight (`OPTIONS` with `Access-Control-Request-Method`) from one of
 them is answered `204` with the allowed `methods` (`GET, HEAD, PUT, PATCH,
 POST, DELETE` by default), `headers` (by default those the browser asked
 for), `credentials` and `max_age`. Other requests from them get
-`Access-Control-Allow-Origin` on the reply. With `credentials on`, the
+`Access-Control-Allow-Origin` on the reply, and `expose` lists the reply
+headers their pages may read beyond the basic ones
+(`Access-Control-Expose-Headers`). With `credentials on`, the
 origin is echoed instead of `*`, as browsers require. A request from any
 other origin is served as usual, without CORS headers, so the browser keeps
 the reply from the page. `cors off` turns off a parent's setting.
@@ -263,9 +357,19 @@ hits carry `Age`.
 
 The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
-client. The [admin API](admin-api.md) purges entries by key or prefix. The disk
-tier is not built yet. A `cache` block with `semantic` is the model-reply
-cache of [ai.md](ai.md#semantic-cache).
+client. The [admin API](admin-api.md) purges entries by key or prefix.
+
+`disk PATH [max SIZE]` in a `cache` block also keeps replies in files under
+`PATH` (1 GiB at most by default), so they outlive a restart and the cache
+can hold more than its memory `size`. A memory miss looks on disk, and a
+disk hit goes back into memory. Replies up to an eighth of `max` are kept on
+disk, even when too large for memory. When the files pass `max`, the least
+recently used are removed. Each entry is one file, `PATH/XX/HASH`: a line of
+JSON (the key, status, headers and times) followed by the body. A purge
+reaches the directories used since Allium started.
+
+A `cache` block with `semantic` is the model-reply cache of
+[ai.md](ai.md#semantic-cache).
 
 ## Error pages
 
@@ -280,6 +384,54 @@ example.com
 When a reply has a listed status, `PAGE` is served from `root` in its
 place, keeping the status, with `Cache-Control: no-store`. A page that
 can't be served leaves the original reply. A URL gets a `302` to it.
+
+With `template`, the page's placeholders are filled in before it is sent:
+`{status}`, `{status_text}` and any request placeholder (`{path}`,
+`{host}`, `{request_id}`, `{country}` and the rest). Each value is
+HTML-escaped. Other braces, as in CSS or scripts, are left as written. A
+template is at most 1 MiB.
+
+```
+example.com
+    root /srv/site
+    errors 404 410 -> /error.html template
+```
+
+with `/srv/site/error.html`:
+
+```html
+<h1>{status} {status_text}</h1>
+<p>Nothing at {path}. Quote {request_id} if you write to us.</p>
+```
+
+## Methods, maintenance and text replacement
+
+```
+example.com
+    /api/*
+        methods GET, POST
+        proxy -> 10.0.0.5:8080
+    /shop/*
+        maintenance on retry 30m
+        errors 503 -> /maintenance.html
+        proxy -> 10.0.0.6:8080
+    /legacy/*
+        replace "http://old.example.com" "https://example.com"
+        proxy -> 10.0.0.7:8080
+```
+
+- **`methods`** answers any other method `405 Method Not Allowed`, with an
+  `Allow` header. `HEAD` goes with `GET`.
+- **`maintenance on`** answers `503` instead of running the handler, with
+  `Retry-After` when `retry` is set. Pair it with an error page for the
+  message, and with a `when ip` route if staff should still get through.
+  Turning it on or off is a reload, the admin API or a saved file with
+  `watch on`; nothing is dropped.
+- **`replace FROM TO`** changes text in the reply body, as nginx's
+  `sub_filter` does. It applies to HTML, CSS, JavaScript, JSON, XML and
+  plain text replies with status `200`, before compression. Bodies over
+  4 MB, replies the backend already compressed, and partial replies (`206`)
+  pass unchanged.
 
 ## Static files
 
@@ -349,14 +501,38 @@ same, and `allium run` refuses a file where they differ. Such a port gives
 no session tickets, so each connection presents its certificate. Changing
 `client_ca` needs a restart.
 
+OCSP stapling is on: for a certificate whose chain names its issuer and an
+OCSP responder (the Authority Information Access extension), Allium asks the
+responder whether it is still good and sends the signed answer in the
+handshake to clients that ask (`status_request`), so they need not ask the
+CA themselves. Answers are fetched at start, every six hours, and when a
+certificate changes; a failed fetch keeps the last good answer while it is
+valid. `ocsp off` in a `tls` block turns it off for that certificate.
+Let's Encrypt certificates have named no responder since 2025, so they are
+served without one. Responders are reached over `http://`, as they are
+published. A port that opens later, once its first automatic certificate
+arrives, gets answers after a restart.
+
 HTTP/2 is offered over TLS through ALPN, and clients that don't ask for it get
 HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.
 On a plain port HTTP/2 is off unless a site there says `http2 on`; then a
 client that opens with the HTTP/2 preface (h2c with prior knowledge, as
 gRPC clients and `curl --http2-prior-knowledge` do) is served HTTP/2, and
-every other client HTTP/1.1. The `Upgrade: h2c` handshake is not offered:
-such a request is answered over HTTP/1.1, as RFC 9113 allows.
+every other client HTTP/1.1. A client may also ask with the
+`Upgrade: h2c` handshake (RFC 7540 3.2, as `curl --http2` does on `http://`
+URLs): it gets `101 Switching Protocols`, the answer to that request on
+HTTP/2 stream 1, and the rest of the connection over HTTP/2. On a route
+with `stream_requests on` the handshake is passed over and the request is
+answered over HTTP/1.1, which RFC 7540 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
+
+HTTP/3 is being built. QUIC's frames, packet headers and transport
+parameters, HTTP/3's frames and QPACK are written and fuzzed (the `quic`
+and `h3` modules). Protecting QUIC packets and running the TLS handshake
+inside QUIC need two things from AIL's runtime: AEAD encryption with a
+given nonce, and its TLS 1.3 handshake without TLS records
+([kksimp/ail#2291](https://github.com/kksimp/ail/issues/2291)). Until
+then, `http3 on` is refused at startup.
 
 ## Compression
 
@@ -409,6 +585,17 @@ move on, and it writes in batches. A JSON line looks like this:
 Some handlers add fields of their own: `mcp_method`, `mcp_tool` and
 `mcp_denied` for the MCP gateway, and `tokens_in` and `tokens_out` on routes
 with token quotas ([ai.md](ai.md)).
+
+Files roll over on their own, with no `logrotate` needed:
+
+```
+global
+    log /var/log/allium/access.log roll 100mb every 1d keep 7
+```
+
+When the file reaches `roll` or is `every` old, `access.log` becomes
+`access.log.1`, the older files move up one, and those past `keep` (5 unless
+set) are removed. The first `log` line that names a file sets its roll-over.
 
 ## Metrics
 
@@ -472,6 +659,8 @@ global
 | `header_timeout` | 60 s | the connection closes |
 | `idle_timeout` | 75 s between requests on a keep-alive connection | the connection closes |
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
+| `max_connections` (global) | no limit | new client connections are closed at once until one ends |
+| `max_connections N per_ip M` (global) | no limit | the same for one client address with `M` open (the connection's own address, so not behind a load balancer) |
 
 Request bodies are read in full (up to `max_body`) before the handler runs.
 
@@ -497,3 +686,9 @@ lets tasks wait on the network without holding a thread is
 [kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224); until it lands,
 Allium is not suitable for many concurrent clients, and the benchmark rows
 that need them cannot pass.
+
+`workers` in the global block sets the size of that pool: a number from 1
+to 64, or `auto` for every core the machine has (slower efficiency cores
+included). Without it the pool is the cores the process may use (the fast
+ones, on a Mac). A reload applies a new value. While tasks still hold a
+thread when they wait, a larger pool serves more connections at once.

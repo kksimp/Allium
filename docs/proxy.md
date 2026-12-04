@@ -31,10 +31,47 @@ A `proxy` line names its backends directly, or names an `upstream` whose
 `server` lines list them. Settings in the `proxy` block win over the
 upstream's. A target is `host:port`, or `http://` or `https://` with an
 optional path; an `https` backend is reached over TLS with its certificate
-verified.
+verified. `h2c://` and `grpc://` backends speak HTTP/2 (see
+[HTTP/2 and gRPC backends](#http2-and-grpc-backends)).
 
 A `server` marked `down` is left out. One marked `backup` gets requests only
 when every other backend is down.
+
+A host name in a target is resolved by the system each time Allium opens a
+connection to it, so a changed address is used as soon as the old
+connections close.
+
+### Service discovery
+
+An upstream can find its backends in DNS instead of, or beside, `server`
+lines:
+
+```
+upstream api
+    discover srv _api._tcp.service.internal
+
+upstream web
+    discover dns web.internal 8080 every 10s
+```
+
+- `discover srv NAME` reads the SRV records of `NAME` (RFC 2782). Each
+  record is a backend at its target and port, with the record's weight
+  (from 1 to 1000). Only the records with the lowest priority take
+  traffic; the others are backups.
+- `discover dns NAME PORT` reads the A and AAAA records of `NAME`, and makes
+  each address a backend on `PORT`, so requests are balanced over all of
+  them rather than over the one address the system resolver gives first.
+
+Both look again every 30 seconds (`every` changes it), and until the first
+answer, every second. `scheme https` (or `h2c`, `grpc`, or an extension's
+scheme) changes how the backends are reached; it is `http` by default.
+`resolver ADDR` names the DNS server; by default it is the first
+`nameserver` of `/etc/resolv.conf`, so Windows needs `resolver`.
+
+A lookup that fails, or finds nothing, keeps the backends found last and
+prints why, so a DNS outage doesn't take the upstream down. A reload keeps
+them too. Discovered backends get passive health (`fail_after`) and circuit
+breakers; `health` checks run only on `server` lines.
 
 ## Picking a backend
 
@@ -42,6 +79,7 @@ when every other backend is down.
 |---|---|
 | `round-robin` (default) | Smooth weighted round-robin: with weights 3 and 1, four requests go A, A, B, A |
 | `least-conn` | The backend with the fewest requests in flight, relative to its weight |
+| `least-time` | The backend that should answer soonest: its moving average time to a reply head, times the requests in flight to it plus one, relative to its weight. A backend with no answers yet is tried first |
 | `random` | Two backends at random, then the one with fewer requests in flight |
 | `first` | The first backend that is up, in the order written |
 | `ip-hash` | Chosen by the client's address, so a client keeps its backend |
@@ -50,6 +88,42 @@ when every other backend is down.
 
 The hash policies use rendezvous hashing: when a backend goes down, only the
 clients that were on it move.
+
+### Sticky sessions
+
+`sticky cookie NAME [ttl DURATION]` sends each client back to the backend that
+answered it first:
+
+```
+app.example.com
+    proxy -> 10.0.0.1:8080, 10.0.0.2:8080
+        sticky cookie srv ttl 12h
+```
+
+The first reply sets the cookie `NAME`, holding a short hash of the backend
+(never its address), with `Path=/`, `HttpOnly`, `SameSite=Lax`, `Secure` over
+HTTPS, and `Max-Age` when `ttl` is given (otherwise it lasts the browser
+session). Later requests with that cookie go to the same backend while it is
+up; if it is down or gone, the balancing policy picks another, and the reply
+sets a new cookie.
+
+### Mirroring
+
+`mirror -> TARGET [percent N]` also sends a copy of each request to `TARGET`,
+to try a new version with real traffic:
+
+```
+api.example.com
+    proxy -> 10.0.0.1:8080
+        mirror -> 10.0.0.9:8080 percent 10
+```
+
+The copy has the same method, path (after `strip_prefix` and `add_prefix`),
+headers and body, plus `X-Allium-Mirror: 1`. It is sent in the background
+once the request has been read; its reply is ignored, and a slow or failing
+mirror never delays or changes the client's reply. Copies are dropped rather
+than queued when more than 1,024 are waiting or 64 are being sent. A block
+can have several `mirror` lines.
 
 ## Failures and retries
 
@@ -71,7 +145,41 @@ default, or the `server` line's `max_fails`) is skipped for `fail_timeout`
 **Active health:** `health PATH` starts a task per backend that requests
 `PATH` every `every` (10 seconds), waiting up to `timeout` (5 seconds). A
 backend is down while its replies are not `2xx` or `3xx` (or not `expect`,
-when given), and up again at its first good reply.
+when given), and up again at its first good reply. `health tcp` only opens
+a connection (and closes it): the backend is up while connections succeed.
+This is the check for stream blocks, and for backends with no health path.
+`health grpc` asks a `grpc://` or `h2c://` backend's gRPC health service
+(see [HTTP/2 and gRPC backends](#http2-and-grpc-backends)).
+
+**Slow start:** with `slow_start DURATION`, a backend that comes back up
+(after `fail_timeout`, or at its first good health check) starts with almost
+no share of the requests and grows to its full weight over `DURATION`, so a
+cold cache or a warming runtime isn't flooded. It applies to `round-robin`
+and `least-conn`; backends up since Allium started get their full weight at
+once.
+
+**Retry budget:** `retry_budget PERCENT [min N]` lets retries add at most
+`PERCENT` to the group's requests of the last 10 seconds (or the breaker's
+`window`), plus `N` a second (3 by default). When most of a group is failing,
+each request is then tried about once instead of once per backend, so the
+retries don't add to the overload.
+
+**Circuit breaker:** `breaker PERCENT [window D] [min N] [open D]` stops
+sending requests to a group that is failing as a whole. Once `PERCENT` of
+its requests in the last `window` (10 seconds) failed, counting both
+requests no backend answered and `5xx` replies, and there were at least
+`min` of them (20), the circuit opens: for `open` (30 seconds) every request
+is answered `503` with a `Retry-After` header, and no backend is asked. Then
+the counts start again.
+
+```
+/api/*
+    proxy -> 10.0.0.5:8080, 10.0.0.6:8080
+        retry_budget 20
+        breaker 50 window 10s min 20 open 30s
+```
+
+Both work for `fastcgi`, `scgi` and `uwsgi` blocks too.
 
 ## Connections to backends
 
@@ -90,11 +198,33 @@ without failing the request. A reload keeps the pool.
 - `Host` as the client sent it, or the backend's own with `pass_host off`.
 - `X-Forwarded-For` (the client's address appended to any it sent),
   `X-Forwarded-Proto` and `X-Forwarded-Host`.
+- With `forwarded on`, the standard `Forwarded` header (RFC 7239) as well:
+  `for=203.0.113.9;proto=https;host="example.com"` appended to any the
+  client sent. An IPv6 address is written `for="[2001:db8::1]"`.
 - The `header_up` edits: `header_up X-Real-IP {remote_ip}` sets a header,
   `header_up -Cookie` removes one.
 
 The request body is read in full (up to `max_body`) before the backend is
-contacted, and sent with a `Content-Length`.
+contacted, and sent with a `Content-Length`, so a backend that fails can be
+retried with it.
+
+`stream_requests on` in the proxy block sends it on as it arrives instead,
+for large uploads (nginx's `proxy_request_buffering off`):
+
+```
+/upload/*
+    max_body 10gb
+    proxy -> 10.0.0.5:8080
+        stream_requests on
+```
+
+The body goes to the backend with the client's `Content-Length`, or chunked
+when the client sent it chunked, and never sits whole in memory. `max_body`
+still applies: a body that passes it is cut off with 413. Since the body
+can be read only once, a backend that fails after it started is not retried
+with another; a failed connect still is. Middleware on the route sees no
+body. This applies to HTTP/1.1 clients; HTTP/2 clients' bodies are read
+whole, and `h2c://` and `grpc://` backends get the body whole.
 
 ## The reply passed back
 
@@ -147,13 +277,15 @@ sessions kept on their server. All of it is described in [ai.md](ai.md).
 backend connection with a PROXY protocol v1 line (`PROXY TCP4 CLIENT ALLIUM
 CLIENT_PORT ALLIUM_PORT`), so a backend that reads it, such as HAProxy, a
 mail server or another proxy, sees the client's address without trusting a
-header. Such a connection carries that one client's requests, so it is
+header. `proxy_protocol v2` sends the binary version 2 header instead
+(TCP over IPv4 or IPv6), which most load balancers and mail servers also
+read. Such a connection carries that one client's requests, so it is
 never put back in the pool. Allium's own address is the `bind` address and
 the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
 local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
 Stream blocks can also read it from their clients (below).
 
-## Stream blocks (TCP)
+## Stream blocks (TCP and UDP)
 
 ```
 stream :6432
@@ -163,6 +295,7 @@ stream :6432
     idle_timeout 10m
     proxy -> db1:5432, db2:5432
         balance least-conn
+        health tcp every 5s
 ```
 
 A `stream` block proxies TCP connections, the way nginx's `stream` module
@@ -173,14 +306,61 @@ way in (with `client_ca` in a `tls` block, clients must present
 certificates). `allow` and `deny` close connections from other addresses,
 `max_connections` closes connections over the limit, and `idle_timeout`
 (10 minutes by default) closes a connection with no traffic either way.
+`health tcp` in the `proxy` block checks each backend by opening a
+connection, and the balancing policy skips backends that fail.
 
 `proxy_protocol on` in the stream block reads a PROXY protocol header (v1
 or v2) from each client, as sent by a load balancer in front, and uses its
 address for `allow`, `deny` and balancing; in the `proxy` block it sends one
-to the backend. A stream with `tls` can't read one yet, since the TLS
+to the backend (version 2 with `proxy_protocol v2`). A stream with `tls` can't read one yet, since the TLS
 handshake happens first. A stream listens on all addresses (or the `bind`
 address) unless its address names a host. Changing stream blocks needs a
 restart; a reload that changes them is refused.
+
+### SNI passthrough
+
+`sni HOSTS -> TARGETS` lines send TLS connections to backends by the server
+name in the client's ClientHello, without decrypting them: the backend does
+the TLS handshake with its own certificate, and Allium only reads the first
+record to find the name.
+
+```
+stream :443
+    sni app.example.com, www.example.com -> 10.0.0.1:443
+    sni *.internal.example.com -> 10.0.0.2:443, 10.0.0.3:443
+        balance least-conn
+    proxy -> 10.0.0.9:443
+```
+
+An exact host wins over a wildcard, and a longer wildcard over a shorter one.
+A connection whose name matches no `sni` line, or that sends no name, goes to
+the block's `proxy` line, or is closed when there is none. Each `sni` line
+takes the same options as `proxy` (balancing, health checks, PROXY protocol).
+A stream with `sni` can't also terminate TLS with `tls`.
+
+### UDP
+
+`protocol udp` makes a stream relay datagrams instead, for DNS, syslog,
+game servers, WireGuard and the like:
+
+```
+stream :53
+    protocol udp
+    allow 10.0.0.0/8
+    idle_timeout 30s
+    proxy -> 10.0.0.2:53, 10.0.0.3:53
+```
+
+Each client address is a session. Its first datagram picks a backend by the
+balancing policy, and Allium opens a socket to it; later datagrams from that
+client go to the same backend, and the backend's answers go back to the
+client from the stream's address. Datagrams reaching a session's socket
+from anywhere but its backend are dropped. A session ends after
+`idle_timeout` (30 seconds by default) with no datagram either way.
+`allow` and `deny` are checked when a session starts, and `max_connections`
+caps the sessions open at once. Backend names are looked up when a session
+starts. TLS, PROXY protocol and health checks are for TCP streams, and
+`allium run` refuses them in a UDP stream.
 
 ## FastCGI (PHP-FPM)
 
@@ -221,14 +401,81 @@ underscore, which could pose as another header. `param NAME VALUE` sets or
 replaces a variable; the value may use placeholders. The script's `Status`
 header sets the status, and a `Location` with no `Status` is a `302`.
 Lines the server writes to its error stream go to Allium's standard error.
+A header sent more than once becomes one variable, its values joined with
+`, ` (`; ` for `Cookie`).
+
+## SCGI and uwsgi
+
+```
+app.example.com
+    uwsgi -> 127.0.0.1:3031
+        param APP_ENV production
+
+legacy.example.com
+    scgi -> 127.0.0.1:4000
+```
+
+`scgi` and `uwsgi` send requests to application servers that speak those
+protocols, such as uWSGI (`socket = 127.0.0.1:3031`) or an SCGI server.
+They take the same block as `fastcgi` (`root`, `split`, `index`, `param`)
+and send the same variables, and they balance, retry and mark servers down
+like `proxy`. Each request gets its own connection, since neither protocol
+reuses one. The reply may be CGI headers (`Status:`) or, as uWSGI sends, a
+full HTTP/1.1 head; either way it streams back as it arrives.
+
+`allium import` converts nginx's `scgi_pass` and `uwsgi_pass` with their
+`_param` and `_read_timeout` lines.
+
+## HTTP/2 and gRPC backends
+
+```
+api.example.com
+    /helloworld.Greeter/*
+        proxy -> grpc://10.0.0.7:50051, grpc://10.0.0.8:50051
+    /*
+        proxy -> h2c://10.0.0.9:8080
+```
+
+An `h2c://` or `grpc://` backend gets the request over cleartext HTTP/2
+with prior knowledge (RFC 9113 3.3); the two schemes mean the same thing.
+The reply is passed on as it arrives, so server-streaming calls stream, and
+the backend's trailers (`grpc-status`, `grpc-message` and any others) reach
+clients that speak HTTP/2. Balancing, retries, breakers, `header_up` and
+`header_down` work as for any backend. Clients reach gRPC routes over
+HTTP/2: TLS with ALPN `h2`, or `http2 on` on a plain port.
+
+Browsers can't make gRPC calls themselves, so gRPC-Web calls are translated
+on the way, as Envoy does: a request with `Content-Type:
+application/grpc-web` (or `+proto`, `+json`) over HTTP/1.1 or HTTP/2 goes to
+a `grpc://` or `h2c://` backend as gRPC, and the reply comes back with its
+trailers as the body's last frame. `application/grpc-web-text` (base64, for
+clients that can't send binary) works the same way. No setting turns it on;
+the content type decides. Pair it with `cors` when the page is on another
+origin, with `expose grpc-status, grpc-message` so the page can read the status.
+
+When Allium itself can't complete a gRPC or gRPC-Web call (no backend is up,
+a connect fails, a breaker is open), it answers the way gRPC clients
+understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
+`grpc-message`, instead of an HTML error page.
+
+- Each request opens its own backend connection; connections are not yet
+  pooled or multiplexed.
+- The request body is read whole before it is sent, so a bidirectional
+  call whose client waits for a reply before it finishes sending does not
+  work yet; unary, server-streaming and client-streaming calls do.
+- `grpcs://` (gRPC over TLS) waits on ALPN in AIL's TLS client.
+- Health checks to these backends speak HTTP/2: `health PATH` sends `GET
+  PATH`, and `health grpc` calls the standard gRPC health service
+  (`grpc.health.v1.Health/Check`), which must answer SERVING;
+  `health grpc service NAME` asks about one service.
 
 ## Not built yet
 
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
-[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http` or `https`
-(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
+[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
+`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like) that is not an
+extension's protocol ([extensions.md](extensions.md#backend-protocols)). A FastCGI, SCGI or uwsgi server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
-PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not
-yet streamed to the backend.
+PHP-FPM's `listen` to `127.0.0.1:9000`.

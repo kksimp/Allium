@@ -1,0 +1,152 @@
+## The Redis client of `provider redis` (server/provider.ail): one `GET`
+## over RESP (the Redis protocol), with `AUTH` and `SELECT` first when the
+## address asks for them. The address is `HOST:PORT` or
+## `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`.
+
+REDIS_MS := 10000
+
+## Where and how to reach a Redis server.
+struct RedisAddr
+    host str
+    port int
+    user str = ""
+    password str = ""
+    db str = ""
+
+## Reads `address`.
+fn redis_addr(address str) RedisAddr ! Fail
+    if address.starts_with("rediss://")
+        return Fail(msg: "redis address {address}: TLS to Redis (rediss://) is not built yet")
+    mut rest := address.strip_prefix("redis://") else address
+    mut a := RedisAddr(host: "", port: 6379)
+    if at := rest.rfind("@")
+        cred := rest.slice(0, at)
+        rest = rest.slice(at + 1)
+        if colon := cred.find(":")
+            a.user = cred.slice(0, colon)
+            a.password = cred.slice(colon + 1)
+        else
+            a.password = cred
+    if slash := rest.find("/")
+        a.db = rest.slice(slash + 1)
+        rest = rest.slice(0, slash)
+    if rest.starts_with("[")
+        end := rest.find("]") else return Fail(msg: "redis address {address}: unclosed [")
+        a.host = rest.slice(1, end)
+        after := rest.slice(end + 1)
+        if p := after.strip_prefix(":")
+            a.port = p.to_int() else return Fail(msg: "redis address {address}: bad port")
+    elif colon := rest.rfind(":")
+        a.host = rest.slice(0, colon)
+        a.port = rest.slice(colon + 1).to_int() else return Fail(msg: "redis address {address}: bad port")
+    else
+        a.host = rest
+    if a.host == ""
+        return Fail(msg: "redis address {address}: no host")
+    a
+
+## One RESP command: an array of bulk strings.
+fn resp_command(words List[str]) str
+    mut out := "*{words.len()}\r\n"
+    dollar := "$"
+    for w in words
+        out = "{out}{dollar}{w.byte_len()}\r\n{w}\r\n"
+    out
+
+## The value of `key` on the Redis server at `address`; "" when it is not
+## set.
+fn redis_value(address str, key str) str ! Fail
+    a := redis_addr(address)?
+    c := net.connect_within(a.host, a.port, REDIS_MS) else err
+        return Fail(msg: "can't reach redis at {a.host}:{a.port}: {err}")
+    c.set_timeout(REDIS_MS)
+    mut reader := RespReader(conn: c)
+    if a.password != ""
+        words := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
+        c.write(resp_command(words)) else err
+            c.close()
+            return Fail(msg: "redis: {err}")
+        _ := reader.reply() else err
+            c.close()
+            return Fail(msg: "redis AUTH: {err}")
+    if a.db != "" and a.db != "0"
+        c.write(resp_command(["SELECT", a.db])) else err
+            c.close()
+            return Fail(msg: "redis: {err}")
+        _ := reader.reply() else err
+            c.close()
+            return Fail(msg: "redis SELECT {a.db}: {err}")
+    c.write(resp_command(["GET", key])) else err
+        c.close()
+        return Fail(msg: "redis: {err}")
+    got := reader.reply() else err
+        c.close()
+        return Fail(msg: "redis GET {key}: {err}")
+    c.close()
+    got
+
+## Reads RESP replies from a connection.
+struct RespReader
+    conn net.Conn
+    buf bytes = b""
+
+## One reply: a simple string, an integer or a bulk string as text; a nil
+## bulk string as ""; an error reply as the error.
+fn RespReader.reply(mut self) str ! Fail
+    line := self.line()?
+    if line == ""
+        return Fail(msg: "an empty reply")
+    rest := line.slice(1)
+    first := line.char_at(0) else ' '
+    match first
+        '+' => rest
+        ':' => rest
+        '-' => return Fail(msg: rest)
+        '$' =>
+            n := rest.to_int() else return Fail(msg: "a bad bulk length")
+            if n < 0
+                return ""
+            if n > 16777216
+                return Fail(msg: "a value over 16 MiB")
+            data := self.take(n + 2)?
+            data[0..n].to_str() else return Fail(msg: "the value is not UTF-8")
+        _ => return Fail(msg: "an unexpected reply: {line}")
+
+## The next line, without its CRLF.
+fn RespReader.line(mut self) str ! Fail
+    while true
+        if at := self.buf.find(b"\r\n")
+            out := self.buf[0..at].text()
+            self.buf = self.buf[at + 2..]
+            return out
+        if self.buf.len() > 65536
+            return Fail(msg: "a reply line over 64 KiB")
+        self.fill()?
+    ""
+
+## The next `n` bytes.
+fn RespReader.take(mut self, n int) bytes ! Fail
+    while self.buf.len() < n
+        self.fill()?
+    out := self.buf[0..n]
+    self.buf = self.buf[n..]
+    out
+
+fn RespReader.fill(mut self) ! Fail
+    got := self.conn.read_bytes(65536) else err
+        return Fail(msg: "{err}")
+    if got.len() == 0
+        return Fail(msg: "the server closed the connection")
+    self.buf = self.buf.concat(got)
+
+@test fn redis_addresses_and_commands()
+    a := redis_addr("redis://:pw@cache.internal:6380/2") else err
+        unreachable("{err}")
+    assert_eq((a.host, a.port, a.password, a.db), ("cache.internal", 6380, "pw", "2"))
+    b := redis_addr("10.0.0.5") else err
+        unreachable("{err}")
+    assert_eq((b.host, b.port), ("10.0.0.5", 6379))
+    v6 := redis_addr("redis://u:p@[::1]:7000") else err
+        unreachable("{err}")
+    assert_eq((v6.host, v6.port, v6.user), ("::1", 7000, "u"))
+    assert_eq(resp_command(["GET", "allium/config"]), "*2\r\n$3\r\nGET\r\n$13\r\nallium/config\r\n")

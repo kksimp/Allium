@@ -9,7 +9,7 @@ use msg
 
 ## The handler settings: a node has at most one, and a child that sets one
 ## replaces its parent's.
-pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "respond", "mcp"}
+pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "mcp"}
 
 ## A compiled route (or a site's top level).
 pub struct Node
@@ -182,8 +182,7 @@ pub fn holds(c config.Cond, req msg.Request) bool
         _ => false
 
 fn cidr_has(text str, ip List[u8]) bool
-    r := parse_cidr(text) else return false
-    r.contains(ip)
+    in_any(ranges_of([text]), ip)
 
 fn protocol_is(req msg.Request, p str) bool
     match p

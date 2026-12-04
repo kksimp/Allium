@@ -1,6 +1,8 @@
 ## Turns a benchmark results directory into `summary.md`: for each row and
 ## tool, the median of the runs, their spread, the p99 latency, errors, and
-## the tool that leads the row.
+## the tool that leads the row. A tool whose load cores averaged at least
+## LOAD_CAPPED percent busy in any run is marked load-capped: the load
+## generator, not the server, may have set its number, so it can't lead.
 ##
 ##     ail run bench/report/report.ail bench/results/2026-12-04-evas
 ##
@@ -12,12 +14,18 @@
 ## for throughput rows); `p99_ms` is -1 when the tool printed none. Token
 ## stream runs (bench/aiload, row 16) fill `ttfb_ms` and `gap_ms` instead:
 ## the median time to the first event and the p99 gap between events.
+LOAD_CAPPED := 90
+
 struct Run
     rate float
     p99_ms float
     errors int
     ttfb_ms float = -1.0
     gap_ms float = -1.0
+    ## Mean busy percent of the server and load cores during the run; -1 when
+    ## not recorded.
+    server_busy int = -1
+    load_busy int = -1
 
 ## One tool in one row.
 struct Entry
@@ -40,7 +48,7 @@ fn render(dir str) str ! fs.IoError
     mut out := "# Benchmark results: {meta.get("label") else "?"}\n\n"
     out = "{out}Measured {meta.get("date") else "?"} on {meta.get("cpu") else "?"} ({meta.get("cores") else "?"} cores, {meta.get("host") else "?"}).\n"
     out = "{out}Server cores {meta.get("server_cpus") else "?"}, origin cores {meta.get("upstream_cpus") else "?"}, load cores {meta.get("load_cpus") else "?"}; {meta.get("runs") else "?"}.\n"
-    out = "{out}Medians of the runs; spread is (max - min) / median. Raw output is next to this file.\n"
+    out = "{out}Medians of the runs; spread is (max - min) / median. Cores busy is the highest per-run mean; a tool whose load cores reached {LOAD_CAPPED}% is load-capped and can't lead. Raw output is next to this file.\n"
     mut rows := List[int]()
     for name in fs.list_dir(dir)?
         n := name.strip_prefix("row")?.to_int() else continue
@@ -64,13 +72,13 @@ fn render_row(dir str, n int) str ! fs.IoError
         entries.push(entry_of(tool, status.trim(), runs))
     if n == 16
         return render_streams(title, entries)
-    mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---|\n"
+    mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Server cores busy | Load cores busy | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
     mut best := ""
     mut best_rate := 0.0
     mut held := List[str]()
     for e in entries.sorted(by: |e| -median([r.rate for r in e.runs]))
         if e.runs.is_empty()
-            out = "{out}| {e.tool} | | | | 0 | | {e.status} |\n"
+            out = "{out}| {e.tool} | | | | | | 0 | | {e.status} |\n"
             continue
         rates := [r.rate for r in e.runs]
         m := median(rates)
@@ -80,10 +88,14 @@ fn render_row(dir str, n int) str ! fs.IoError
         p99s := [r.p99_ms for r in e.runs if r.p99_ms >= 0.0]
         p99 := if p99s.is_empty() then "" else "{median(p99s):.2}"
         errs := e.runs.fold(0, |acc, r| acc + r.errors)
-        out = "{out}| {e.tool} | {m:,.0} | {spread:.1}% | {p99} | {e.runs.len()} | {errs} | {e.status} |\n"
+        server := busy_text([r.server_busy for r in e.runs])
+        loads := [r.load_busy for r in e.runs]
+        capped := loads.any(|b| b >= LOAD_CAPPED)
+        status := if capped then "load-capped" else e.status
+        out = "{out}| {e.tool} | {m:,.0} | {spread:.1}% | {p99} | {server} | {busy_text(loads)} | {e.runs.len()} | {errs} | {status} |\n"
         if errs > 0
             held.push("{e.tool} ({errs})")
-        elif m > best_rate
+        elif not capped and m > best_rate
             best = e.tool
             best_rate = m
     if best != ""
@@ -147,6 +159,11 @@ fn unit_of(row int) str
         return "calls/s"
     "req/s"
 
+## The highest of the runs' busy percents, or empty when none was recorded.
+fn busy_text(xs List[int]) str
+    top := xs.max() else -1
+    if top < 0 then "" else "{top}%"
+
 ## `key: value` lines.
 fn read_meta(text str) Map[str, str]
     mut m := Map[str, str]()
@@ -165,6 +182,8 @@ fn parse_run(text str, throughput bool) Run
     mut errors := 0
     mut ttfb := -1.0
     mut gap := -1.0
+    mut server_busy := -1
+    mut load_busy := -1
     for raw in text.lines()
         line := raw.trim()
         if v := line.strip_prefix("Requests/sec:")
@@ -173,6 +192,10 @@ fn parse_run(text str, throughput bool) Run
             mbs = megabytes(v.trim())
         elif v := line.strip_prefix("99%")
             p99 = millis(v.trim())
+        elif v := line.strip_prefix("server_cpu_busy:")
+            server_busy = percent(v)
+        elif v := line.strip_prefix("load_cpu_busy:")
+            load_busy = percent(v)
         elif v := line.strip_prefix("p99_us:")
             p99 = (v.trim().to_float() else -1000.0) / 1000.0
         elif v := line.strip_prefix("Non-2xx or 3xx responses:")
@@ -205,7 +228,16 @@ fn parse_run(text str, throughput bool) Run
         errors: errors,
         ttfb_ms: ttfb,
         gap_ms: gap,
+        server_busy: server_busy,
+        load_busy: load_busy,
     )
+
+## The first number of `87% 99%` (mean, then the busiest core).
+fn percent(text str) int
+    words := text.trim().words()
+    if words.is_empty()
+        return -1
+    words[0].strip_suffix("%")?.to_int() else -1
 
 ## wrk's `connect 0, read 0, write 0, timeout 0` -> their sum.
 fn socket_errors(text str) int
@@ -265,6 +297,14 @@ fn median(xs List[float]) float
     assert_eq(r.p99_ms, 3.41)
     assert_eq(r.errors, 0)
     assert_eq(parse_run(text, true).rate, 286.7)
+
+@test fn reads_core_use()
+    r := parse_run("Requests/sec: 10.0\nserver_cpu_busy: 99% 100%\nload_cpu_busy: 87% 92%\n", false)
+    assert_eq(r.server_busy, 99)
+    assert_eq(r.load_busy, 87)
+    assert_eq(parse_run("Requests/sec: 10.0\n", false).load_busy, -1)
+    assert_eq(busy_text([87, 91]), "91%")
+    assert_eq(busy_text([-1]), "")
 
 @test fn reads_wrk_errors()
     r := parse_run(

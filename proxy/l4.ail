@@ -5,15 +5,15 @@ use config
 use msg
 
 ## Opens a connection for stream client `req` (its `peer` and `local` set)
-## to a backend of proxy setting `h`. With `proxy_protocol on` in the proxy
-## block the connection starts with the client's addresses. `done` must be
+## to a backend of proxy setting `h`. With `proxy_protocol on` (or `v2`) in the
+## proxy block the connection starts with the client's addresses. `done` must be
 ## called with the backend once the connection ends.
 pub fn stream_connect(pool Pool, h config.Setting, req msg.Request)(net.Conn, Backend) ! str
     g := group_of(pool, h)
     if g.backends.len() == 0
         return "no backend is up"
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
-    pp := bool_opt(g.opts, "proxy_protocol", false)
+    pp := pp_version(g.opts)
     mut tried := List[str]()
     mut last := "no backend is up"
     for _ in 0..retries + 1
@@ -23,8 +23,8 @@ pub fn stream_connect(pool Pool, h config.Setting, req msg.Request)(net.Conn, Ba
             note_failure(pool, g, b)
             last = err.message
             continue
-        if pp
-            conn.write(proxy_header(req)) else err
+        if pp > 0
+            conn.write_bytes(pp_bytes(req, pp)) else err
                 conn.close()
                 note_failure(pool, g, b)
                 last = "{b.key}: {err}"
@@ -104,3 +104,42 @@ pub fn read_proxy_header(first bytes)(str, bytes) ! str
     bad := read_proxy_header(b"GET / HTTP/1.1\r\n") else err
         (err, b"")
     assert_eq(bad.0, "no PROXY header")
+
+## Picks a backend of proxy setting `h` for a new UDP session from client
+## `req` (spec 3.1): the `ip:port` to send its datagrams to, and the
+## backend, which `stream_done` releases when the session ends. A name is
+## looked up once, when the session starts.
+pub fn datagram_backend(pool Pool, h config.Setting, req msg.Request)(str, Backend) ! str
+    g := group_of(pool, h)
+    if g.backends.len() == 0
+        return "no backend is up"
+    mut tried := List[str]()
+    mut last := "no backend is up"
+    for _ in 0..g.backends.len()
+        b := choose(pool, g, req, tried) else break
+        tried.push(b.key)
+        addr := datagram_addr(b.target) else err
+            note_failure(pool, g, b)
+            last = "{b.key}: {err.msg}"
+            continue
+        begin(pool, b)
+        return (addr, b)
+    return last
+
+## The `ip:port` (`[ip]:port` for IPv6) of a UDP backend.
+fn datagram_addr(t config.Target) str ! Fail
+    if t.port < 1
+        return Fail(msg: "a UDP backend needs a port")
+    mut host := t.host
+    if host.starts_with("[") and host.ends_with("]")
+        host = host.slice(1, host.len() - 1)
+    if host.contains(":")
+        return "[{host}]:{t.port}"
+    if host.chars().all(|c| c == '.' or c.is_digit())
+        return "{host}:{t.port}"
+    ips := net.lookup_all(host) else err
+        return Fail(msg: "can't look up {host}: {err}")
+    if ips.len() == 0
+        return Fail(msg: "{host} has no address")
+    ip := ips[0]
+    if ip.contains(":") then "[{ip}]:{t.port}" else "{ip}:{t.port}"
