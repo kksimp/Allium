@@ -392,6 +392,10 @@ expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 
+# Connection reuse: two requests in a row reach the backend over one connection.
+c1="$(curl_ "$H/one/conn")"; c2="$(curl_ "$H/one/conn")"
+expect "backend connection reused" "$([ -n "$c1" ] && [ "$c1" = "$c2" ] && echo yes)" "yes"
+
 # PROXY protocol to the backend: the client's address and Allium's.
 expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
 
