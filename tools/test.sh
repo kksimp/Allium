@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Allium's test suite, from the repository root:
+#
+#   tools/test.sh            everything below; prints failures and one summary line
+#   tools/test.sh cli        only the command-line tests
+#
+# 1. The AIL pin in .ail-version matches version/version.ail.
+# 2. `ail fmt --check` and `ail check` over the package and the tools.
+# 3. `ail test` runs every @test in the package and the tools.
+# 4. `ail build` writes .build/allium, and tools/clitest runs tests/cli/*.test against it.
+# 5. `bash -n` on every shell script.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+only="${1:-}"
+ail="$(tools/ail.sh --path)"
+fail=0
+step() { echo "== $*" >&2; }
+bad() { echo "FAIL: $*" >&2; fail=1; }
+
+ail_files() { git ls-files '*.ail'; git ls-files --others --exclude-standard '*.ail'; }
+
+if [ -z "$only" ]; then
+    step "pin"
+    pin="$(head -n 1 .ail-version)"
+    grep -q "AIL_COMMIT := \"$pin\"" version/version.ail || bad "version/version.ail's AIL_COMMIT is not .ail-version ($pin)"
+
+    step "fmt"
+    for f in $(ail_files); do
+        "$ail" fmt --check "$f" >/dev/null 2>&1 || bad "not formatted: $f (run: $ail fmt $f)"
+    done
+
+    step "check"
+    "$ail" check --no-tests . || bad "ail check ."
+    "$ail" check --no-tests tools/clitest/clitest.ail || bad "ail check tools/clitest"
+
+    step "unit tests"
+    "$ail" test . || bad "ail test ."
+    "$ail" test tools/clitest/clitest.ail || bad "ail test tools/clitest"
+
+    step "shell"
+    for f in $(git ls-files '*.sh'); do bash -n "$f" || bad "bash -n $f"; done
+fi
+
+step "build"
+mkdir -p .build
+"$ail" build . -o .build/allium || { bad "ail build"; exit 1; }
+
+step "cli tests"
+"$ail" run tools/clitest/clitest.ail "$root/.build/allium" tests/cli || bad "cli tests"
+
+if [ "$fail" = 0 ]; then echo "tools/test.sh: all passed" >&2; else echo "tools/test.sh: FAILED" >&2; exit 1; fi

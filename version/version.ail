@@ -1,0 +1,14 @@
+## Allium's version and the AIL commit it is built with.
+
+## The Allium version (semantic versioning; `-dev` until v1).
+pub VERSION := "0.1.0-dev"
+
+## The AIL commit in `.ail-version`. `tools/test.sh` fails when the two differ.
+pub AIL_COMMIT := "e4287a6a6a5e8039d68775c5b34386134488642d"
+
+## One line for `allium version` and `allium --version`.
+pub fn line() str
+    "allium {VERSION} (AIL {AIL_COMMIT.slice(0, 10)})"
+
+@test fn line_names_both_versions()
+    assert(line().starts_with("allium 0.1.0-dev (AIL "))

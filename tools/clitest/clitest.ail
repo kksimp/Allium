@@ -1,0 +1,102 @@
+## Runs the command-line tests: each `tests/cli/NAME.test` runs the `allium`
+## binary with some arguments and compares its exit code and output.
+##
+##     ail run tools/clitest/clitest.ail BIN tests/cli [FILTER]
+##
+## A test file is a header, a line `---`, then the expected output (stdout,
+## then stderr, as the user sees them):
+##
+##     # what the test checks
+##     args: check tests/cli/data/minimal.conf
+##     exit: 0
+##     ---
+##     ok tests/cli/data/minimal.conf: 2 settings
+##
+## An expected line ending in `...` matches any line that starts with the text
+## before it; a last line of just `...` matches whatever output is left. Prints one line per failure and a summary; exits 1 on a failure.
+
+struct Case
+    name str
+    args List[str]
+    exit int
+    expect List[str]
+
+fn main() !
+    words := env.args()
+    if words.len() < 2
+        io.eprint("usage: clitest BIN DIR [FILTER]")
+        io.exit(2)
+    bin := words[0]
+    dir := words[1]
+    filter := if words.len() > 2 then words[2] else ""
+    mut names := List[str]()
+    for p in fs.list_dir(dir)?
+        if p.ends_with(".test") and path.base(p).contains(filter)
+            names.push(p)
+    names.sort()
+    mut failed := 0
+    for p in names
+        c := parse_case(path.stem(p), fs.read_text(path.join(dir, path.base(p)))?)?
+        if why := run_case(bin, c)
+            failed += 1
+            print("FAIL {c.name}: {why}")
+    print("clitest: {names.len() - failed} passed, {failed} failed")
+    if failed > 0
+        io.exit(1)
+
+## Reads a test file.
+fn parse_case(name str, text str) Case ! str
+    parts := text.split("\n---\n", 2)
+    if parts.len() != 2
+        return "{name}: no `---` line between the header and the expected output"
+    mut argv := List[str]()
+    mut code := 0
+    for line in parts[0].lines()
+        if v := line.strip_prefix("args:")
+            argv = v.words()
+        elif v := line.strip_prefix("exit:")
+            code = v.trim().to_int() else return "{name}: exit is not a number"
+    Case(name: name, args: argv, exit: code, expect: parts[1].trim_end().lines())
+
+## Runs one case; the reason it failed, or none.
+fn run_case(bin str, c Case) str?
+    out := proc.run(bin, c.args, none, 20000) else err
+        return "can't run {bin}: {err}"
+    got := "{out.out}{out.err}".trim_end().lines()
+    if out.status != c.exit
+        return "exit {out.status}, want {c.exit}; output:\n{got.join("\n")}"
+    diff_lines(c.expect, got)
+
+## The first difference between expected and actual lines, or none.
+fn diff_lines(want List[str], got List[str]) str?
+    for i in 0..want.len()
+        if want[i] == "..." and i == want.len() - 1
+            return none
+        if i >= got.len()
+            return "line {i + 1}: missing, want `{want[i]}`"
+        if not line_matches(want[i], got[i])
+            return "line {i + 1}: got `{got[i]}`, want `{want[i]}`"
+    if got.len() > want.len()
+        return "line {want.len() + 1}: unexpected `{got[want.len()]}`"
+    none
+
+fn line_matches(want str, got str) bool
+    if p := want.strip_suffix("...")
+        return got.starts_with(p)
+    want == got
+
+@test fn prefix_lines_match()
+    assert(line_matches("allium 0.1...", "allium 0.1.0-dev (AIL e4287a6a6a)"))
+    assert(not line_matches("allium 0.2...", "allium 0.1.0"))
+    assert(line_matches("ok", "ok"))
+
+@test fn reads_a_case()
+    c := parse_case("t", "# x\nargs: check a.conf\nexit: 1\n---\nline one\nline two\n")?
+    assert_eq(c.args, ["check", "a.conf"])
+    assert_eq(c.exit, 1)
+    assert_eq(c.expect, ["line one", "line two"])
+
+@test fn reports_first_difference()
+    assert_eq(diff_lines(["a", "b"], ["a", "c"]), "line 2: got `c`, want `b`")
+    assert_eq(diff_lines(["a"], ["a"]), none)
+    assert_eq(diff_lines(["a", "..."], ["a", "b", "c"]), none)

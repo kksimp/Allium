@@ -1,0 +1,2 @@
+# Allium: one AIL package (spec mod.pkg.*). Each subdirectory is a module.
+package allium caps fs,env,net,net.serve,clock,proc,random

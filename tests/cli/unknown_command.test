@@ -1,0 +1,6 @@
+# A misspelt command is a usage error (exit 2) with a suggestion.
+args: chek
+exit: 2
+---
+unknown command chek, did you mean check?
+...

@@ -1,0 +1,5 @@
+# `-c FILE` names the configuration, as nginx's does.
+args: check -c tests/cli/data/minimal.conf
+exit: 0
+---
+ok tests/cli/data/minimal.conf: 2 settings

@@ -1,0 +1,5 @@
+# `--version` is the same as `version`.
+args: --version
+exit: 0
+---
+allium 0.1.0-dev

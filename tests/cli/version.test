@@ -1,0 +1,5 @@
+# `allium version` names the Allium version and the AIL commit.
+args: version
+exit: 0
+---
+allium 0.1.0-dev (AIL ...

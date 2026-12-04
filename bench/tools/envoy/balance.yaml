@@ -1,0 +1,44 @@
+# Row 11: least-request balancing over 8 origins (Envoy's least-connections policy).
+static_resources:
+  listeners:
+  - name: web
+    address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+    per_connection_buffer_limit_bytes: 1048576
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: web
+          codec_type: AUTO
+          generate_request_id: false
+          http2_protocol_options: { max_concurrent_streams: 128 }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              dynamic_stats: false
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: { prefix: "/" }
+                route: { cluster: origins }
+  clusters:
+  - name: origins
+    type: STATIC
+    lb_policy: LEAST_REQUEST
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: origins
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9000 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9001 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9002 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9003 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9004 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9005 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9006 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 9007 } } }

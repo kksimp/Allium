@@ -1,0 +1,4 @@
+# `check -q` prints nothing when the configuration is valid.
+args: check -q tests/cli/data/minimal.conf
+exit: 0
+---
