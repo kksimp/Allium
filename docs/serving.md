@@ -38,14 +38,14 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) | privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md), `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
 The settings in the "not built" column, and global settings such as
-`workers` and `user`, stop `allium run` with the message above.
+`workers`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -66,6 +66,13 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   saving the file (or a file it includes) reloads it the same way, within
   about a second. The [admin API](admin-api.md) does the same over HTTP,
   with dry runs and rollback.
+- **Running as root:** `user NAME [group GROUP]` in the global block lets
+  Allium start as root, open its ports (80 and 443 need root on most Unix
+  systems), and then run on as `NAME`. Everything after that runs as that
+  user: the storage directory, log files and certificate files must be
+  writable or readable by it. A TLS port still waiting for its first
+  certificate opens at start with a stand-in from the local CA, since it
+  could not be opened later. Not available on Windows.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
   default), and exits.

@@ -145,7 +145,7 @@ pub fn acme_loop(
                 if awaits_cert(port, auto) or sh.stopping.load()
                     still.push(idx)
                     continue
-                l := open_port(c, port, auto) else err
+                l := open_port(c, port, auto, false) else err
                     io.eprint("allium: port {port.port}: {err}")
                     still.push(idx)
                     continue

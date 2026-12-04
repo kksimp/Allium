@@ -88,6 +88,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "user",
     "tracing",
     "watch",
     "challenge",
@@ -313,13 +314,16 @@ fn serve(c config.Config, plan route.Plan, path str) int
     mut opened := List[Open]()
     mut waiting := List[int]()
     auto := auto_certs(c, plan)
+    # After `user` gives root up, a port below 1024 can't be opened later,
+    # so a port still waiting for its certificate opens now with a stand-in.
+    drops := c.setting("user") != none
     for i in 0..plan.ports.len()
         port := plan.ports[i]
-        if awaits_cert(port, auto)
+        if awaits_cert(port, auto) and not drops
             io.eprint("allium: port {port.port} opens once the certificate for {port_names(port)} arrives")
             waiting.push(i)
             continue
-        l := open_port(c, port, auto) else err
+        l := open_port(c, port, auto, drops) else err
             io.eprint("allium: port {port.port}: {err}")
             for o in opened
                 o.l.close()
@@ -353,6 +357,13 @@ fn serve(c config.Config, plan route.Plan, path str) int
     with sh.late as mut late
         for al in admins
             late.push(al.l)
+    if u := c.setting("user")
+        name := u.text("name", "")
+        proc.drop_privileges(name, u.text("group", "")) else err
+            io.eprint("allium: user {name}: {err}")
+            for o in opened
+                o.l.close()
+            return 1
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
@@ -540,13 +551,19 @@ fn check_runner(ch Channel[CheckJob])
 
 ## Opens the listener for one port: plain, or TLS with every certificate
 ## its sites have.
-fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener ! str
+fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool) net.Listener ! str
     addr := "{bind_host(c)}:{port.port}"
     if not port.tls
         l := net.listen(addr) else err
             return "can't listen on {addr}: {err}"
         return l
-    certs := tls_certs(port, auto, storage_root(c))?
+    mut certs := tls_certs(port, auto, storage_root(c))?
+    if certs.len() == 0 and standin
+        mut names := List[str]()
+        for x in port.certs
+            names.extend(auto_names(x))
+        if names.len() > 0
+            certs.push(internal_cert(storage_root(c), names)?)
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]

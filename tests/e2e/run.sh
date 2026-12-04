@@ -469,5 +469,16 @@ for _ in $(seq 50); do [ "$(curl_ "$H/teapot")" = "saved and seen" ] && break; s
 expect "watch reloads" "$(curl_ "$H/teapot")" "saved and seen"
 expect "watch history" "$(curl_ "$A/history" | grep -o '"source":"reload"' | head -n 1)" '"source":"reload"'
 
+# user: root binds, then runs on as another user (only when run as root).
+uport=$((base + 14))
+printf 'global\n    bind 127.0.0.1\n    user no-such-user\n\n:%s\n    respond 200 "u"\n' "$uport" > "$work/user.conf"
+expect "user unknown" "$(.build/allium run "$work/user.conf" 2>&1 >/dev/null | grep -c 'allium: user no-such-user')" "1"
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    sed -i.bak 's/no-such-user/nobody/' "$work/user.conf"
+    .build/allium run "$work/user.conf" 2>/dev/null & upid=$!; pids+=($upid)
+    for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$uport/" && break; sleep 0.1; done
+    expect "user drops root" "$(curl_ "http://127.0.0.1:$uport/") $(ps -o user= -p "$upid" | tr -d ' ')" "u nobody"
+fi
+
 echo "e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi
