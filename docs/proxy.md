@@ -180,6 +180,18 @@ in a batch one refused call refuses the batch. Every `tools/list` reply has
 those tools taken out, in a JSON body or in each event of a stream, so
 agents are not offered what they can't call.
 
+## PROXY protocol
+
+`proxy_protocol on` in a `proxy` block (or its upstream) starts every
+backend connection with a PROXY protocol v1 line (`PROXY TCP4 CLIENT ALLIUM
+CLIENT_PORT ALLIUM_PORT`), so a backend that reads it, such as HAProxy, a
+mail server or another proxy, sees the client's address without trusting a
+header. Such a connection carries that one client's requests, so it is
+never put back in the pool. Allium's own address is the `bind` address and
+the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
+local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
+Reading the PROXY protocol from clients comes with stream blocks.
+
 ## FastCGI (PHP-FPM)
 
 ```
@@ -224,8 +236,7 @@ Lines the server writes to its error stream go to Allium's standard error.
 
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
-[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)),
-`proxy_protocol`, and backends with a scheme other than `http` or `https`
+[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http` or `https`
 (`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set

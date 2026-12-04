@@ -46,6 +46,8 @@ struct Live
     ## knowledge) is answered beside HTTP/1.1.
     h2c List[bool]
     header_ms int
+    ## The address listeners open on (`bind`).
+    bind str
 
 ## How many tasks wait in `accept` on each listener, so a slow TLS
 ## handshake (which runs inside `accept`) does not hold up the others.
@@ -104,6 +106,7 @@ pub BUILT := {
     "deny_tools",
     "dns",
     "client_ca",
+    "proxy_protocol",
     "bind",
     "fastcgi",
     "param",
@@ -231,7 +234,13 @@ fn live_of(c config.Config, plan route.Plan) Live
         idle_ms: ms_of(g, "idle_timeout", 75000),
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
+        bind: bind_host(c),
     )
+
+## The `bind` address, or every IPv4 address.
+fn bind_host(c config.Config) str
+    b := c.setting("bind") else return "0.0.0.0"
+    b.text("host", "0.0.0.0")
 
 fn ms_of(g List[config.Setting], name str, fallback int) int
     st := config.find(g, name) else return fallback
@@ -373,8 +382,7 @@ fn spawn_check(pool proxy.Pool, chk proxy.Check)
 ## Opens the listener for one port: plain, or TLS with every certificate
 ## its sites have.
 fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener ! str
-    host := if b := c.setting("bind") then b.text("host", "0.0.0.0") else "0.0.0.0"
-    addr := "{host}:{port.port}"
+    addr := "{bind_host(c)}:{port.port}"
     if not port.tls
         l := net.listen(addr) else err
             return "can't listen on {addr}: {err}"
@@ -529,6 +537,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.port = port.port
         req.tls_version = tls_ver
         req.client_name = client
+        req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
@@ -679,6 +688,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         port: port.port,
         tls_version: tls_ver,
         client_name: client,
+        local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
     t := target_of(ctx, req)

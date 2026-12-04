@@ -103,6 +103,10 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1
             strip_prefix /one
             header_up X-From allium
+    /pp/*
+        proxy -> 127.0.0.1:$b1
+            proxy_protocol on
+            strip_prefix /pp
     /old
         redirect -> /new 302
     /teapot
@@ -361,6 +365,9 @@ expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
 expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
+
+# PROXY protocol to the backend: the client's address and Allium's.
+expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
 
 # Client certificates (client_ca).
 M="https://localhost:$mtls/"

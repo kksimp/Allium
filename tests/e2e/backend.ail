@@ -9,6 +9,7 @@
 ##     /llm         a model reply in JSON reporting 60 tokens of usage
 ##     /sse         a model reply as Server-Sent Events reporting 25 tokens
 ##     /mcp         an MCP server with the tools search and delete
+##     /proxied     the PROXY protocol line the connection began with
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -30,6 +31,7 @@ fn main() !
 
 fn serve(c net.Conn, name str, sick Atomic[bool])
     mut buf := b""
+    mut proxy_line := ""
     while true
         end := buf.find(b"\r\n\r\n") else -1
         if end < 0
@@ -40,7 +42,11 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
             continue
         head := buf[0..end].text()
         buf = buf[end + 4..]
-        lines := head.split("\r\n")
+        mut lines := head.split("\r\n")
+        # A PROXY protocol v1 line comes before the first request.
+        if lines[0].starts_with("PROXY ")
+            proxy_line = lines[0]
+            lines = lines[1..]
         parts := lines[0].split(" ")
         method := parts[0]
         path := if parts.len() > 1 then parts[1] else "/"
@@ -64,6 +70,9 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
         if path == "/ws"
             echo(c, name, method, path, hdrs)
             return
+        if path == "/proxied"
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: {proxy_line.byte_len()}\r\n\r\n{proxy_line}") else break
+            continue
         if path == "/auth"
             good := (hdrs.get("authorization") else "") == "Bearer letmein"
             reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"

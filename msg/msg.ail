@@ -29,6 +29,8 @@ pub struct Request
     pub body bytes = b""
     ## The client's address and port, `ip:port`.
     pub peer str = ""
+    ## Allium's own address on the connection, `ip:port`.
+    pub local str = ""
     ## Whether the connection is TLS.
     pub tls bool = false
     ## The port the request arrived on.
