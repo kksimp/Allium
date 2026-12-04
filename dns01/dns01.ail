@@ -9,6 +9,7 @@
 ## | Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API (an API token with Zone.DNS edit) |
 ## | RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates to the primary server, signed with TSIG (BIND, Knot, PowerDNS, Windows DNS) |
 ## | deSEC | `dns desec TOKEN` | the deSEC API (desec.ail) |
+## | DigitalOcean | `dns digitalocean TOKEN` | the DigitalOcean API (digitalocean.ail) |
 ## | Route 53 | `dns route53 KEY_ID SECRET [zone ZONE_ID]` | the Route 53 API, signed with SigV4 (route53.ail) |
 ## | A command | `dns exec COMMAND` | `COMMAND present NAME VALUE`, then `COMMAND cleanup NAME VALUE` (exec.ail) |
 use route
@@ -27,6 +28,7 @@ pub struct Env
     pub resolver str
     pub cloudflare_api str = "https://api.cloudflare.com/client/v4"
     pub desec_api str = "https://desec.io/api/v1"
+    pub digitalocean_api str = "https://api.digitalocean.com/v2"
     pub route53_api str = "https://route53.amazonaws.com"
     pub propagation_ms int = 300000
 
@@ -66,6 +68,8 @@ pub fn present(d route.Dns, e Env, name str, value str) bool ! str
         return true
     if d.provider == "desec"
         return desec_present(d, e, name, value)
+    if d.provider == "digitalocean"
+        return do_present(d, e, name, value)
     if d.provider == "route53"
         return r53_present(d, e, name, value)
     if d.provider == "exec"
@@ -99,6 +103,8 @@ fn remove(d route.Dns, e Env, name str, value str) bool ! str
         return true
     if d.provider == "desec"
         return desec_remove(d, e, name, value)
+    if d.provider == "digitalocean"
+        return do_remove(d, e, name, value)
     if d.provider == "route53"
         return r53_remove(d, e, name, value)
     if d.provider == "exec"

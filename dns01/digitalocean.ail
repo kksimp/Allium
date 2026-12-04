@@ -1,0 +1,76 @@
+## `dns digitalocean TOKEN`: the DigitalOcean API, with a personal access
+## token that may write the domain's records (scope `domain:update`, or a
+## full-access token). The domain is the longest suffix of the record's name
+## that the account has; DigitalOcean keeps each TXT value as a record of its
+## own, so a wildcard and its base name each get theirs.
+use route
+use std.net.dns
+
+DO_TTL := 30
+
+fn do_present(d route.Dns, e Env, name str, value str) bool ! str
+    domain := do_domain(d, e, name) else err
+        return err.msg
+    _ := do_call(d, e, "POST", "/domains/{domain}/records", do_record(name, domain, value))?
+    servers := zone_servers(e, domain)
+    if servers.len() > 0
+        dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
+            return "{err}"
+    true
+
+fn do_remove(d route.Dns, e Env, name str, value str) bool ! str
+    domain := do_domain(d, e, name) else err
+        return err.msg
+    got := do_call(d, e, "GET", "/domains/{domain}/records?type=TXT&name={name}&per_page=200", "")?
+    doc := parse_json(got.body) else return "DigitalOcean answered with no JSON"
+    recs := doc.arr("domain_records") else List[Json]()
+    for r in recs
+        if unquote(r.str("data") else "") == value
+            id := (r.get("id") else continue).as_int() else continue
+            _ := do_call(d, e, "DELETE", "/domains/{domain}/records/{id}", "")?
+    true
+
+## The domain of the account that holds `name`: the longest suffix of it
+## that `GET /domains/NAME` finds.
+fn do_domain(d route.Dns, e Env, name str) str ! Fail
+    mut at := name
+    while at.contains(".")
+        got := do_call(d, e, "GET", "/domains/{at}", "") else err
+            return Fail(msg: err)
+        if got.status == 200
+            return at
+        dot := at.find(".") else break
+        at = at.slice(dot + 1, at.len())
+    return Fail(msg: "no DigitalOcean domain of this token holds {name}")
+
+## The body that adds TXT `value` at `name` in `domain`.
+fn do_record(name str, domain str, value str) str
+    mut o := Json.Obj([])
+    o.set("type", Json.Str("TXT"))
+    o.set("name", Json.Str(desec_subname(name, domain)))
+    o.set("data", Json.Str(value))
+    o.set("ttl", Json.Num(DO_TTL.to_float()))
+    o.to_text()
+
+## One API call; 404 is an answer (a domain the account doesn't have), any
+## other status outside 200-299 fails with DigitalOcean's message.
+fn do_call(d route.Dns, e Env, method str, path str, body str) net.Response ! str
+    mut o := net.options()
+    o.timeout_ms = 30000
+    o.headers["authorization"] = "Bearer {d.token}"
+    if body != ""
+        o.headers["content-type"] = "application/json"
+        o.body = body
+    got := net.request(method, "{e.digitalocean_api}{path}", o) else err
+        return "DigitalOcean: {err}"
+    if got.status == 404 or (got.status >= 200 and got.status < 300)
+        return got
+    doc := parse_json(got.body) else Json.Null
+    message := doc.str("message") else got.body.trim()
+    return "DigitalOcean answered {got.status}: {message}"
+
+@test fn digitalocean_requests()
+    assert_eq(
+        do_record("_acme-challenge.www.example.com", "example.com", "abc"),
+        "\{\"type\":\"TXT\",\"name\":\"_acme-challenge.www\",\"data\":\"abc\",\"ttl\":30}",
+    )

@@ -191,6 +191,7 @@ fn all_specs() List[Spec]
                 "provider:cloudflare token:any",
                 "provider:rfc2136 server:any [key str] [secret str] [algorithm str]",
                 "provider:desec token:any",
+                "provider:digitalocean token:any",
                 "provider:route53 key:any secret:any [zone str]",
                 "provider:exec command:any",
             ],
