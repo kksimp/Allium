@@ -25,6 +25,9 @@ pub struct Shared
     pub logs Logs
     ## ACME HTTP-01 answers: challenge path to key authorization.
     pub challenges Mutex[Map[str, str]]
+    ## ACME TLS-ALPN-01 challenge certificates, served beside the real ones
+    ## to handshakes that ask for `acme-tls/1` alone.
+    pub alpn Mutex[List[net.TlsCert]]
     ## TLS listeners opened after start, once their first automatic
     ## certificate arrived; closed at a stop like the rest.
     pub late Mutex[List[net.Listener]]
@@ -72,6 +75,7 @@ pub BUILT := {
     "storage",
     "email",
     "acme_ca",
+    "challenge",
     "tls",
     "http2",
     "hsts",
@@ -273,6 +277,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         inflight: Atomic(0),
         logs: logs,
         challenges: Mutex(Map[str, str]()),
+        alpn: Mutex(List[net.TlsCert]()),
         late: Mutex(List[net.Listener]()),
         lim: mw.new_limiter(),
         auth: mw.new_auth(),
@@ -448,7 +453,8 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert]) net.Listener
 ## Whether TLS port `port` has only automatic certificates and none of
 ## them has been obtained yet, so it can't open until one arrives.
 fn awaits_cert(port route.Port, auto List[AutoCert]) bool
-    if not port.tls or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0)
+    if not port.tls
+        or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0 or c.challenge == "tls-alpn-01")
         return false
     certs := tls_certs(port, auto, "") else return false
     certs.len() == 0
@@ -506,10 +512,16 @@ fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] !
             out.push(net.TlsCert(cert: cert, key: key))
         else
             names := auto_names(c)
+            mut found := false
             for a in auto
                 if names.len() > 0 and a.names == names
                     if got := a.load()
                         out.push(got)
+                        found = true
+            # TLS-ALPN-01 is answered on this port, so it opens before the
+            # first certificate arrives, with a stand-in from the local CA.
+            if not found and names.len() > 0 and c.challenge == "tls-alpn-01" and root != ""
+                out.push(internal_cert(root, names)?)
     out
 
 ## Accepts connections on `l` until it is closed, serving each in a task.

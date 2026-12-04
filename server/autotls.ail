@@ -14,8 +14,11 @@ pub struct AutoCert
     pub directory str
     pub root str
     pub contacts List[str]
-    ## The DNS provider for DNS-01, or none (provider "") for HTTP-01.
+    ## The DNS provider for DNS-01, or none (provider "") for HTTP-01 or
+    ## TLS-ALPN-01.
     pub dns route.Dns
+    ## `http-01` or `tls-alpn-01` when there is no DNS provider.
+    pub challenge str
 
 ## The automatic certificates a plan needs, one per set of names.
 pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
@@ -37,6 +40,7 @@ pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
                 root: root,
                 contacts: contacts,
                 dns: cert.dns,
+                challenge: cert.challenge,
             ))
     out
 
@@ -109,11 +113,17 @@ pub fn acme_loop(
         for a in auto
             if sh.stopping.load()
                 break
+            solver := if a.dns.provider
+                != "" then dns_solver(a.dns, denv) elif a.challenge
+                == "tls-alpn-01" then alpn_solver(
+                    Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes),
+                    sh,
+                ) else http01
             r := acme.ensure(
                 acme.open(a.root),
                 iss_of(a),
                 a.names,
-                if a.dns.provider != "" then dns_solver(a.dns, denv) else http01,
+                solver,
                 time.now_ms() / 1000,
             ) else err
                 io.eprint("allium: certificate for {a.names.join(", ")}: {err}")
@@ -128,16 +138,7 @@ pub fn acme_loop(
                 if local.len() > 0 and internal_due(root, local)
                     changed = true
         if changed
-            for i in 0..listeners.len()
-                port := plan.ports[indexes[i]]
-                if not port.tls
-                    continue
-                certs := tls_certs(port, auto, root) else err
-                    io.eprint("allium: port {port.port}: {err}")
-                    continue
-                if certs.len() > 0
-                    listeners[i].set_certs(certs) else err
-                        io.eprint("allium: port {port.port}: can't load the new certificates: {err}")
+            swap_certs(Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes), sh)
             mut still := List[int]()
             for idx in pending
                 port := plan.ports[idx]
@@ -162,6 +163,59 @@ pub fn acme_loop(
             time.sleep_ms(1000)
             waited += 1000
     g.wait_all() else return
+
+## The open listeners and what their certificates come from.
+struct Certs
+    c config.Config
+    plan route.Plan
+    auto List[AutoCert]
+    ls List[net.Listener]
+    ## The plan's port index of each listener.
+    idx List[int]
+
+## Loads the current certificates, and the TLS-ALPN-01 challenge
+## certificates being served, into every open TLS listener.
+fn swap_certs(w Certs, sh Shared)
+    root := storage_root(w.c)
+    alpn := sh.alpn.get()
+    for i in 0..w.ls.len()
+        port := w.plan.ports[w.idx[i]]
+        if not port.tls
+            continue
+        mut certs := tls_certs(port, w.auto, root) else err
+            io.eprint("allium: port {port.port}: {err}")
+            continue
+        if certs.len() == 0
+            continue
+        for x in alpn
+            certs.push(x)
+        w.ls[i].set_certs(certs) else err
+            io.eprint("allium: port {port.port}: can't load the new certificates: {err}")
+
+## A TLS-ALPN-01 solver: the challenge certificate is served by the open
+## TLS listeners (the CA connects to port 443).
+fn alpn_solver(w Certs, sh Shared) stdacme.Solver
+    stdacme.Solver(
+        kind: "tls-alpn-01",
+        present: |p| alpn_present(w, sh, p),
+        cleanup: |p| alpn_cleanup(w, sh, p),
+    )
+
+fn alpn_present(w Certs, sh Shared, p stdacme.Pending) ! Fail
+    if not w.idx.any(|i| w.plan.ports[i].tls)
+        return Fail(msg: "no TLS port is open to answer TLS-ALPN-01")
+    kpem := stdacme.key_pem(p.alpn_key) else err
+        return Fail(msg: err.message)
+    cert := stdacme.pem("CERTIFICATE", p.alpn_cert)
+    with sh.alpn as mut xs
+        xs.push(net.TlsCert(cert: cert, key: kpem))
+    swap_certs(w, sh)
+
+fn alpn_cleanup(w Certs, sh Shared, p stdacme.Pending)
+    cert := stdacme.pem("CERTIFICATE", p.alpn_cert)
+    with sh.alpn as mut xs
+        xs = xs.filter(|x| x.cert != cert)
+    swap_certs(w, sh)
 
 ## A DNS-01 solver through provider `d`.
 fn dns_solver(d route.Dns, e dns01.Env) stdacme.Solver

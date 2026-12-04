@@ -149,6 +149,12 @@ fn all_specs() List[Spec]
         s("ciphers", "X", ["names:any..."], "The TLS 1.2 cipher suites offered, in order."),
         s("client_ca", "X", ["path [optional]"], "Require (or with optional, request) client certificates signed by this CA."),
         s("ocsp", "X", ["bool"], "Staple OCSP responses (on by default)."),
+        s(
+            "challenge",
+            "X",
+            ["kind:http-01|tls-alpn-01"],
+            "The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443.",
+        ),
         s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
         s(
             "dns",

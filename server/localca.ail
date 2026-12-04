@@ -1,6 +1,6 @@
 ## The local certificate authority (spec 3.4): `tls internal`, and HTTPS
 ## sites named `localhost`, `*.localhost`, an IP address or a name no public
-## CA can prove (one label, `.local`, `.internal`, `.home.arpa`, `.test`),
+## CA can prove (one label, `.local`, `.internal`, `.home.arpa`),
 ## get certificates signed by a root that Allium makes on first use and
 ## keeps under `STORAGE/pki/local/`. Clients trust them once that root
 ## (`root.crt`) is added to their trust store.
@@ -26,7 +26,7 @@ pub fn local_name(name str) bool
         return true
     if n.contains(":") or n.replace(".", "").chars().all(|c| c.is_digit())
         return true
-    for suffix in [".localhost", ".local", ".internal", ".home.arpa", ".test", ".invalid"]
+    for suffix in [".localhost", ".local", ".internal", ".home.arpa"]
         if n.ends_with(suffix)
             return true
     false
@@ -117,7 +117,8 @@ fn ensure_ca(dir str, now int)(bytes, str) ! str
     assert(local_name("printer.local"))
     assert(local_name("db.internal"))
     assert(local_name("nas"))
-    assert(local_name("*.dev.test"))
+    assert(local_name("*.dev.internal"))
+    assert(not local_name("example.test"))
     assert(not local_name("example.com"))
     assert(not local_name("*.example.com"))
     c := route.Cert(names: ["example.com", "localhost"], mode: "auto", dns: route.Dns())

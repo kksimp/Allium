@@ -46,6 +46,8 @@ pub struct Cert
     ## How ACME DNS-01 challenges are answered (`dns` in the tls block);
     ## `provider` is "" for HTTP-01.
     pub dns Dns
+    ## The ACME challenge without a DNS provider: `http-01` or `tls-alpn-01`.
+    pub challenge str = "http-01"
 
 ## A DNS provider for DNS-01 challenges.
 pub struct Dns
@@ -123,7 +125,11 @@ fn Plan.port_index(mut self, port int, tls bool) int ! str
 ## Records that `host` is served on this port with certificates from `c`.
 fn Port.add_cert(mut self, host str, c Cert)
     for mut have in self.certs
-        if have.mode == c.mode and have.cert == c.cert and have.key == c.key and have.dns == c.dns
+        if have.mode == c.mode
+            and have.cert == c.cert
+            and have.key == c.key
+            and have.dns == c.dns
+            and have.challenge == c.challenge
             if not have.names.contains(host)
                 have.names.push(host)
             return
@@ -169,8 +175,14 @@ fn cert_of(t config.Setting?) Cert
         )
     if s.text("mode", "") == "internal"
         return Cert(names: [], mode: "internal", dns: Dns())
-    d := config.find(s.children, "dns") else return Cert(names: [], mode: "auto", dns: Dns())
-    Cert(names: [], mode: "auto", dns: Dns(
+    ch := if c := config.find(s.children, "challenge") then c.text("kind", "http-01") else "http-01"
+    d := config.find(s.children, "dns") else return Cert(
+        names: [],
+        mode: "auto",
+        dns: Dns(),
+        challenge: ch,
+    )
+    Cert(names: [], mode: "auto", challenge: ch, dns: Dns(
         provider: d.text("provider", ""),
         token: d.text("token", ""),
         server: d.text("server", ""),

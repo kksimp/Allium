@@ -2,7 +2,8 @@
 # Automatic HTTPS end to end: Allium gets a wildcard certificate from Pebble
 # (Let's Encrypt's test CA) through DNS-01, putting the TXT record in place with
 # a TSIG-signed RFC 2136 update to a small DNS server (dns_server.py, dnspython),
-# then serves HTTPS with it. Run from the repository root:
+# and another through TLS-ALPN-01 on Pebble's TLS port (5001), then serves
+# HTTPS with them. Run from the repository root:
 #
 #   tests/acme/run.sh
 #
@@ -63,12 +64,19 @@ global
     tls
         dns rfc2136 127.0.0.1:$dnsport key allium-key secret $secret
     respond 200 "hello {host}"
+
+# TLS-ALPN-01 on Pebble's tlsPort, with a stand-in local certificate until then.
+alpn.example.test:5001
+    tls
+        challenge tls-alpn-01
+    respond 200 "alpn {host}"
 CONF
 # Pebble's own HTTPS certificate comes from its test CA; loopback skips any proxy.
 export SSL_CERT_FILE="$peb/src/test/certs/pebble.minica.pem" NO_PROXY='*' no_proxy='*'
 unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 300); do grep -q "serving port $https" "$work/allium.err" && break; sleep 0.2; done
+for _ in $(seq 300); do grep -q "certificate for alpn.example.test obtained" "$work/allium.err" && break; sleep 0.2; done
 
 pass=0; fail=0
 expect() { # NAME ACTUAL EXPECTED
@@ -85,6 +93,7 @@ sans="$(echo | openssl s_client -connect "127.0.0.1:$https" -servername b.exampl
 expect "certificate names" "$sans" "DNS:*.example.test,DNS:example.test"
 expect "updates signed and applied" "$(grep -c "^update _acme-challenge.example.test. \['" "$work/dns.log")" "2"
 expect "record removed" "$(tail -n 1 "$work/dns.log")" "update _acme-challenge.example.test. []"
+expect "tls-alpn-01" "$(curl -s --noproxy '*' --max-time 10 --cacert "$work/root.pem" --resolve "alpn.example.test:5001:127.0.0.1" https://alpn.example.test:5001/)" "alpn alpn.example.test"
 expect "nothing refused" "$(grep -c refused "$work/dns.log")" "0"
 
 echo "acme: $pass passed, $fail failed"

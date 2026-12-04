@@ -505,6 +505,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `ciphers` | `ciphers NAMES...` | a tls block | The TLS 1.2 cipher suites offered, in order. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
+| `challenge` | `challenge http-01\|tls-alpn-01` | a tls block | The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443. |
 | `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
 | `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 
