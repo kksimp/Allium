@@ -34,7 +34,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Area | Built | Not built yet |
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying, h2c and gRPC backends | h2c by `Upgrade`, HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
@@ -515,6 +515,18 @@ so `client_ca` applies to a whole port: every site on that port must ask the
 same, and `allium run` refuses a file where they differ. Such a port gives
 no session tickets, so each connection presents its certificate. Changing
 `client_ca` needs a restart.
+
+OCSP stapling is on: for a certificate whose chain names its issuer and an
+OCSP responder (the Authority Information Access extension), Allium asks the
+responder whether it is still good and sends the signed answer in the
+handshake to clients that ask (`status_request`), so they need not ask the
+CA themselves. Answers are fetched at start, every six hours, and when a
+certificate changes; a failed fetch keeps the last good answer while it is
+valid. `ocsp off` in a `tls` block turns it off for that certificate.
+Let's Encrypt certificates have named no responder since 2025, so they are
+served without one. Responders are reached over `http://`, as they are
+published. A port that opens later, once its first automatic certificate
+arrives, gets answers after a restart.
 
 HTTP/2 is offered over TLS through ALPN, and clients that don't ask for it get
 HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.

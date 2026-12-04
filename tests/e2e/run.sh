@@ -27,7 +27,7 @@ mkdir -p .build
 "$ail" build tests/e2e/grpc.ail -o "$work/grpc" || { echo "e2e: the gRPC server does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
@@ -59,6 +59,15 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 printf 'extendedKeyUsage=clientAuth\n' > "$work/client.ext"
 openssl x509 -req -in "$work/client.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
     -out "$work/client.pem" -days 2 -extfile "$work/client.ext" 2>/dev/null
+
+# A certificate from that CA whose OCSP responder is openssl's, for stapling.
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/ocsp.key" -out "$work/ocsp.csr" -subj /CN=ocsp.test 2>/dev/null
+printf 'subjectAltName=DNS:ocsp.test\nauthorityInfoAccess=OCSP;URI:http://127.0.0.1:%s\n' "$ocp" > "$work/ocsp.ext"
+openssl x509 -req -in "$work/ocsp.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -set_serial 7 \
+    -out "$work/ocsp.pem" -days 2 -extfile "$work/ocsp.ext" 2>/dev/null
+cat "$work/ocsp.pem" "$work/ca.pem" > "$work/ocsp-chain.pem"
+printf 'V\t991231235959Z\t\t07\tunknown\t/CN=ocsp.test\n' > "$work/ocsp-index.txt"
 
 cat > "$work/allium.conf" <<CONF
 global
@@ -266,6 +275,10 @@ localhost:$mtls
         proxy -> 127.0.0.1:$dead
             breaker 50 min 2 open 30s
 
+ocsp.test:$https
+    tls $work/ocsp-chain.pem $work/ocsp.key
+    respond 200 "stapled"
+
 localhost:$https, other.test:$https
     tls $work/cert.pem $work/key.pem
     root $work/www
@@ -281,6 +294,8 @@ CONF
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
 "$work/grpc" serve "127.0.0.1:$gr" & pids+=($!)
+openssl ocsp -index "$work/ocsp-index.txt" -port "$ocp" -rsigner "$work/ca.pem" -rkey "$work/ca.key" \
+    -CA "$work/ca.pem" -nmin 60 > /dev/null 2>&1 & pids+=($!)
 # Redis, for the redis provider, when it is installed.
 if command -v redis-server > /dev/null; then
     redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw > /dev/null & pids+=($!)
@@ -469,6 +484,8 @@ expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "
 expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
 expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
 expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+for _ in $(seq 50); do echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -q 'Cert Status: good' && break; sleep 0.1; done
+expect "ocsp stapling" "$(echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -o 'Cert Status: good')" "Cert Status: good"
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
 expect "unknown host" "$(code -k --resolve "nope.test:$https:127.0.0.1" "https://nope.test:$https/")" "421"
 expect "hsts" "$(curl_ -k -I "$S/" | tr -d '\r' | grep -i '^strict-transport-security:' | cut -d' ' -f2)" "max-age=2592000"

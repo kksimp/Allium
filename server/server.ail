@@ -195,6 +195,7 @@ pub BUILT := {
     "max_age",
     "websocket",
     "pass_host",
+    "ocsp",
     "forwarded",
     "fail_after",
     "fail_timeout",
@@ -491,6 +492,8 @@ fn serve(
             waiting,
             sh,
         ))
+    if wants_stapling(c, plan, auto, [o.index for o in opened])
+        g.add(spawn ocsp_loop(c, auto, [o.l for o in opened], [o.index for o in opened], sh))
     mut addrs := [o.l.addr() for o in opened]
     addrs.extend([s.l.addr() for s in streams])
     ports := addrs.join(", ")
@@ -752,11 +755,23 @@ fn wants_tls12(c config.Config) bool
 ## signs, and automatic ones from the ACME store when they have been
 ## obtained.
 fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] ! str
-    mut out := List[net.TlsCert]()
+    got := tls_flagged(port, auto, root, true)?
+    [p.0 for p in got]
+
+## The pairs of `tls_certs`, each with whether OCSP answers are stapled to
+## it. Without `local`, a local-CA certificate is an empty stand-in, so the
+## others keep their places without one being made.
+fn tls_flagged(
+    port route.Port,
+    auto List[AutoCert],
+    root str,
+    local bool,
+) List[(net.TlsCert, bool)] ! str
+    mut out := List[(net.TlsCert, bool)]()
     for c in port.certs
-        local := internal_names(c)
-        if local.len() > 0
-            out.push(internal_cert(root, local)?)
+        inside := internal_names(c)
+        if inside.len() > 0
+            out.push((if local then internal_cert(root, inside)? else net.TlsCert(cert: "", key: ""), false))
         if c.mode == "internal"
             continue
         if c.mode == "files"
@@ -764,19 +779,19 @@ fn tls_certs(port route.Port, auto List[AutoCert], root str) List[net.TlsCert] !
                 return "can't read the certificate {c.cert}: {err.kind}"
             key := fs.read_text(c.key) else err
                 return "can't read the key {c.key}: {err.kind}"
-            out.push(net.TlsCert(cert: cert, key: key))
+            out.push((net.TlsCert(cert: cert, key: key), c.ocsp))
         else
             names := auto_names(c)
             mut found := false
             for a in auto
                 if names.len() > 0 and a.names == names
                     if got := a.load()
-                        out.push(got)
+                        out.push((got, c.ocsp))
                         found = true
             # TLS-ALPN-01 is answered on this port, so it opens before the
             # first certificate arrives, with a stand-in from the local CA.
             if not found and names.len() > 0 and c.challenge == "tls-alpn-01" and root != ""
-                out.push(internal_cert(root, names)?)
+                out.push((if local then internal_cert(root, names)? else net.TlsCert(cert: "", key: ""), false))
     out
 
 ## Accepts connections on `l` until it is closed, serving each in a task.

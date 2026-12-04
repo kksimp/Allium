@@ -1,0 +1,337 @@
+## OCSP stapling (spec 3.4): Allium asks each certificate's OCSP responder
+## (RFC 6960) whether the certificate is still good, and staples the signed
+## answer to its TLS handshakes, so clients need not ask the CA themselves.
+## It is on by default; `ocsp off` in a `tls` block turns it off for that
+## block's certificates.
+##
+## The responder's URL comes from the certificate's Authority Information
+## Access extension; a certificate without one (Let's Encrypt has issued
+## none since 2025) or with no issuer in its chain is passed over. Answers
+## are fetched at start, again every six hours, and when a certificate
+## changes. A failed fetch keeps the last good answer while it is valid.
+
+use config
+use http1
+use msg
+use route
+
+## How often answers are fetched again.
+OCSP_EVERY_MS := 21600000
+
+## The longest answer read.
+OCSP_MAX := 65536
+
+## A DER element of `d`: its tag, where its contents start and end, and
+## where the whole element starts.
+struct Der
+    tag int
+    at int
+    end int
+    start int
+
+## The element at `at`, if it fits in `d` up to `limit`.
+fn der_at(d bytes, at int, limit int) Der?
+    if at + 2 > limit
+        return none
+    tag := d[at].to_int()
+    first := d[at + 1].to_int()
+    mut len := first
+    mut body := at + 2
+    if first >= 128
+        n := first - 128
+        if n < 1 or n > 4 or body + n > limit
+            return none
+        len = 0
+        for i in 0..n
+            len = (len << 8) | d[body + i].to_int()
+        body += n
+    if body + len > limit
+        return none
+    Der(tag: tag, at: body, end: body + len, start: at)
+
+## The elements inside constructed element `e`.
+fn der_kids(d bytes, e Der) List[Der]
+    mut out := List[Der]()
+    mut at := e.at
+    while at < e.end
+        k := der_at(d, at, e.end) else break
+        out.push(k)
+        at = k.end
+    out
+
+## One DER element of `tag` around `contents`.
+fn der(tag int, contents bytes) bytes
+    n := contents.len()
+    mut h := List[u8]()
+    h.push_u8(tag)
+    if n < 128
+        h.push_u8(n)
+    elif n < 256
+        h.push_u8(0x81)
+        h.push_u8(n)
+    elif n < 65536
+        h.push_u8(0x82)
+        h.push_u8(n >> 8)
+        h.push_u8(n & 255)
+    else
+        h.push_u8(0x83)
+        h.push_u8(n >> 16)
+        h.push_u8((n >> 8) & 255)
+        h.push_u8(n & 255)
+    bytes.from_list(h).concat(contents)
+
+## id-pe-authorityInfoAccess and id-ad-ocsp, as DER object identifiers.
+OID_AIA := b"\x06\x08\x2b\x06\x01\x05\x05\x07\x01\x01"
+OID_OCSP := b"\x06\x08\x2b\x06\x01\x05\x05\x07\x30\x01"
+
+## SHA-1's AlgorithmIdentifier, the hash RFC 6960 CertIDs use.
+SHA1_ALG := b"\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00"
+
+## What OCSP needs from a leaf certificate: its serial number (the whole
+## INTEGER element), its issuer's name (the whole Name element), and its
+## responder URL ("" for none).
+struct LeafInfo
+    serial bytes
+    issuer bytes
+    url str
+
+## The tbsCertificate fields of `cert`.
+fn tbs_fields(cert bytes) List[Der]
+    top := der_at(cert, 0, cert.len()) else return []
+    parts := der_kids(cert, top)
+    if parts.len() < 1
+        return []
+    der_kids(cert, parts[0])
+
+fn leaf_info(cert bytes) LeafInfo?
+    mut f := tbs_fields(cert)
+    if f.len() > 0 and f[0].tag == 0xa0
+        f = f[1..]
+    if f.len() < 6
+        return none
+    mut url := ""
+    for x in f[6..]
+        if x.tag != 0xa3
+            continue
+        exts := der_at(cert, x.at, x.end) else continue
+        for ext in der_kids(cert, exts)
+            kids := der_kids(cert, ext)
+            if kids.len() < 2 or cert[kids[0].start..kids[0].end] != OID_AIA
+                continue
+            value := kids[kids.len() - 1]
+            aia := der_at(cert, value.at, value.end) else continue
+            for ad in der_kids(cert, aia)
+                pair := der_kids(cert, ad)
+                if pair.len() == 2
+                    and cert[pair[0].start..pair[0].end] == OID_OCSP
+                    and pair[1].tag == 0x86
+                    url = cert[pair[1].at..pair[1].end].text()
+    LeafInfo(serial: cert[f[0].start..f[0].end], issuer: cert[f[2].start..f[2].end], url: url)
+
+## The issuer's public key: the contents of its subjectPublicKey BIT STRING
+## without the unused-bits byte.
+fn issuer_key(cert bytes) bytes?
+    mut f := tbs_fields(cert)
+    if f.len() > 0 and f[0].tag == 0xa0
+        f = f[1..]
+    if f.len() < 6
+        return none
+    spki := der_kids(cert, f[5])
+    if spki.len() != 2 or spki[1].tag != 3 or spki[1].end <= spki[1].at
+        return none
+    cert[spki[1].at + 1..spki[1].end]
+
+## The DER OCSPRequest for `leaf`, issued by the holder of `key`.
+fn ocsp_request(leaf LeafInfo, key bytes) bytes
+    name_hash := hash.sha1_legacy_bytes(leaf.issuer)
+    key_hash := hash.sha1_legacy_bytes(key)
+    cert_id := der(
+        0x30,
+        SHA1_ALG.concat(der(4, name_hash)).concat(der(4, key_hash)).concat(leaf.serial),
+    )
+    der(0x30, der(0x30, der(0x30, der(0x30, cert_id))))
+
+## The DER certificates of a PEM chain, in order.
+fn pem_certs(text str) List[bytes]
+    mut out := List[bytes]()
+    mut inside := false
+    mut b64 := List[str]()
+    for line in text.lines()
+        t := line.trim()
+        if t == "-----BEGIN CERTIFICATE-----"
+            inside = true
+            b64 = []
+        elif t == "-----END CERTIFICATE-----"
+            inside = false
+            if got := bytes.from_base64(b64.join(""))
+                out.push(got)
+        elif inside
+            b64.push(t)
+    out
+
+## Asks the responder at `url` (plain `http://`, as responders are) about
+## the leaf; the DER answer.
+fn fetch_ocsp(url str, request bytes) bytes ! Fail
+    rest := url.strip_prefix("http://") else return Fail(msg: "{url}: only http:// responders are supported")
+    slash := rest.find("/") else rest.len()
+    hostport := rest.slice(0, slash)
+    path := if slash < rest.len() then rest.slice(slash) else "/"
+    colon := hostport.rfind(":")
+    host := if c := colon then hostport.slice(0, c) else hostport
+    port := if c := colon then hostport.slice(c + 1).to_int() else 80 else 80
+    conn := net.connect_within(host, port, 10000) else err
+        return Fail(msg: "can't reach {url}: {err}")
+    defer conn.close()
+    conn.set_timeout(10000)
+    head := http1.request_head("POST", path, [
+        msg.Header(name: "host", value: hostport),
+        msg.Header(name: "content-type", value: "application/ocsp-request"),
+        msg.Header(name: "content-length", value: "{request.len()}"),
+        msg.Header(name: "connection", value: "close"),
+    ])
+    conn.write_bytes(head.concat(request)) else err
+        return Fail(msg: "{url}: {err}")
+    mut rd := http1.reader(conn)
+    hb := rd.head_bytes(65536, false) else err
+        return Fail(msg: "{url}: {err}")
+    hbytes := hb else return Fail(msg: "{url} closed the connection")
+    rh := http1.parse_response(hbytes, "POST") else err
+        return Fail(msg: "{url}: {err}")
+    if rh.status != 200
+        return Fail(msg: "{url} answered {rh.status}")
+    body := rd.read_body(rh.framing, OCSP_MAX) else err
+        return Fail(msg: "{url}: {err}")
+    body
+
+## The OCSP answer for the first certificate of PEM chain `chain`; an
+## empty answer when it has no responder or no issuer in the chain.
+fn staple_for(chain str) bytes ! Fail
+    certs := pem_certs(chain)
+    if certs.len() < 2
+        return b""
+    leaf := leaf_info(certs[0]) else return Fail(msg: "the certificate can't be read")
+    if leaf.url == ""
+        return b""
+    key := issuer_key(certs[1]) else return Fail(msg: "the issuer certificate can't be read")
+    fetch_ocsp(leaf.url, ocsp_request(leaf, key))
+
+## Whether any certificate of `certs` names an OCSP responder.
+fn any_responder(certs List[net.TlsCert]) bool
+    for c in certs
+        got := pem_certs(c.cert)
+        if got.len() >= 2
+            if leaf := leaf_info(got[0])
+                if leaf.url != ""
+                    return true
+    false
+
+## The answers stapled to one listener: the chains they are for, and
+## when they were fetched.
+struct Stapled
+    key str = ""
+    answers List[bytes] = []
+    at int = 0
+
+## Whether stapling has anything to do: a TLS port whose certificates are
+## from ACME, or name an OCSP responder.
+fn wants_stapling(c config.Config, plan route.Plan, auto List[AutoCert], idx List[int]) bool
+    for i in idx
+        port := plan.ports[i]
+        if not port.tls
+            continue
+        if port.certs.any(|x| x.ocsp and x.mode == "auto")
+            return true
+        pairs := tls_flagged(port, auto, storage_root(c), false) else continue
+        if any_responder([p.0 for p in pairs if p.1])
+            return true
+    false
+
+## Keeps OCSP answers stapled to the certificates of the open TLS
+## listeners `ls` (plan ports `idx`). Each minute it reapplies them, since
+## loading new certificates drops them; it fetches them again every
+## OCSP_EVERY_MS, or at once when a listener's certificates change.
+fn ocsp_loop(c config.Config, auto List[AutoCert], ls List[net.Listener], idx List[int], sh Shared)
+    root := storage_root(c)
+    mut kept := [Stapled() for _ in ls]
+    while not sh.stopping.load()
+        live := sh.live.get()
+        now := time.mono_ns() / 1000000
+        for i in 0..ls.len()
+            if sh.stopping.load()
+                return
+            port := live.plan.ports[idx[i]]
+            if not port.tls
+                continue
+            pairs := tls_flagged(port, auto, root, false) else continue
+            key := pairs.map(|p| p.0.cert).join("\n")
+            fresh := key != kept[i].key or kept[i].at == 0 or now - kept[i].at > OCSP_EVERY_MS
+            if fresh
+                before := if key == kept[i].key then kept[i].answers else []
+                kept[i] = Stapled(key: key, answers: fetch_all(pairs, before, port.port), at: now)
+            for n, answer in kept[i].answers.enumerate()
+                if answer.len() == 0
+                    continue
+                ls[i].set_ocsp(n, answer) else err
+                    if fresh
+                        io.eprint("allium: port {port.port}: OCSP: the answer is refused: {err}")
+        mut waited := 0
+        while waited < 60000 and not sh.stopping.load()
+            time.sleep_ms(1000)
+            waited += 1000
+
+## Fresh answers for `pairs`; where a fetch fails, the answer in `before`.
+fn fetch_all(pairs List[(net.TlsCert, bool)], before List[bytes], port int) List[bytes]
+    mut out := List[bytes]()
+    for n, p in pairs.enumerate()
+        old := if n < before.len() then before[n] else b""
+        if not p.1 or p.0.cert == ""
+            out.push(b"")
+            continue
+        got := staple_for(p.0.cert) else err
+            io.eprint("allium: port {port}: OCSP: {err}")
+            out.push(old)
+            continue
+        out.push(got)
+    out
+
+## A leaf (serial 2, responder http://127.0.0.1:8888) and its CA, made with
+## openssl for the test below.
+TEST_CHAIN := [
+    "-----BEGIN CERTIFICATE-----",
+    "MIIBtjCCAVygAwIBAgIBAjAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5BbGxpdW0t",
+    "VGVzdC1DQTAgFw0yNjEyMDQxMzQ4MTZaGA8yMTI2MTExMDEzNDgxNlowFDESMBAG",
+    "A1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhh7jSFct",
+    "Qf6FYmY6G+2KJlujN9m2e1J21U0LktdjlOLlSIxMGIFUQmijD5b2974O1gaQZw+k",
+    "IArXgVEbZBHXWKOBlzCBlDAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2FsaG9z",
+    "dDAxBggrBgEFBQcBAQQlMCMwIQYIKwYBBQUHMAGGFWh0dHA6Ly8xMjcuMC4wLjE6",
+    "ODg4ODAdBgNVHQ4EFgQUa2M8OP1UWSNQQbkkOJy4Vr34v7cwHwYDVR0jBBgwFoAU",
+    "dSGNdpHPlnvZCwY+PwiMQ+3LbykwCgYIKoZIzj0EAwIDSAAwRQIhAOe1eN5gTESH",
+    "XF8Pj+PNMAaXG79Qsbas/lf7M0Uof3I7AiBZUwF2DIk9zcljSgCofqwzuqDdG8o/",
+    "2mfKJ+f6e9PSCA==",
+    "-----END CERTIFICATE-----",
+    "-----BEGIN CERTIFICATE-----",
+    "MIIBeTCCAR6gAwIBAgIUabfMF/sVNDqHDJEeUZwTdi2VBO8wCgYIKoZIzj0EAwIw",
+    "GTEXMBUGA1UEAwwOQWxsaXVtLVRlc3QtQ0EwIBcNMjYxMjA0MTM0ODE2WhgPMjEy",
+    "NjExMTAxMzQ4MTZaMBkxFzAVBgNVBAMMDkFsbGl1bS1UZXN0LUNBMFkwEwYHKoZI",
+    "zj0CAQYIKoZIzj0DAQcDQgAEskJk2s8yEEIob9KqUUkRjNZLrRPztCXftoCbKJV/",
+    "DLUpHFiIT8egFUGnVv8h7lleImIcLqxKvvy8QSXXOLQLYqNCMEAwDwYDVR0TAQH/",
+    "BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFHUhjXaRz5Z72QsGPj8I",
+    "jEPty28pMAoGCCqGSM49BAMCA0kAMEYCIQDLM2VqkYIjuNChIfbIUb6C1baX+GLN",
+    "c5sq2G5UGPdKHAIhAMBpb/+c8pcLr4Vl5hgqof9CIYJeoCOlY6uxS/cwPNYg",
+    "-----END CERTIFICATE-----",
+]
+
+@test fn ocsp_requests_from_a_chain()
+    chain := TEST_CHAIN.join("\n")
+    certs := pem_certs(chain)
+    assert_eq(certs.len(), 2)
+    leaf := leaf_info(certs[0]) else unreachable("the leaf reads")
+    assert_eq(leaf.url, "http://127.0.0.1:8888")
+    assert_eq(leaf.serial[0].to_int(), 2)
+    key := issuer_key(certs[1]) else unreachable("the issuer reads")
+    req := ocsp_request(leaf, key)
+    assert_eq(req[0].to_int(), 0x30)
+    top := der_at(req, 0, req.len()) else unreachable("the request reads")
+    assert_eq(top.end, req.len())
+    long := der(4, "x".repeat(300).to_bytes())
+    assert_eq(long[0..4], b"\x04\x82\x01\x2c")
