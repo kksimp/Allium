@@ -86,6 +86,10 @@ chain tiny_limit
     /api/*
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             health /healthz every 1s
+    /sticky/*
+        proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
+            sticky cookie srv
+            strip_prefix /sticky
     /llm/*
         tokens 100/min per key
         proxy -> 127.0.0.1:$b1
@@ -404,6 +408,12 @@ curl_ -o /dev/null -H "traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa
 for _ in $(seq 60); do grep -q "$T" "$work/traces.jsonl" 2>/dev/null && break; sleep 0.1; done
 expect "trace exported" "$(grep -o "\"traceId\":\"$T\",\"spanId\":\"[0-9a-f]*\",\"parentSpanId\":\"00f067aa0ba902b7\"" "$work/traces.jsonl" | wc -l | tr -d ' ')" "1"
 expect "unsampled not exported" "$(grep -c aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$work/traces.jsonl")" "0"
+
+# Sticky sessions: the cookie from the first reply keeps the backend.
+first="$(curl_ -c "$work/jar" "$H/sticky/x" | grep -o '"name":"[a-z]*"')"
+names="$(for _ in 1 2 3 4; do curl_ -b "$work/jar" "$H/sticky/x" | grep -o '"name":"[a-z]*"'; done | sort -u)"
+expect "sticky cookie set" "$(grep -c 'srv' "$work/jar")" "1"
+expect "sticky keeps the backend" "$names" "$first"
 
 # Connection reuse: two requests in a row reach the backend over one connection.
 c1="$(curl_ "$H/one/conn")"; c2="$(curl_ "$H/one/conn")"

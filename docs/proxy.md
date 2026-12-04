@@ -51,6 +51,24 @@ when every other backend is down.
 The hash policies use rendezvous hashing: when a backend goes down, only the
 clients that were on it move.
 
+### Sticky sessions
+
+`sticky cookie NAME [ttl DURATION]` sends each client back to the backend that
+answered it first:
+
+```
+app.example.com
+    proxy -> 10.0.0.1:8080, 10.0.0.2:8080
+        sticky cookie srv ttl 12h
+```
+
+The first reply sets the cookie `NAME`, holding a short hash of the backend
+(never its address), with `Path=/`, `HttpOnly`, `SameSite=Lax`, `Secure` over
+HTTPS, and `Max-Age` when `ttl` is given (otherwise it lasts the browser
+session). Later requests with that cookie go to the same backend while it is
+up; if it is down or gone, the balancing policy picks another, and the reply
+sets a new cookie.
+
 ## Failures and retries
 
 A backend fails a request when it can't be reached within `connect_timeout`

@@ -150,7 +150,7 @@ pub fn forward(
                 break
             continue
         note_success(pool, b)
-        return r
+        return sticky_reply(g.opts, b, req, r)
     msg.error_page(last)
 
 ## Why a backend attempt failed, and whether another backend may be tried

@@ -27,6 +27,8 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
                 live.push(i)
     if live.len() == 0
         return none
+    if si := sticky_pick(g, live, req)
+        return g.backends[si]
     i := match policy.0
         "least-conn" => least(g, live, stats)
         "queue-depth" => shortest_queue(g, live, stats)
