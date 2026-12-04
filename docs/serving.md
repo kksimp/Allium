@@ -487,6 +487,7 @@ global
 | `header_timeout` | 60 s | the connection closes |
 | `idle_timeout` | 75 s between requests on a keep-alive connection | the connection closes |
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
+| `max_connections` (global) | no limit | new client connections are closed at once until one ends |
 
 Request bodies are read in full (up to `max_body`) before the handler runs.
 

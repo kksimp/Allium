@@ -469,6 +469,18 @@ for _ in $(seq 50); do [ "$(curl_ "$H/teapot")" = "saved and seen" ] && break; s
 expect "watch reloads" "$(curl_ "$H/teapot")" "saved and seen"
 expect "watch history" "$(curl_ "$A/history" | grep -o '"source":"reload"' | head -n 1)" '"source":"reload"'
 
+# max_connections: one connection held open fills a limit of one.
+mport2=$((base + 15))
+printf 'global\n    bind 127.0.0.1\n    max_connections 1\n\n:%s\n    respond 200 "m"\n' "$mport2" > "$work/max.conf"
+.build/allium run "$work/max.conf" 2>/dev/null & pids+=($!)
+for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$mport2/" && break; sleep 0.1; done
+exec 7<>"/dev/tcp/127.0.0.1/$mport2"
+sleep 0.2
+expect "max_connections full" "$(code "http://127.0.0.1:$mport2/")" "000"
+exec 7>&-
+sleep 0.3
+expect "max_connections freed" "$(curl_ "http://127.0.0.1:$mport2/")" "m"
+
 # user: root binds, then runs on as another user (only when run as root).
 uport=$((base + 14))
 printf 'global\n    bind 127.0.0.1\n    user no-such-user\n\n:%s\n    respond 200 "u"\n' "$uport" > "$work/user.conf"

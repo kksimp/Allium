@@ -39,7 +39,7 @@ the default once AIL's standard library has Unix sockets.
 | `POST /config` | checks the `allium.conf` text in the body and puts it in force |
 | `POST /config?dry_run=1` | only checks it, and shows what would change |
 | `POST /reload` | loads the configuration file again, as `SIGHUP` does |
-| `GET /history` | the last ten configurations put in force |
+| `GET /history` | the last configurations put in force (ten, or `history N` in the global block) |
 | `POST /rollback/ID` | puts configuration `ID` of the history in force again |
 | `GET /status` | version, uptime, ports, backend health and certificates |
 | `POST /cache/purge` | removes cached replies: `{"key": "..."}` or `{"prefix": "..."}` |

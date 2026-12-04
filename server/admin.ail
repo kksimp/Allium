@@ -27,7 +27,8 @@ use route
 use version
 use std.net.acme as stdacme
 
-## How many applied configurations are kept for rollback.
+## How many applied configurations are kept for rollback, unless
+## `history` says.
 HISTORY := 10
 
 ## The largest request body the admin API reads.
@@ -55,7 +56,7 @@ fn remember(sh Shared, source str, text str, c config.Config) int
             text: text,
             json: c.to_json().to_text(),
         ))
-        while h.len() > HISTORY
+        while h.len() > sh.keep.load()
             _ := h.remove_at(0)
     id
 
