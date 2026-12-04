@@ -1,0 +1,172 @@
+## UDP streams (spec 3.1): a stream block with `protocol udp` relays
+## datagrams, the way nginx's `stream` module does with `listen ... udp`.
+##
+##     stream :53
+##         protocol udp
+##         allow 10.0.0.0/8
+##         idle_timeout 30s
+##         proxy -> 10.0.0.2:53, 10.0.0.3:53
+##
+## Each client address is a session: its first datagram picks a backend
+## (by the proxy block's balancing) and opens a socket to it, later ones go
+## to the same backend, and the backend's answers go back to the client from
+## the stream's address. A session ends when it has been quiet for
+## `idle_timeout` (30 seconds unless set). `allow` and `deny` are checked
+## when a session starts, and `max_connections` caps the sessions open at
+## once.
+use config
+use msg
+use proxy
+
+## A UDP session ends after this long with no datagram either way, unless
+## the stream sets `idle_timeout`.
+UDP_IDLE_MS := 30000
+
+## How often a waiting receive wakes up to check for shutdown.
+UDP_TICK_MS := 1000
+
+## One open UDP stream address.
+struct UdpListen
+    u net.Udp
+    st config.Stream
+    port int
+
+## One client's session: the socket to its backend.
+struct UdpSession
+    sock net.Udp
+    to str
+    last Atomic[int]
+
+## Whether a stream relays UDP.
+fn is_udp(st config.Stream) bool
+    p := config.find(st.settings, "protocol") else return false
+    p.text("proto", "tcp") == "udp"
+
+## Opens every address of every UDP stream block.
+fn open_udp(c config.Config) List[UdpListen] ! str
+    mut out := List[UdpListen]()
+    for st in c.streams.filter(|x| is_udp(x))
+        for a in st.addresses
+            host := if a.host != "" then a.host else bind_host(c)
+            addr := "{host}:{a.port}"
+            u := net.udp(addr) else err
+                for o in out
+                    o.u.close()
+                return "can't listen for UDP on {addr}: {err}"
+            out.push(UdpListen(u: u, st: st, port: a.port))
+    out
+
+## Relays datagrams for one UDP stream address until shutdown.
+fn udp_loop(s UdpListen, sh Shared)
+    settings := s.st.settings
+    idle := if it := config.find(settings, "idle_timeout") then it.duration(
+        "duration",
+        UDP_IDLE_MS,
+    ) else UDP_IDLE_MS
+    limit := if m := config.find(settings, "max_connections") then m.int("int", 0) else 0
+    sessions := Mutex(Map[str, UdpSession]())
+    g := TaskGroup()
+    while not sh.stopping.load()
+        d := s.u.recv(UDP_TICK_MS) else continue
+        got := d else continue
+        client := got.from
+        mut found := List[UdpSession]()
+        with sessions as mut m
+            if x := m.get(client)
+                found.push(x)
+        if found.len() > 0
+            x := found[0]
+            x.last.store(time.now_ms())
+            x.sock.send_to(x.to, got.data) else continue
+            continue
+        live := sh.live.get()
+        req := msg.Request(
+            method: "",
+            target: "",
+            path: "",
+            query: "",
+            version: "",
+            peer: client,
+            local: "{live.bind}:{s.port}",
+            port: s.port,
+        )
+        if not allowed(settings, req)
+            continue
+        mut open := 0
+        with sessions as mut m
+            open = m.len()
+        if limit > 0 and open >= limit
+            continue
+        h := config.find(settings, "proxy") else continue
+        pick := proxy.datagram_backend(live.pool, h, req) else err
+            io.eprint("allium: stream udp :{s.port}: {client}: {err}")
+            continue
+        to, b := pick
+        local := if to.starts_with("[") then "[::]:0" else "0.0.0.0:0"
+        sock := net.udp(local) else err
+            io.eprint("allium: stream udp :{s.port}: {client}: {err}")
+            proxy.stream_done(live.pool, b)
+            continue
+        x := UdpSession(sock: sock, to: to, last: Atomic(time.now_ms()))
+        with sessions as mut m
+            m[client] = x
+        sock.send_to(to, got.data) else err
+            io.eprint("allium: stream udp :{s.port}: {client}: {to}: {err}")
+        sh.inflight.add(1)
+        g.add(spawn udp_replies(s, client, x, sessions, idle, live.pool, b, sh))
+    g.wait_all() else return
+    s.u.close()
+
+## Sends the backend's answers for one session back to its client, until
+## the session has been quiet for `idle` ms or the server stops.
+fn udp_replies(
+    s UdpListen,
+    client str,
+    x UdpSession,
+    sessions Mutex[Map[str, UdpSession]],
+    idle int,
+    pool proxy.Pool,
+    b proxy.Backend,
+    sh Shared,
+)
+    while not sh.stopping.load()
+        if time.now_ms() - x.last.load() > idle
+            break
+        d := x.sock.recv(UDP_TICK_MS) else break
+        got := d else continue
+        # Only the backend's answers go back; anything else that finds the
+        # session's port is dropped.
+        if got.from != x.to
+            continue
+        x.last.store(time.now_ms())
+        s.u.send_to(client, got.data) else continue
+    with sessions as mut m
+        m.remove(client)
+    x.sock.close()
+    proxy.stream_done(pool, b)
+    sh.inflight.add(-1)
+
+## The proxy options of a UDP stream's `proxy` line, with those of any
+## upstream it names.
+@allow("expr.match.3") fn udp_backend_opts(c config.Config, p config.Setting) List[config.Setting]
+    mut out := p.children
+    for v in config.many_of(p.get("to"))
+        match v
+            config.Value.Dest(t) =>
+                for u in c.upstreams
+                    if u.name == t.upstream and t.upstream != ""
+                        out = out.concat(u.settings)
+            _ => continue
+    out
+
+## What a UDP stream can't do, as `file:line:col: message` lines.
+fn udp_unbuilt(c config.Config, st config.Stream) List[str]
+    mut out := List[str]()
+    for name in ["tls", "proxy_protocol", "sni"]
+        if x := config.find(st.settings, name)
+            out.push("{x.at.file}:{x.at.line}:{x.at.col}: `{name}` is for TCP streams; a UDP stream relays datagrams as they are")
+    if p := config.find(st.settings, "proxy")
+        for name in ["proxy_protocol", "health"]
+            if x := config.find(udp_backend_opts(c, p), name)
+                out.push("{x.at.file}:{x.at.line}:{x.at.col}: `{name}` is not built for UDP backends")
+    out

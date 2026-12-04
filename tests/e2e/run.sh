@@ -204,6 +204,10 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1
             forwarded on
             strip_prefix /rfc7239
+    /upload/*
+        max_body 3mb
+        proxy -> 127.0.0.1:$b1
+            stream_requests on
     /peruser
         auth basic $work/users realm Test
         limit 1/min per user nodelay
@@ -450,6 +454,15 @@ expect "replace proxied" "$(curl_ "$H/swap/x" | grep -o '"name":"[a-z]*"')" '"na
 expect "geoip allowed" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4' "$H/geo")" "from YY"
 expect "geoip denied" "$(code -H 'X-Forwarded-For: 203.0.113.9' "$H/geo")" "403"
 expect "trusted proxy client" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4, 203.0.113.9' "$H/whoami")" "203.0.113.9"
+# stream_requests: bodies go to the backend as they arrive, whole and in
+# order, with Content-Length or chunked as the client sent them.
+head -c 2000000 /dev/urandom > "$work/up.bin"
+expect "streamed upload" "$(curl_ -X POST --data-binary @"$work/up.bin" "$H/upload/x" | grep -o '"got":[0-9]*')" '"got":2000000'
+expect "streamed chunked upload" "$(curl_ -X POST -H 'Transfer-Encoding: chunked' --data-binary @"$work/up.bin" "$H/upload/x" | grep -o '"got":[0-9]*')" '"got":2000000'
+head -c 4000000 /dev/zero > "$work/big.bin"
+expect "streamed upload over max_body" "$(code -X POST --data-binary @"$work/big.bin" "$H/upload/x")" "413"
+expect "streamed chunked upload over max_body" "$(code -X POST -H 'Transfer-Encoding: chunked' --data-binary @"$work/big.bin" "$H/upload/x")" "413"
+expect "keep-alive after a streamed upload" "$(curl_ -X POST --data-binary @"$work/up.bin" "$H/upload/a" -o /dev/null --next -s "$H/upload/b" | grep -o '"path":"[^"]*"')" '"path":"/upload/b"'
 expect "forwarded header" "$(curl_ "$H/rfc7239/x" | python3 -c 'import json,sys; print(json.load(sys.stdin)["fwd"])')" "for=127.0.0.1;proto=http;host=\"127.0.0.1:$http\""
 expect "oidc redirects to the provider" "$(curl_ -o /dev/null -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
 expect "oidc login" "$(curl_ -L -c "$work/jar" -b "$work/jar" "$H/sso/page")" "hi alice@test"
@@ -459,6 +472,35 @@ expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")"
 expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
 expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
+if command -v python3 >/dev/null; then
+    # gRPC-Web: a browser-style call over HTTP/1.1 becomes gRPC to the backend,
+    # and the trailers come back as the body's last frame.
+    gw() { # CONTENT-TYPE: prints the messages and trailers of a Say call
+        python3 - "$http" "$1" <<'PY'
+import base64, http.client, sys
+port, ct = int(sys.argv[1]), sys.argv[2]
+body = b"\x00\x00\x00\x00\x02hi"
+if "text" in ct:
+    body = base64.b64encode(body)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c.request("POST", "/echo.Echo/Say", body, {"Content-Type": ct, "X-Grpc-Web": "1"})
+r = c.getresponse()
+data = r.read()
+if "text" in r.getheader("content-type"):
+    data = base64.b64decode(data)
+out = [r.getheader("content-type")]
+i = 0
+while i + 5 <= len(data):
+    flag, n = data[i], int.from_bytes(data[i + 1:i + 5], "big")
+    part = data[i + 5:i + 5 + n]
+    out.append(("T " + ",".join(sorted(l for l in part.decode().split("\r\n") if l))) if flag & 0x80 else part.decode())
+    i += 5 + n
+print(" | ".join(out))
+PY
+    }
+    expect "grpc-web" "$(gw application/grpc-web+proto)" "application/grpc-web+proto | echo: hi | T grpc-status: 0,x-note: said"
+    expect "grpc-web text" "$(gw application/grpc-web-text)" "application/grpc-web-text | echo: hi | T grpc-status: 0,x-note: said"
+fi
 expect "h2c backend" "$(code "$H/h2up/x")" "415"
 expect "templated error page" "$(curl_ "$H/tpl/a%3Cb%3E")" '<style>p { margin: 0 }</style><p>404 Not Found at /tpl/a&lt;b&gt;</p>'
 expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
@@ -671,6 +713,45 @@ if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
     .build/allium run "$work/user.conf" 2>/dev/null & upid=$!; pids+=($upid)
     for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$uport/" && break; sleep 0.1; done
     expect "user drops root" "$(curl_ "http://127.0.0.1:$uport/") $(ps -o user= -p "$upid" | tr -d ' ')" "u nobody"
+fi
+
+# UDP streams: a second server relays datagrams; each client address is a
+# session that keeps its backend, and sessions are balanced.
+if command -v python3 >/dev/null; then
+    ud=$((base + 24)); ue1=$((base + 25)); ue2=$((base + 26))
+    udp_echo() { exec python3 -c 'import socket,sys
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",int(sys.argv[1])))
+while True:
+    d,a=s.recvfrom(65535); s.sendto(sys.argv[2].encode()+b":"+d,a)' "$1" "$2"; }
+    udp_echo "$ue1" one & pids+=($!)
+    udp_echo "$ue2" two & pids+=($!)
+    printf 'stream 127.0.0.1:%s\n    protocol udp\n    idle_timeout 5s\n    deny 10.0.0.0/8\n    proxy -> 127.0.0.1:%s, 127.0.0.1:%s\n' "$ud" "$ue1" "$ue2" > "$work/udp.conf"
+    .build/allium run "$work/udp.conf" 2>>"$work/allium.err" & pids+=($!)
+    sleep 1
+    got="$(python3 - "$ud" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+out = []
+for k in range(2):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    seen = []
+    for i in range(2):
+        s.sendto(b"ping", ("127.0.0.1", port))
+        try:
+            seen.append(s.recvfrom(100)[0].decode())
+        except OSError:
+            seen.append("timeout")
+    out.append(",".join(seen))
+print(" ".join(out))
+PY
+)"
+    case "$got" in
+        "one:ping,one:ping two:ping,two:ping"|"two:ping,two:ping one:ping,one:ping") ok=1 ;;
+        *) ok=0 ;;
+    esac
+    expect "udp stream sessions" "$ok $got" "1 $got"
+    expect "udp refuses tls" "$(printf 'stream :%s\n    protocol udp\n    tls a.pem a.key\n    proxy -> 127.0.0.1:1\n' "$ud" > "$work/udp2.conf"; .build/allium run "$work/udp2.conf" 2>&1 | grep -c 'is for TCP streams')" "1"
 fi
 
 # allium stop: the server finishes and exits.

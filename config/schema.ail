@@ -152,6 +152,7 @@ fn all_specs() List[Spec]
         s("connect_timeout", "PUM", ["duration"], "How long to wait for a backend connection."),
         s("generation_timeout", "PM", ["duration"], "How long an LLM response may stream, separate from read_timeout."),
         s("stream", "PM", ["bool"], "Pass the response through unbuffered (Server-Sent Events, token streams)."),
+        s("stream_requests", "PU", ["bool"], "Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients)."),
         s("websocket", "PU", ["bool"], "Whether WebSocket upgrades are proxied (on by default)."),
         many("header_up", "PUM", ["name:any [value:any]"], "Set a header on requests to the backend, or remove it with -Name."),
         many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
@@ -164,6 +165,7 @@ fn all_specs() List[Spec]
         s("strip_prefix", "P", ["path:any"], "Remove this prefix from the path before proxying."),
         s("add_prefix", "P", ["path:any"], "Add this prefix to the path before proxying."),
         s("load_header", "PU", ["name:any"], "The backend response header that reports its queue depth or load."),
+        s("protocol", "T", ["proto:tcp|udp"], "Whether the stream relays TCP connections (the default) or UDP datagrams."),
         s("proxy_protocol", "TPU", ["bool"], "Read (stream) or send (proxy) the PROXY protocol header."),
         many("server", "U", ["target [weight int] [max_fails int] [backup] [down]"], "One backend of the upstream."),
         # tls blocks.
@@ -207,6 +209,7 @@ fn all_specs() List[Spec]
         s("split", "A", ["suffix:any"], "Split PATH_INFO after this suffix, such as .php."),
         # cors blocks.
         s("headers", "O", ["names:any..."], "The request headers allowed."),
+        s("expose", "O", ["names:any..."], "The response headers a page may read (Access-Control-Expose-Headers)."),
         s("credentials", "O", ["bool"], "Allow credentials."),
         s("max_age", "O", ["duration"], "How long browsers may cache the preflight answer."),
         # crawlers blocks.

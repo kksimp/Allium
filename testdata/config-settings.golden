@@ -81,6 +81,7 @@
 | `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long to wait for a backend connection. |
 | `generation_timeout` | `generation_timeout DURATION` | a proxy block, an mcp block | How long an LLM response may stream, separate from read_timeout. |
 | `stream` | `stream on\|off` | a proxy block, an mcp block | Pass the response through unbuffered (Server-Sent Events, token streams). |
+| `stream_requests` | `stream_requests on\|off` | a proxy block, an upstream block | Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients). |
 | `websocket` | `websocket on\|off` | a proxy block, an upstream block | Whether WebSocket upgrades are proxied (on by default). |
 | `header_up` | `header_up NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on requests to the backend, or remove it with -Name. |
 | `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
@@ -105,6 +106,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `sni` | `sni HOSTS... -> TARGET...` | a stream block | Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted. |
+| `protocol` | `protocol tcp\|udp` | a stream block | Whether the stream relays TCP connections (the default) or UDP datagrams. |
 | `proxy_protocol` | `proxy_protocol on\|off` | a stream block, a proxy block, an upstream block | Read (stream) or send (proxy) the PROXY protocol header. |
 
 ### tls blocks
@@ -156,6 +158,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `headers` | `headers NAMES...` | a cors block | The request headers allowed. |
+| `expose` | `expose NAMES...` | a cors block | The response headers a page may read (Access-Control-Expose-Headers). |
 | `credentials` | `credentials on\|off` | a cors block | Allow credentials. |
 | `max_age` | `max_age DURATION` | a cors block | How long browsers may cache the preflight answer. |
 

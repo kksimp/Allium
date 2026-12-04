@@ -38,7 +38,7 @@ struct StreamListen
 ## Opens every address of every stream block.
 fn open_streams(c config.Config) List[StreamListen] ! str
     mut out := List[StreamListen]()
-    for st in c.streams
+    for st in c.streams.filter(|x| not is_udp(x))
         for a in st.addresses
             host := if a.host != "" then a.host else bind_host(c)
             addr := "{host}:{a.port}"

@@ -27,6 +27,9 @@ pub struct Request
     pub host str = ""
     ## The request body, read in full (bounded by `max_body`).
     pub body bytes = b""
+    ## On a route with `stream_requests on`, the body as it arrives instead
+    ## (and `body` is empty): read by the proxy while it sends.
+    pub upload Upload? = none
     ## The client's address and port, `ip:port`.
     pub peer str = ""
     ## The client's country (ISO code) from the `geoip` database, or "".
@@ -140,6 +143,12 @@ pub struct Part
 pub struct Source
     pub next fn() bytes ! str
     pub done fn(bool)
+
+## A request body read while it is sent on (`stream_requests on`).
+pub struct Upload
+    pub src Source
+    ## The body's length, or -1 when the client sent it chunked.
+    pub length int
 
 ## A connection taken over by a `101 Switching Protocols` reply: once the
 ## reply is sent, bytes go both ways between the client and `conn`

@@ -166,7 +166,26 @@ without failing the request. A reload keeps the pool.
   `header_up -Cookie` removes one.
 
 The request body is read in full (up to `max_body`) before the backend is
-contacted, and sent with a `Content-Length`.
+contacted, and sent with a `Content-Length`, so a backend that fails can be
+retried with it.
+
+`stream_requests on` in the proxy block sends it on as it arrives instead,
+for large uploads (nginx's `proxy_request_buffering off`):
+
+```
+/upload/*
+    max_body 10gb
+    proxy -> 10.0.0.5:8080
+        stream_requests on
+```
+
+The body goes to the backend with the client's `Content-Length`, or chunked
+when the client sent it chunked, and never sits whole in memory. `max_body`
+still applies: a body that passes it is cut off with 413. Since the body
+can be read only once, a backend that fails after it started is not retried
+with another; a failed connect still is. Middleware on the route sees no
+body. This applies to HTTP/1.1 clients; HTTP/2 clients' bodies are read
+whole, and `h2c://` and `grpc://` backends get the body whole.
 
 ## The reply passed back
 
@@ -265,7 +284,7 @@ the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
 local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
 Stream blocks can also read it from their clients (below).
 
-## Stream blocks (TCP)
+## Stream blocks (TCP and UDP)
 
 ```
 stream :6432
@@ -317,6 +336,30 @@ A connection whose name matches no `sni` line, or that sends no name, goes to
 the block's `proxy` line, or is closed when there is none. Each `sni` line
 takes the same options as `proxy` (balancing, health checks, PROXY protocol).
 A stream with `sni` can't also terminate TLS with `tls`.
+
+### UDP
+
+`protocol udp` makes a stream relay datagrams instead, for DNS, syslog,
+game servers, WireGuard and the like:
+
+```
+stream :53
+    protocol udp
+    allow 10.0.0.0/8
+    idle_timeout 30s
+    proxy -> 10.0.0.2:53, 10.0.0.3:53
+```
+
+Each client address is a session. Its first datagram picks a backend by the
+balancing policy, and Allium opens a socket to it; later datagrams from that
+client go to the same backend, and the backend's answers go back to the
+client from the stream's address. Datagrams reaching a session's socket
+from anywhere but its backend are dropped. A session ends after
+`idle_timeout` (30 seconds by default) with no datagram either way.
+`allow` and `deny` are checked when a session starts, and `max_connections`
+caps the sessions open at once. Backend names are looked up when a session
+starts. TLS, PROXY protocol and health checks are for TCP streams, and
+`allium run` refuses them in a UDP stream.
 
 ## FastCGI (PHP-FPM)
 
@@ -400,6 +443,15 @@ clients that speak HTTP/2. Balancing, retries, breakers, `header_up` and
 `header_down` work as for any backend. Clients reach gRPC routes over
 HTTP/2: TLS with ALPN `h2`, or `http2 on` on a plain port.
 
+Browsers can't make gRPC calls themselves, so gRPC-Web calls are translated
+on the way, as Envoy does: a request with `Content-Type:
+application/grpc-web` (or `+proto`, `+json`) over HTTP/1.1 or HTTP/2 goes to
+a `grpc://` or `h2c://` backend as gRPC, and the reply comes back with its
+trailers as the body's last frame. `application/grpc-web-text` (base64, for
+clients that can't send binary) works the same way. No setting turns it on;
+the content type decides. Pair it with `cors` when the page is on another
+origin, with `expose grpc-status, grpc-message` so the page can read the status.
+
 - Each request opens its own backend connection; connections are not yet
   pooled or multiplexed.
 - The request body is read whole before it is sent, so a bidirectional
@@ -416,5 +468,4 @@ waits on TLS client options in AIL,
 `h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like). A FastCGI, SCGI or uwsgi server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
-PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not
-yet streamed to the backend.
+PHP-FPM's `listen` to `127.0.0.1:9000`.

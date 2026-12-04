@@ -276,6 +276,11 @@ struct H2Body
 fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.Reply ! Failed
     if req.wants_websocket()
         return failed(502, "{b.key}: WebSocket over an HTTP/2 backend is not supported", false)
+    web := web_call(req)
+    # HTTP/2 backends get a streamed body whole, for now.
+    mut sent := whole_body(req)?
+    if w := web
+        sent = to_grpc(sent, w)?
     conn := dial_backend(b, g.opts)?
     begin(pool, b)
     gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
@@ -284,7 +289,7 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
         end(pool, b)
         conn.close()
         return failed(502, "{b.key}: {err}", true)
-    up.send(h2_fields(req, g, b, v), req.body) else err
+    up.send(h2_fields(sent, g, b, v), sent.body) else err
         end(pool, b)
         conn.close()
         return failed(502, "{b.key}: {err}", true)
@@ -305,6 +310,8 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
     r.body = msg.Body.Stream(msg.Source(next: || h2_piece(st), done: |ok| h2_done(pool, b, st)))
     if req.method == "HEAD" or status == 204 or status == 304
         r.length = 0
+    if w := web
+        return to_grpc_web(r, w)
     r
 
 fn h2_piece(st ref H2Body) bytes ! str

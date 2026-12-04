@@ -159,6 +159,8 @@ pub BUILT := {
     "dns",
     "client_ca",
     "proxy_protocol",
+    "protocol",
+    "stream_requests",
     "metrics",
     "bind",
     "fastcgi",
@@ -193,6 +195,7 @@ pub BUILT := {
     "headers",
     "credentials",
     "max_age",
+    "expose",
     "websocket",
     "pass_host",
     "ocsp",
@@ -237,6 +240,8 @@ pub fn not_built(c config.Config) List[str]
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
         if stream_has_tls(st) and reads_proxy_header(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
+        if is_udp(st)
+            out.extend(udp_unbuilt(c, st))
         if config.find(st.settings, "proxy") == none and not routes_by_sni(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream needs a `proxy -> TARGET` line")
         if routes_by_sni(st) and stream_has_tls(st)
@@ -424,6 +429,13 @@ fn serve(
         for o in opened
             o.l.close()
         return 1
+    udps := open_udp(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        for s in streams
+            s.l.close()
+        return 1
     with sh.late as mut late
         for s in streams
             late.push(s.l)
@@ -459,6 +471,8 @@ fn serve(
     for s in streams
         for _ in 0..ACCEPTORS
             g.add(spawn stream_accept_loop(s, sh))
+    for u in udps
+        g.add(spawn udp_loop(u, sh))
     for ml in scrape_at
         g.add(spawn metrics_loop(ml, sh))
     for al in admins
@@ -498,6 +512,7 @@ fn serve(
         g.add(spawn ocsp_loop(c, [o.l for o in opened], [o.index for o in opened], sh))
     mut addrs := [o.l.addr() for o in opened]
     addrs.extend([s.l.addr() for s in streams])
+    addrs.extend(["{s.u.addr()}/udp" for s in udps])
     ports := addrs.join(", ")
     if ports == ""
         io.eprint("allium: serving {path}; no port is open until its certificate arrives")
@@ -866,6 +881,8 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    # The body being streamed for the request in hand (`stream_requests`).
+    mut uploads := List[ref Uploading]()
     while not sh.stopping.load()
         got := rd.next_head(live.limits) else err
             refuse(conn, err, sh, live, peer, index)
@@ -900,12 +917,26 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             if h.expect_continue
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
-            req.body = rd.read_body(h.framing, max_body(t)) else err
-                refuse(conn, err, sh, live, peer, index)
-                break
+            if streams_requests(t, live)
+                st := start_upload(rd, h.framing, max_body(t)) else err
+                    refuse(conn, err, sh, live, peer, index)
+                    break
+                uploads.push(st)
+                req.upload = upload_of(st, h.framing)
+            else
+                req.body = rd.read_body(h.framing, max_body(t)) else err
+                    refuse(conn, err, sh, live, peer, index)
+                    break
         sh.inflight.add(1)
         reply := challenge(sh, req) else answer(ctx, req, t)
         mut keep := h.keep_alive and not sh.stopping.load()
+        for st in uploads
+            # The connection goes on only if the body was read to its end.
+            if st.bs.done
+                rd = st.bs.rd
+            else
+                keep = false
+        uploads = []
         if reply.length < 0 and req.version == "HTTP/1.0"
             keep = false
         x := http1.Exchange(

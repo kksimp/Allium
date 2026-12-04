@@ -33,10 +33,10 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying, h2c and gRPC backends | h2c by `Upgrade`, HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying, h2c, gRPC and gRPC-Web backends, streamed request bodies (`stream_requests`) | h2c by `Upgrade`, HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
 | Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | socket handoff |
 
@@ -324,6 +324,7 @@ machines.
     cors https://app.example.com, https://admin.example.com
         methods GET, POST, DELETE
         headers Content-Type, Authorization
+        expose X-Request-Id
         credentials on
         max_age 1h
 ```
@@ -333,7 +334,9 @@ A preflight (`OPTIONS` with `Access-Control-Request-Method`) from one of
 them is answered `204` with the allowed `methods` (`GET, HEAD, PUT, PATCH,
 POST, DELETE` by default), `headers` (by default those the browser asked
 for), `credentials` and `max_age`. Other requests from them get
-`Access-Control-Allow-Origin` on the reply. With `credentials on`, the
+`Access-Control-Allow-Origin` on the reply, and `expose` lists the reply
+headers their pages may read beyond the basic ones
+(`Access-Control-Expose-Headers`). With `credentials on`, the
 origin is echoed instead of `*`, as browsers require. A request from any
 other origin is served as usual, without CORS headers, so the browser keeps
 the reply from the page. `cors off` turns off a parent's setting.

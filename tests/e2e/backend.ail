@@ -96,13 +96,21 @@ fn serve(c net.Conn, name str, sick Atomic[bool], traces str)
             reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"
             c.write(reply) else break
             continue
-        while buf.len() < length
-            more := c.read_bytes(65536) else return
-            if more.len() == 0
-                return
-            buf = buf + more
-        body := buf[0..length].text()
-        buf = buf[length..]
+        mut raw := b""
+        if (hdrs.get("transfer-encoding") else "").to_lower() == "chunked"
+            got := dechunk(c, buf) else return
+            raw = got.0
+            buf = got.1
+            length = raw.len()
+        else
+            while buf.len() < length
+                more := c.read_bytes(65536) else return
+                if more.len() == 0
+                    return
+                buf = buf + more
+            raw = buf[0..length]
+            buf = buf[length..]
+        body := raw.text()
         handled := idp(c, path, host, body) else break
         if handled
             continue
@@ -143,6 +151,34 @@ fn echo(c net.Conn, name str, method str, path str, hdrs Map[str, str])
 ## A tiny MCP server: `tools/list` names two tools, `tools/call` echoes
 ## the tool's name. The reply is an event stream when the client accepts
 ## one first.
+## Reads a chunked body (RFC 9112 7.1) from `buf0` and `c`: the body and
+## the bytes after it, or none when the connection ends first.
+fn dechunk(c net.Conn, buf0 bytes)(bytes, bytes)?
+    mut buf := buf0
+    mut out := List[u8]()
+    while true
+        while buf.find(b"\r\n") == none
+            more := c.read_bytes(65536) else return none
+            if more.len() == 0
+                return none
+            buf = buf + more
+        i := buf.find(b"\r\n") else return none
+        mut size := 0
+        for ch in buf[0..i].text().chars()
+            d := "0123456789abcdef".find(ch.to_lower().to_str()) else break
+            size = size * 16 + d
+        buf = buf[i + 2..]
+        while buf.len() < size + 2
+            more := c.read_bytes(65536) else return none
+            if more.len() == 0
+                return none
+            buf = buf + more
+        out.push_bytes(buf[0..size])
+        buf = buf[size + 2..]
+        if size == 0
+            break
+    (bytes.from_list(out), buf)
+
 fn mcp(c net.Conn, body str) ! net.NetError
     req := parse_json(body) else Json.Null
     id := (req.get("id") else Json.Null).to_text()

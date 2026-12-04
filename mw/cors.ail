@@ -1,6 +1,6 @@
 ## Cross-origin resource sharing (spec 3.5, the Fetch standard's CORS
-## protocol): `cors ORIGIN...` with `methods`, `headers`, `credentials` and
-## `max_age`. A preflight from an allowed origin is answered here; other
+## protocol): `cors ORIGIN...` with `methods`, `headers`, `expose`,
+## `credentials` and `max_age`. A preflight from an allowed origin is answered here; other
 ## requests from it get the CORS headers on their reply. A request from any
 ## other origin is served as usual, with no CORS headers, so the browser
 ## withholds the reply from the page.
@@ -49,6 +49,9 @@ pub fn preflight(c config.Setting, req msg.Request, origin str) msg.Reply
 ## Adds the CORS headers to the reply of an ordinary request.
 pub fn decorate(c config.Setting, origin str, mut r msg.Reply)
     add_origin(c, origin, mut r)
+    expose := child_texts(c, "expose", "names")
+    if expose.len() > 0
+        r.set("access-control-expose-headers", expose.join(", "))
 
 fn add_origin(c config.Setting, origin str, mut r msg.Reply)
     creds := credentials(c)
@@ -95,6 +98,13 @@ fn req_with(method str, hs List[msg.Header]) msg.Request
     assert_eq(p.header("access-control-allow-headers") else "", "content-type")
     assert_eq(p.header("access-control-allow-credentials") else "", "true")
     assert_eq(p.header("access-control-max-age") else "", "600")
+
+@test fn exposes_headers()
+    c := cors_rule("cors *\n        expose grpc-status, grpc-message")
+    r := req_with("POST", [msg.Header(name: "origin", value: "https://a.test")])
+    mut reply := msg.empty(200)
+    decorate(c, origin_allowed(c, r) else "", mut reply)
+    assert_eq(reply.header("access-control-expose-headers") else "", "grpc-status, grpc-message")
 
 @test fn other_origins_and_star()
     c := cors_rule("cors https://a.test")

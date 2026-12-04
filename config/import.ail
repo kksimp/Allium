@@ -740,6 +740,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     proxy_kids.push(self.mapped(d, ["stream", "on"]))
                 else
                     self.drop(d, "buffering is on by default")
+            "proxy_request_buffering" =>
+                if a.len() > 0 and a[0] == "off"
+                    proxy_kids.push(self.mapped(d, ["stream_requests", "on"]))
+                else
+                    self.drop(d, "request buffering is on by default")
             "proxy_cache" =>
                 if a.len() > 0 and a[0] == "off"
                     self.drop(d, "caching is off by default")
@@ -1142,6 +1147,8 @@ fn Converter.stream_server(mut self, d NDir) Node
     mut proxy_idx := -1
     mut cert := ""
     mut key := ""
+    mut udp_listens := 0
+    mut tcp_listens := 0
     for e in d.block
         a := e.args
         match e.name
@@ -1153,7 +1160,9 @@ fn Converter.stream_server(mut self, d NDir) Node
                 if a[1..].contains("proxy_protocol")
                     kids.push(node(toks(["proxy_protocol", "on"]), []))
                 if a[1..].contains("udp")
-                    self.skip(e, "UDP stream proxying is not in Allium v1")
+                    udp_listens += 1
+                else
+                    tcp_listens += 1
             "proxy_pass" =>
                 kids.push(self.mapped(e, ["proxy", "->", target_text(a[0], self.upstream_names)]))
                 proxy_idx = kids.len() - 1
@@ -1173,6 +1182,13 @@ fn Converter.stream_server(mut self, d NDir) Node
         kids[proxy_idx].children = proxy_kids
     if cert != ""
         kids.insert(0, node(toks(["tls", cert, key]), []))
+    if udp_listens > 0 and tcp_listens == 0
+        kids.insert(0, node(toks(["protocol", "udp"]), []))
+    elif udp_listens > 0
+        self.skip(
+            d,
+            "a stream server listening on both TCP and UDP becomes TCP only; copy the block with `protocol udp` for UDP",
+        )
     mut n := node(toks(cat(["stream"], commas(addrs))), kids)
     n.lead = d.lead
     n

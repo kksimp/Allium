@@ -156,15 +156,26 @@ pub fn forward(
     if left > 0
         return circuit_reply(left)
     mirror_out(pool, g.opts, req)
+    # HTTP/2 backends take a streamed body whole: read it once, here, so
+    # any backend of the group may be tried with it.
+    mut sent := req
+    if has_upload(req) and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc")
+        sent = whole_body(req) else err
+            return msg.error_page(err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
     for attempt in 0..retries + 1
         if attempt > 0 and not retry_allowed(pool, g)
             break
-        b := choose(pool, g, req, tried) else break
+        b := choose(pool, g, sent, tried) else break
         tried.push(b.key)
-        r := attempt_one(pool, g, b, req, s, v) else err
+        r := attempt_one(pool, g, b, sent, s, v) else err
+            # A streamed body the client broke off, or sent over the limit,
+            # is the client's failure, not the backend's.
+            if err.status < 500
+                last = err.status
+                break
             note_failure(pool, g, b)
             last = if err.status == 504 then 504 else 502
             if not err.retry
@@ -172,7 +183,7 @@ pub fn forward(
             continue
         note_success(pool, b)
         note_outcome(pool, g, r.status >= 500)
-        return sticky_reply(g.opts, b, req, r)
+        return sticky_reply(g.opts, b, sent, r)
     note_outcome(pool, g, true)
     msg.error_page(last)
 
@@ -222,11 +233,17 @@ fn attempt_one(
     conn.write_bytes(out) else err
         end(pool, b)
         conn.close()
-        return failed(502, "write to {b.key}: {err}", true)
+        return failed(502, "write to {b.key}: {err}", not has_upload(req))
+    if up := req.upload
+        send_upload(conn, up) else err
+            end(pool, b)
+            conn.close()
+            return failed(err.status, "{b.key}: {err.message}", false)
     rh := reply_head(mut rd, req, b) else err
         end(pool, b)
         conn.close()
-        return err
+        # A streamed body has been read, so it can't go to another backend.
+        return failed(err.status, err.message, err.retry and not has_upload(req))
     rd.read_ms = gap_ms
     conn.set_timeout(gap_ms)
     note_load(pool, g, b, rh.headers)
@@ -418,7 +435,12 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
         out.push(msg.Header(name: "forwarded", value: fwd))
     elif prior_fwd != ""
         out.push(msg.Header(name: "forwarded", value: prior_fwd))
-    if req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
+    if up := req.upload
+        if up.length >= 0
+            out.push(msg.Header(name: "content-length", value: "{up.length}"))
+        else
+            out.push(msg.Header(name: "transfer-encoding", value: "chunked"))
+    elif req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
         out.push(msg.Header(name: "content-length", value: "{req.body.len()}"))
     if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
         out.push(msg.Header(name: "connection", value: "upgrade"))
