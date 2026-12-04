@@ -125,7 +125,7 @@ fn all_specs() List[Spec]
         many("use", "SRC", ["chains:name..."], "Apply these middleware chains."),
         # Proxy blocks (and upstreams, which share them).
         s("balance", "PUM", ["policy:round-robin|least-conn|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),
-        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend."),
+        s("health", "PUM", ["path:any [every duration] [timeout duration] [expect status]"], "Active health checks: request this path on each backend, or with tcp only connect."),
         many("mirror", "P", ["-> to:target [percent int]"], "Also send a copy of each request (or this percent of them) to this backend; its reply is ignored."),
         s("slow_start", "PU", ["duration"], "Ramp a backend that comes back up from almost no requests to its full weight over this time."),
         s("sticky", "PU", ["kind:cookie name:any [ttl duration]"], "Send each client back to the backend that answered it first, by a cookie."),

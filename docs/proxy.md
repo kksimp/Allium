@@ -107,7 +107,9 @@ default, or the `server` line's `max_fails`) is skipped for `fail_timeout`
 **Active health:** `health PATH` starts a task per backend that requests
 `PATH` every `every` (10 seconds), waiting up to `timeout` (5 seconds). A
 backend is down while its replies are not `2xx` or `3xx` (or not `expect`,
-when given), and up again at its first good reply.
+when given), and up again at its first good reply. `health tcp` only opens
+a connection (and closes it): the backend is up while connections succeed.
+This is the check for stream blocks, and for backends with no health path.
 
 **Slow start:** with `slow_start DURATION`, a backend that comes back up
 (after `fail_timeout`, or at its first good health check) starts with almost
@@ -246,6 +248,7 @@ stream :6432
     idle_timeout 10m
     proxy -> db1:5432, db2:5432
         balance least-conn
+        health tcp every 5s
 ```
 
 A `stream` block proxies TCP connections, the way nginx's `stream` module
@@ -256,6 +259,8 @@ way in (with `client_ca` in a `tls` block, clients must present
 certificates). `allow` and `deny` close connections from other addresses,
 `max_connections` closes connections over the limit, and `idle_timeout`
 (10 minutes by default) closes a connection with no traffic either way.
+`health tcp` in the `proxy` block checks each backend by opening a
+connection, and the balancing policy skips backends that fail.
 
 `proxy_protocol on` in the stream block reads a PROXY protocol header (v1
 or v2) from each client, as sent by a load balancer in front, and uses its

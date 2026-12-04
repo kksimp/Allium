@@ -1,5 +1,6 @@
 ## Active health checks (spec 3.3): a task per backend requests the
-## `health` path on a schedule and marks the backend down while it fails.
+## `health` path on a schedule (or, with `health tcp`, only connects) and
+## marks the backend down while it fails.
 use config
 use http1
 use msg
@@ -14,6 +15,8 @@ pub struct Check
     pub timeout_ms int
     ## The status expected, or 0 for any 2xx or 3xx.
     pub expect int
+    ## `health tcp`: a connection that opens is enough.
+    pub tcp bool = false
 
 ## Every check the plan asks for, once per backend.
 pub fn checks_of(plan route.Plan, pool Pool) List[Check]
@@ -21,6 +24,19 @@ pub fn checks_of(plan route.Plan, pool Pool) List[Check]
     mut seen := Set[str]()
     for s in plan.sites
         collect(s.root, pool, mut out, mut seen)
+    out
+
+## The checks of the `proxy` lines of stream blocks.
+pub fn stream_checks(streams List[config.Stream], pool Pool) List[Check]
+    mut out := List[Check]()
+    mut seen := Set[str]()
+    for st in streams
+        if p := config.find(st.settings, "proxy")
+            g := group_of(pool, p)
+            if h := config.find(g.opts, "health")
+                for b in g.backends
+                    if seen.add(b.key)
+                        out.push(check_for(b, h))
     out
 
 fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
@@ -42,6 +58,7 @@ fn check_for(b Backend, h config.Setting) Check
         every_ms: h.duration("every", 10000),
         timeout_ms: h.duration("timeout", 5000),
         expect: h.status("expect", 0),
+        tcp: h.text("path", "/") == "tcp",
     )
 
 ## Runs `c` until the pool is stopped.
@@ -66,6 +83,8 @@ fn probe(c Check) bool
     port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
     conn := dial(t.scheme, t.host, port, c.timeout_ms) else return false
     defer conn.close()
+    if c.tcp
+        return true
     conn.set_timeout(c.timeout_ms)
     head := http1.request_head("GET", c.path, [
         msg.Header(name: "host", value: t.host),

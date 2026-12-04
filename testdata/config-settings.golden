@@ -61,7 +61,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `balance` | `balance round-robin\|least-conn\|ip-hash\|random\|first\|queue-depth`<br>`balance hash KEY` | a proxy block, an upstream block, an mcp block | How a backend is picked; round-robin by default. |
-| `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend. |
+| `health` | `health PATH [every DURATION] [timeout DURATION] [expect STATUS]` | a proxy block, an upstream block, an mcp block | Active health checks: request this path on each backend, or with tcp only connect. |
 | `mirror` | `mirror -> TARGET [percent NUMBER]` | a proxy block | Also send a copy of each request (or this percent of them) to this backend; its reply is ignored. |
 | `slow_start` | `slow_start DURATION` | a proxy block, an upstream block | Ramp a backend that comes back up from almost no requests to its full weight over this time. |
 | `sticky` | `sticky cookie NAME [ttl DURATION]` | a proxy block, an upstream block | Send each client back to the backend that answered it first, by a cookie. |

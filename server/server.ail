@@ -400,7 +400,9 @@ fn serve(c config.Config, plan route.Plan, path str) int
             g.add(spawn accept_loop(o.l, o.index, sh))
     first := sh.live.get()
     g.add(spawn proxy.mirror_runner(first.pool.mirror))
-    for chk in proxy.checks_of(first.plan, first.pool)
+    for chk in proxy
+        .checks_of(first.plan, first.pool)
+        .concat(proxy.stream_checks(c.streams, first.pool))
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0 or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
         g.add(spawn acme_loop(
@@ -549,7 +551,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
-    for chk in proxy.checks_of(nl.plan, nl.pool)
+    for chk in proxy.checks_of(nl.plan, nl.pool).concat(proxy.stream_checks(c.streams, nl.pool))
         sh.checks.send(CheckJob(pool: nl.pool, chk: chk))
     limits_of(c, sh)
     remember(sh, source, text, c)
