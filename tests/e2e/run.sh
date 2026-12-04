@@ -354,8 +354,12 @@ llm() { code -H "X-API-Key: $1" "$H/llm/v1/chat"; }
 expect "tokens" "$(llm a) $(llm a) $(llm a) $(llm b)" "200 200 429 200"
 expect "sse passes" "$(curl_ -H 'X-API-Key: s' "$H/sse/v1" | grep -c '^data:')" "3"
 expect "sse tokens" "$(code -H 'X-API-Key: s' "$H/sse/v1") $(code -H 'X-API-Key: s' "$H/sse/v1")" "200 429"
-names="$(for i in 1 2 3 4; do curl_ "$H/queue/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | tr '\n' ' ')"
-expect "queue depth" "$names" "one two two two "
+# Equal backends share by chance until each has reported; after "one"
+# (which reports a load of 9) has answered once, only "two" (load 0) is used.
+qname() { curl_ "$H/queue/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; }
+for i in $(seq 1 20); do [ "$(qname)" = one ] && break; done
+names="$(for i in 1 2 3; do qname; echo; done | tr '\n' ' ')"
+expect "queue depth" "$names" "two two two "
 
 # The MCP gateway: a denied tool is refused here and hidden from lists.
 rpc() { curl_ -H 'Content-Type: application/json' -d "$1" "$H/mcp"; }

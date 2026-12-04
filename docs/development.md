@@ -31,7 +31,7 @@ takes about a minute. It prints each step and every failure, and ends with
 | shell | `bash -n` on every script |
 | build | `ail build` writes `.build/allium` |
 | cli tests | each `tests/cli/*.test` against `.build/allium` |
-| e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`) |
+| e2e | starts `allium run` with a test backend and checks it with `curl` over HTTP/1.1, HTTPS and HTTP/2 (`tests/e2e/run.sh`; skipped without `curl` and `openssl`), then the AI gateway against a mock model server (`tests/e2e/ai.sh`) |
 
 `tools/test.sh cli` rebuilds and runs only the command-line tests;
 `tools/test.sh e2e` only the end-to-end ones. `tests/acme/run.sh` is run on
@@ -73,7 +73,8 @@ msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
 files/                static files: path safety, validators, ranges, listings, media types
-mw/                   middleware: rate limits, CORS, error pages, auth, rewrite, the response cache
+mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
+ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
 quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
 h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK without a dynamic table (RFC 9204)
@@ -93,7 +94,8 @@ testdata/             golden files: `allium import` of the reference configs, th
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
 tests/extensions/     a sample extension, built into a second binary by the end-to-end tests
-tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail
+tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail; ai.sh
+                      tests the AI gateway against model.ail, a mock model and MCP server
 tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
 tools/
@@ -108,6 +110,7 @@ bench/
   tools/TOOL/         each compared tool's configuration, per row
   images/             images built from source (H2O)
   report/             turns raw results into summary.md
+  aiload/             the load client for the token-stream and MCP rows
   results/            committed results, one directory per run
 docs/                 the documentation (docs/README.md)
 ```

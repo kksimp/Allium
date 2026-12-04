@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
-| Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
+| Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
 | Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -169,46 +169,26 @@ comes from MaxMind under their terms, not with Allium.
 2. **AI crawlers** are let through, refused (`403`) or asked to pay (`402`).
 3. **CORS preflights** from an allowed origin are answered (`204`).
 4. **Authentication** lets the request in as a user, or refuses it (`401`).
-5. **Rate limits** delay or refuse the request (`429`), and so do token
-   limits ([proxy.md](proxy.md#llm-backends)).
+5. **Rate limits** delay or refuse the request (`429`).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-7. **The cache** answers, or **the handler** produces the reply: `files`,
+7. **The semantic cache** answers a model request it has seen, and **token
+   quotas** refuse a key whose budget is spent (`429`); see [ai.md](ai.md).
+8. **The cache** answers, or **the handler** produces the reply: `files`,
    `respond`, a `redirect` with no `from`, `proxy` or `mcp`. A route with
    no handler of its own uses its parent's; with none at all, the reply is
    `404`.
-8. **On the way out:** an `errors` page replaces a listed error, the CORS
+9. **On the way out:** an `errors` page replaces a listed error, the CORS
    headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
    or remove with `-Name`), and `compress`.
 
 ## AI crawlers
 
-```
-example.com
-    crawlers block
-        allow OAI-SearchBot, Claude-SearchBot
-        pay CCBot
-        price "USD 0.01"
-        robots on
-        llms_txt /srv/site/llms.txt
-```
-
-Allium knows the user-agent tokens that AI crawlers and agents publish:
-those of OpenAI, Anthropic, Google, Apple, Perplexity, Common Crawl,
-ByteDance, Amazon, Meta, Cohere, Mistral, DuckDuckGo and others (the list is
-`CRAWLERS` in `mw/crawlers.ail`). The value after `crawlers` is what they
-all get by default; `allow`, `block` and `pay` set it for crawlers by name
-(`*` for all). A blocked crawler gets `403`. One that must pay gets
-`402 Payment Required`, with the `price` in a `crawler-price` header. Other
-clients are not affected.
-
-`robots on` serves a generated `/robots.txt` that disallows every crawler
-that is blocked or must pay, so well-behaved crawlers stop before they are
-refused. `llms_txt FILE` serves that file as `/llms.txt`.
-
-A user agent can be forged. This stops the crawlers that say who they are;
-checking requests against the address ranges that operators publish is
-still to come.
+`crawlers block` refuses AI crawlers (`403`), `crawlers pay` asks them to pay
+(`402`), and per-crawler `allow`, `block` and `pay` lines refine that.
+`robots on` serves a matching `/robots.txt`, `llms_txt FILE` serves
+`/llms.txt`, and `ranges FILE` refuses clients that claim to be a crawler
+from outside its published addresses. See [ai.md](ai.md#ai-crawlers).
 
 ## Authentication
 
@@ -386,8 +366,10 @@ disk hit goes back into memory. Replies up to an eighth of `max` are kept on
 disk, even when too large for memory. When the files pass `max`, the least
 recently used are removed. Each entry is one file, `PATH/XX/HASH`: a line of
 JSON (the key, status, headers and times) followed by the body. A purge
-reaches the directories used since Allium started. `semantic` caching is not
-built yet.
+reaches the directories used since Allium started.
+
+A `cache` block with `semantic` is the model-reply cache of
+[ai.md](ai.md#semantic-cache).
 
 ## Error pages
 
@@ -599,6 +581,10 @@ move on, and it writes in batches. A JSON line looks like this:
 ```json
 {"time":"2026-12-04T08:12:05.721Z","remote_ip":"127.0.0.1","host":"example.com","method":"GET","uri":"/","protocol":"HTTP/2","status":200,"bytes":22,"duration_ms":0.41,"tls":true,"referer":"","user_agent":"curl/8.5.0"}
 ```
+
+Some handlers add fields of their own: `mcp_method`, `mcp_tool` and
+`mcp_denied` for the MCP gateway, and `tokens_in` and `tokens_out` on routes
+with token quotas ([ai.md](ai.md)).
 
 Files roll over on their own, with no `logrotate` needed:
 

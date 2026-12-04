@@ -1,0 +1,8 @@
+# Row 18: agentgateway in front of the mock tool server (Streamable HTTP), served at /mcp on port 8080.
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+mcp:
+  port: 8080
+  targets:
+  - name: mock
+    mcp:
+      host: http://127.0.0.1:9100/mcp

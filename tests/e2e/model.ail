@@ -1,0 +1,331 @@
+## A mock model and tool server for the end-to-end tests and the AI
+## benchmarks. It calls no model: replies are made up, with realistic
+## framing and token counts.
+##
+##     model.ail NAME ADDR [DELAY_MS] [TOKENS]
+##
+## Every reply carries `x-queue-depth` (requests in progress here) and
+## `x-served-by: NAME`. Each streamed token waits DELAY_MS (0 by default);
+## TOKENS (8 by default) is the reply length unless the request sets
+## `max_tokens`.
+##
+##     POST /v1/chat/completions   Chat Completions style, JSON or SSE (`"stream": true`)
+##     POST /v1/messages           Messages style, JSON or SSE
+##     POST /v1/generate           one JSON object per line (eval counts)
+##     POST /v1/embeddings         a 64-number vector of the input's words
+##     POST /mcp                   an MCP server (Streamable HTTP): tools echo, add, wipe
+##     GET  /sse, POST /messages   the same MCP server over the older SSE transport
+##     GET  /load                  `x-queue-depth` only
+
+## What every connection shares.
+struct Mock
+    name str
+    delay int
+    tokens int
+    busy Atomic[int]
+    ## Replies waiting for an SSE-transport client to collect, by session.
+    outbox Mutex[List[Note]]
+    calls Atomic[int]
+
+struct Note
+    session str
+    text str
+
+fn main() !
+    a := env.args()
+    if a.len() < 2
+        io.eprint("usage: model.ail NAME ADDR [DELAY_MS] [TOKENS]")
+        io.exit(2)
+    m := Mock(
+        name: a[0],
+        delay: if a.len() > 2 then a[2].to_int() else 0 else 0,
+        tokens: if a.len() > 3 then a[3].to_int() else 8 else 8,
+        busy: Atomic(0),
+        outbox: Mutex(List[Note]()),
+        calls: Atomic(0),
+    )
+    l := net.listen(a[1])?
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn serve(c, m))
+    g.wait_all()?
+
+struct Req
+    method str
+    path str
+    headers Map[str, str]
+    body str
+
+fn serve(c net.Conn, m Mock)
+    mut buf := b""
+    while true
+        end := buf.find(b"\r\n\r\n") else -1
+        if end < 0
+            got := c.read_bytes(65536) else break
+            if got.len() == 0
+                break
+            buf = buf + got
+            continue
+        head := buf[0..end].text()
+        buf = buf[end + 4..]
+        lines := head.split("\r\n")
+        parts := lines[0].split(" ")
+        mut hdrs := Map[str, str]()
+        mut length := 0
+        for l in lines[1..]
+            kv := l.split(":", 2)
+            if kv.len() != 2
+                continue
+            k := kv[0].trim().to_lower()
+            hdrs[k] = kv[1].trim()
+            if k == "content-length"
+                length = kv[1].trim().to_int() else 0
+        while buf.len() < length
+            more := c.read_bytes(65536) else return
+            if more.len() == 0
+                return
+            buf = buf + more
+        body := buf[0..length].text()
+        buf = buf[length..]
+        r := Req(
+            method: parts[0],
+            path: if parts.len() > 1 then parts[1] else "/",
+            headers: hdrs,
+            body: body,
+        )
+        m.busy.add(1)
+        ok := route(c, m, r) else false
+        m.busy.add(-1)
+        if not ok
+            break
+    c.close()
+
+fn route(c net.Conn, m Mock, r Req) bool ! net.NetError
+    p := r.path.split("?")[0]
+    if p == "/v1/chat/completions"
+        return chat(c, m, r)
+    if p == "/v1/messages"
+        return messages(c, m, r)
+    if p == "/v1/generate"
+        return generate(c, m, r)
+    if p == "/v1/embeddings"
+        return embeddings(c, m, r)
+    if p == "/mcp"
+        return mcp_http(c, m, r)
+    if p == "/sse"
+        return mcp_sse(c, m, r)
+    if p == "/messages"
+        return mcp_post(c, m, r)
+    if p == "/load"
+        whole(c, m, 200, "text/plain", "")?
+        return true
+    whole(c, m, 404, "text/plain", "not found\n")?
+    true
+
+fn common(m Mock) str
+    "x-queue-depth: {m.busy.load()}\r\nx-served-by: {m.name}\r\n"
+
+fn whole(c net.Conn, m Mock, status int, ctype str, body str) ! net.NetError
+    c.write("HTTP/1.1 {status} OK\r\n{common(m)}content-type: {ctype}\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+
+fn start_chunked(c net.Conn, m Mock, ctype str) ! net.NetError
+    c.write("HTTP/1.1 200 OK\r\n{common(m)}content-type: {ctype}\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\n\r\n")?
+
+fn chunk(c net.Conn, text str) ! net.NetError
+    c.write("{text.byte_len().to_hex()}\r\n{text}\r\n")?
+
+fn end_chunked(c net.Conn) ! net.NetError
+    c.write("0\r\n\r\n")?
+
+fn pause(m Mock)
+    if m.delay > 0
+        time.sleep_ms(m.delay)
+
+## The request as JSON, or an empty object.
+fn doc_of(r Req) Json
+    parse_json(r.body) else Json.Obj([])
+
+fn wants_stream(d Json) bool
+    v := d.get("stream") else return false
+    v.as_bool() else false
+
+## How many tokens to send: `max_tokens` when the request sets it.
+fn out_tokens(m Mock, d Json) int
+    v := d.get("max_tokens") else return m.tokens
+    n := v.as_num() else return m.tokens
+    n.to_int()
+
+## A made-up prompt token count: one per four bytes of the request.
+fn in_tokens(r Req) int
+    n := r.body.byte_len() / 4
+    if n < 1 then 1 else n
+
+fn word(i int) str
+    ["alpha", "beta", "gamma", "delta"][i % 4]
+
+fn chat(c net.Conn, m Mock, r Req) bool ! net.NetError
+    d := doc_of(r)
+    n := out_tokens(m, d)
+    pin := in_tokens(r)
+    if not wants_stream(d)
+        text := [word(i) for i in 0..n].join(" ")
+        body := "\{\"id\":\"mock\",\"object\":\"chat.completion\",\"choices\":[\{\"index\":0,\"message\":\{\"role\":\"assistant\",\"content\":\"{text}\"},\"finish_reason\":\"stop\"}],\"usage\":\{\"prompt_tokens\":{pin},\"completion_tokens\":{n},\"total_tokens\":{pin + n}}}"
+        whole(c, m, 200, "application/json", body)?
+        return true
+    start_chunked(c, m, "text/event-stream")?
+    for i in 0..n
+        pause(m)
+        chunk(
+            c,
+            "data: \{\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"choices\":[\{\"index\":0,\"delta\":\{\"content\":\"{word(i)} \"}}]}\n\n",
+        )?
+    chunk(
+        c,
+        "data: \{\"id\":\"mock\",\"choices\":[],\"usage\":\{\"prompt_tokens\":{pin},\"completion_tokens\":{n},\"total_tokens\":{pin + n}}}\n\n",
+    )?
+    chunk(c, "data: [DONE]\n\n")?
+    end_chunked(c)?
+    true
+
+fn messages(c net.Conn, m Mock, r Req) bool ! net.NetError
+    d := doc_of(r)
+    n := out_tokens(m, d)
+    pin := in_tokens(r)
+    if not wants_stream(d)
+        text := [word(i) for i in 0..n].join(" ")
+        body := "\{\"id\":\"mock\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[\{\"type\":\"text\",\"text\":\"{text}\"}],\"stop_reason\":\"end_turn\",\"usage\":\{\"input_tokens\":{pin},\"output_tokens\":{n}}}"
+        whole(c, m, 200, "application/json", body)?
+        return true
+    start_chunked(c, m, "text/event-stream")?
+    chunk(
+        c,
+        "event: message_start\ndata: \{\"type\":\"message_start\",\"message\":\{\"id\":\"mock\",\"usage\":\{\"input_tokens\":{pin},\"output_tokens\":1}}}\n\n",
+    )?
+    for i in 0..n
+        pause(m)
+        chunk(
+            c,
+            "event: content_block_delta\ndata: \{\"type\":\"content_block_delta\",\"index\":0,\"delta\":\{\"type\":\"text_delta\",\"text\":\"{word(i)} \"}}\n\n",
+        )?
+    chunk(
+        c,
+        "event: message_delta\ndata: \{\"type\":\"message_delta\",\"delta\":\{\"stop_reason\":\"end_turn\"},\"usage\":\{\"output_tokens\":{n}}}\n\n",
+    )?
+    chunk(c, "event: message_stop\ndata: \{\"type\":\"message_stop\"}\n\n")?
+    end_chunked(c)?
+    true
+
+fn generate(c net.Conn, m Mock, r Req) bool ! net.NetError
+    d := doc_of(r)
+    n := out_tokens(m, d)
+    start_chunked(c, m, "application/x-ndjson")?
+    for i in 0..n
+        pause(m)
+        chunk(c, "\{\"response\":\"{word(i)} \",\"done\":false}\n")?
+    chunk(
+        c,
+        "\{\"response\":\"\",\"done\":true,\"prompt_eval_count\":{in_tokens(r)},\"eval_count\":{n}}\n",
+    )?
+    end_chunked(c)?
+    true
+
+## A 64-number vector: each word of the input adds to the slot its hash
+## picks, so texts with the same words are close.
+fn embeddings(c net.Conn, m Mock, r Req) bool ! net.NetError
+    d := doc_of(r)
+    text := (d.get("input") else Json.Str("")).as_str() else ""
+    mut v := [0.0 for _ in 0..64]
+    for w in text.to_lower().split(" ")
+        t := w.trim()
+        if t == ""
+            continue
+        mut h := 7
+        for b in t.to_bytes()
+            h = (h * 31 + b.to_int()) % 1000003
+        v[h % 64] += 1.0
+    nums := [x.to_str() for x in v].join(",")
+    whole(
+        c,
+        m,
+        200,
+        "application/json",
+        "\{\"object\":\"list\",\"data\":[\{\"object\":\"embedding\",\"index\":0,\"embedding\":[{nums}]}]}",
+    )?
+    true
+
+TOOLS := "[\{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":\{\"type\":\"object\"}},\{\"name\":\"add\",\"description\":\"Add two numbers\",\"inputSchema\":\{\"type\":\"object\"}},\{\"name\":\"wipe\",\"description\":\"Delete everything\",\"inputSchema\":\{\"type\":\"object\"}}]"
+
+## The JSON-RPC answer to one MCP message, or "" for a notification.
+fn mcp_answer(m Mock, body str) str
+    d := parse_json(body) else return "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32700,\"message\":\"parse error\"}}"
+    id := d.get("id") else return ""
+    idt := id.to_text()
+    method := (d.get("method") else Json.Str("")).as_str() else ""
+    if method == "initialize"
+        return "\{\"jsonrpc\":\"2.0\",\"id\":{idt},\"result\":\{\"protocolVersion\":\"2025-06-18\",\"capabilities\":\{\"tools\":\{}},\"serverInfo\":\{\"name\":\"{m.name}\",\"version\":\"1\"}}}"
+    if method == "tools/list"
+        return "\{\"jsonrpc\":\"2.0\",\"id\":{idt},\"result\":\{\"tools\":{TOOLS}}}"
+    if method == "tools/call"
+        m.calls.add(1)
+        params := d.get("params") else Json.Obj([])
+        name := (params.get("name") else Json.Str("")).as_str() else ""
+        args := (params.get("arguments") else Json.Obj([])).to_text()
+        return "\{\"jsonrpc\":\"2.0\",\"id\":{idt},\"result\":\{\"content\":[\{\"type\":\"text\",\"text\":\"{m.name} ran {name}\"}],\"structuredContent\":{args}}}"
+    if method == "ping"
+        return "\{\"jsonrpc\":\"2.0\",\"id\":{idt},\"result\":\{}}"
+    "\{\"jsonrpc\":\"2.0\",\"id\":{idt},\"error\":\{\"code\":-32601,\"message\":\"no method {method}\"}}"
+
+## Streamable HTTP: one JSON-RPC message per POST, answered as JSON, or as
+## an event stream when the client sends `x-mock-sse: 1`.
+fn mcp_http(c net.Conn, m Mock, r Req) bool ! net.NetError
+    if r.method == "DELETE"
+        whole(c, m, 200, "text/plain", "")?
+        return true
+    if r.method != "POST"
+        c.write("HTTP/1.1 405 Method Not Allowed\r\n{common(m)}allow: POST, DELETE\r\ncontent-length: 0\r\n\r\n")?
+        return true
+    ans := mcp_answer(m, r.body)
+    if ans == ""
+        c.write("HTTP/1.1 202 Accepted\r\n{common(m)}content-length: 0\r\n\r\n")?
+        return true
+    sid := "mcp-session-id: {m.name}-1\r\n"
+    if r.headers.get("x-mock-sse") == "1"
+        c.write("HTTP/1.1 200 OK\r\n{common(m)}{sid}content-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")?
+        chunk(c, "event: message\ndata: {ans}\n\n")?
+        end_chunked(c)?
+        return true
+    c.write("HTTP/1.1 200 OK\r\n{common(m)}{sid}content-type: application/json\r\ncontent-length: {ans.byte_len()}\r\n\r\n{ans}")?
+    true
+
+## The older SSE transport: the stream names the URL to POST messages to,
+## and the answers come back on the stream.
+fn mcp_sse(c net.Conn, m Mock, r Req) bool ! net.NetError
+    session := "s{time.mono_ns() % 1000000007}"
+    start_chunked(c, m, "text/event-stream")?
+    chunk(c, "event: endpoint\ndata: /messages?session={session}\n\n")?
+    mut idle := 0
+    while idle < 30000
+        mut mine := List[str]()
+        with m.outbox as mut box
+            mine = [n.text for n in box if n.session == session]
+            box = box.filter(|n| n.session != session)
+        if mine.len() == 0
+            time.sleep_ms(5)
+            idle += 5
+            continue
+        idle = 0
+        for t in mine
+            chunk(c, "event: message\ndata: {t}\n\n")?
+    end_chunked(c)?
+    false
+
+fn mcp_post(c net.Conn, m Mock, r Req) bool ! net.NetError
+    q := r.path.split("?")
+    session := if q.len() > 1 then q[1].strip_prefix("session=") else "" else ""
+    ans := mcp_answer(m, r.body)
+    if ans != ""
+        with m.outbox as mut box
+            box.push(Note(session: session, text: ans))
+    c.write("HTTP/1.1 202 Accepted\r\n{common(m)}content-length: 0\r\n\r\n")?
+    true

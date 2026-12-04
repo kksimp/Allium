@@ -1,0 +1,355 @@
+## The MCP gateway (spec 3.12): `mcp /tools/* -> tools1:3000, tools2:3000`
+## passes Model Context Protocol traffic to tool servers over either
+## transport (Streamable HTTP, and the older SSE transport), and on the way:
+##
+## - refuses `tools/call` for a tool that `allow_tools` or `deny_tools`
+##   rules out, with a JSON-RPC error, before the server sees it;
+## - removes those tools from `tools/list` answers, as JSON or as events;
+## - keeps each session on the server that started it (`Mcp-Session-Id`,
+##   or the session in the SSE transport's message URL);
+## - rewrites the SSE transport's `endpoint` event when the route strips a
+##   prefix, so clients post back through the gateway;
+## - notes the method and tool of each call for the JSON access log.
+##
+## Everything else (backends, balancing, health, timeouts, headers) is the
+## reverse proxy's, and quotas, rate limits and access rules apply as on
+## any route.
+use config
+use msg
+use proxy
+use route
+use std.net.sse
+
+## Which server each session lives on, by session id.
+## In shards, since reading or changing a `Mutex[Map]` copies the whole map
+## today (kksimp/ail#2275).
+pub struct Sessions
+    shards List[Mutex[Map[str, str]]]
+
+SESSION_SHARDS := 64
+
+pub fn new_sessions() Sessions
+    Sessions(shards: [Mutex(Map[str, str]()) for _ in 0..SESSION_SHARDS])
+
+## Sessions remembered at most; past this a full shard forgets its older
+## half (an MCP session is long-lived, but its id must not grow memory
+## forever).
+SESSIONS_MAX := 100000
+
+fn Sessions.shard(self, id str) Mutex[Map[str, str]]
+    mut h := 2166136261
+    for c in id.to_bytes()
+        h = ((h ^ c.to_int()) * 16777619) % 4294967296
+    self.shards[h % SESSION_SHARDS]
+
+fn Sessions.get(self, id str) str?
+    m := self.shard(id).get()
+    m.get(id)
+
+fn Sessions.put(self, id str, backend str)
+    with self.shard(id) as mut m
+        if m.len() >= SESSIONS_MAX / SESSION_SHARDS
+            ks := m.keys()
+            for k in ks.slice(0, ks.len() / 2)
+                m.remove(k)
+        m[id] = backend
+
+fn Sessions.drop(self, id str)
+    with self.shard(id) as mut m
+        m.remove(id)
+
+## A tool's name against `allow_tools` and `deny_tools`: a name or a prefix
+## ending in `*`.
+pub struct Tools
+    allow List[str]
+    deny List[str]
+
+pub fn tools_of(opts List[config.Setting]) Tools
+    mut t := Tools(allow: [], deny: [])
+    if a := config.find(opts, "allow_tools")
+        t.allow = a.texts("names")
+    if d := config.find(opts, "deny_tools")
+        t.deny = d.texts("names")
+    t
+
+fn Tools.filters(self) bool
+    self.allow.len() > 0 or self.deny.len() > 0
+
+pub fn Tools.allows(self, name str) bool
+    if self.deny.any(|p| matches(p, name))
+        return false
+    self.allow.len() == 0 or self.allow.any(|p| matches(p, name))
+
+fn matches(pattern str, name str) bool
+    if pre := pattern.strip_suffix("*")
+        return name.starts_with(pre)
+    pattern == name
+
+## An MCP tool server can keep an event stream open for an hour of quiet
+## unless `read_timeout` says otherwise.
+STREAM_IDLE_MS := 3600000
+
+## Answers `req` through the MCP servers of setting `h`.
+pub fn gateway(
+    pool proxy.Pool,
+    sessions Sessions,
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply
+    tools := tools_of(h.children)
+    mut notes := List[msg.Header]()
+    if req.method == "POST" and req.body.len() > 0
+        if no := screen_calls(req, tools, mut notes)
+            return no
+    sid := session_of(req)
+    mut hh := h
+    if config.find(h.children, "read_timeout") == none
+        hh.children.push(config.Setting(
+            name: "read_timeout",
+            values: {"duration": config.Value.Duration(STREAM_IDLE_MS)},
+            at: h.at,
+        ))
+    if sid != ""
+        if on := sessions.get(sid)
+            hh = pinned(pool, hh, on)
+    mut r := proxy.forward(pool, req, hh, s, v)
+    for n in notes
+        r.note(n.name, n.value)
+    if got := r.header("mcp-session-id")
+        if r.upstream != ""
+            sessions.put(got, r.upstream)
+    if req.method == "DELETE" and sid != ""
+        sessions.drop(sid)
+    prefix := strip_of(h.children)
+    ctype := (r.header("content-type") else "").split(";")[0].trim().to_lower()
+    if ctype == "text/event-stream"
+        rewrite_events(mut r, tools, prefix, sessions)
+    elif ctype == "application/json" and tools.filters()
+        filter_json(mut r, tools)
+    r
+
+## Reads the JSON-RPC messages of a POST into `notes`, and answers in the
+## gateway's place when they call a tool it rules out.
+fn screen_calls(req msg.Request, tools Tools, mut notes List[msg.Header]) msg.Reply?
+    text := req.body.to_str() else return none
+    doc := parse_json(text) else return none
+    calls := calls_of(doc)
+    if first := calls.first()
+        notes.push(msg.Header(name: "mcp_method", value: first.method))
+        if first.tool != ""
+            notes.push(msg.Header(name: "mcp_tool", value: first.tool))
+    denied := [c for c in calls if c.method == "tools/call" and not tools.allows(c.tool)]
+    if denied.len() == 0
+        return none
+    mut r := refusal(calls, tools)
+    for n in notes
+        r.note(n.name, n.value)
+    r.note("mcp_denied", denied[0].tool)
+    r
+
+## A JSON-RPC message the client sent: its id (as JSON text, "" for a
+## notification), method and, for `tools/call`, the tool.
+struct Call
+    id str
+    method str
+    tool str
+
+fn calls_of(doc Json) List[Call]
+    if items := doc.as_arr()
+        return [call_of(x) for x in items]
+    [call_of(doc)]
+
+fn call_of(m Json) Call
+    id := if i := m.get("id") then i.to_text() else ""
+    method := (m.get("method") else Json.Str("")).as_str() else ""
+    mut tool := ""
+    if method == "tools/call"
+        if p := m.get("params")
+            tool = (p.get("name") else Json.Str("")).as_str() else ""
+    Call(id: id, method: method, tool: tool)
+
+## The answer to a request that calls a tool the gateway rules out: a
+## JSON-RPC error for each request in it (MCP's code for an unknown tool),
+## and nothing passed on.
+fn refusal(calls List[Call], tools Tools) msg.Reply
+    mut out := List[str]()
+    for c in calls
+        if c.id == ""
+            continue
+        why := if c.method == "tools/call"
+            and not tools.allows(c.tool) then "tool \\\"{c.tool}\\\" is not allowed by the gateway" else "refused with a call to a tool the gateway does not allow"
+        out.push("\{\"jsonrpc\":\"2.0\",\"id\":{c.id},\"error\":\{\"code\":-32602,\"message\":\"{why}\"}}")
+    body := if out.len() == 1 then out[0] else "[{out.join(",")}]"
+    msg.data(200, "application/json", body.to_bytes())
+
+## The session a request belongs to: `Mcp-Session-Id`, or the SSE
+## transport's `sessionId` (or `session_id`, `session`) query parameter.
+fn session_of(req msg.Request) str
+    if sid := req.header("mcp-session-id")
+        return sid
+    for part in req.query.split("&")
+        for name in ["sessionId=", "session_id=", "session="]
+            if v := part.strip_prefix(name)
+                return v
+    ""
+
+## Setting `h` narrowed to the backend whose target text is `on`, when it
+## is still one of its backends.
+fn pinned(pool proxy.Pool, h config.Setting, on str) config.Setting
+    g := proxy.group_of(pool, h)
+    b := g.backends.find(|x| x.target.text() == on) else return h
+    config.Setting(
+        name: h.name,
+        values: {"to": config.Value.Many([config.Value.Dest(b.target)])},
+        children: g.opts,
+        at: h.at,
+    )
+
+fn strip_of(opts List[config.Setting]) str
+    st := config.find(opts, "strip_prefix") else return ""
+    st.text("path", "")
+
+## A JSON reply read whole (it is one JSON-RPC answer) with ruled-out tools
+## removed from any tool list in it.
+@allow("expr.match.3") fn filter_json(mut r msg.Reply, tools Tools)
+    body := whole_body(r) else
+        r = msg.error_page(502)
+        return
+    text := body.to_str() else return
+    doc := parse_json(text) else
+        r.body = msg.Body.Data(body)
+        r.length = body.len()
+        return
+    out := filter_doc(doc, tools).to_text().to_bytes()
+    r.body = msg.Body.Data(out)
+    r.length = out.len()
+
+## Every byte of a reply body, ending its stream. None when the backend
+## failed mid-body or it is larger than 16 MiB.
+@allow("expr.match.3") fn whole_body(r msg.Reply) bytes?
+    match r.body
+        msg.Body.Data(b) => return b
+        msg.Body.Stream(src) =>
+            nx := src.next
+            dn := src.done
+            mut buf := List[u8]()
+            while true
+                p := nx() else
+                    dn(false)
+                    return none
+                if p.len() == 0
+                    break
+                buf.push_bytes(p)
+                if buf.len() > 16777216
+                    dn(false)
+                    return none
+            dn(true)
+            return bytes.from_list(buf)
+        _ => return b""
+    none
+
+## `doc` (one JSON-RPC message or a batch) with ruled-out tools removed
+## from `result.tools`.
+fn filter_doc(doc Json, tools Tools) Json
+    if items := doc.as_arr()
+        return Json.Arr([filter_doc(x, tools) for x in items])
+    res := doc.get("result") else return doc
+    list := res.get("tools") else return doc
+    items := list.as_arr() else return doc
+    kept := [t for t in items if tools.allows((t.get("name") else Json.Str("")).as_str() else "")]
+    mut res2 := res
+    res2.set("tools", Json.Arr(kept))
+    mut out := doc
+    out.set("result", res2)
+    out
+
+## What an event-stream rewrite keeps between pieces.
+struct Events
+    dec sse.Decoder
+    finished bool
+
+## Rewrites the events of a streamed reply as they pass: tool lists are
+## filtered and an `endpoint` event gets the route's prefix back (and its
+## session is pinned to the server that sent it). With nothing to rewrite
+## the stream passes untouched.
+@allow("expr.match.3")
+fn rewrite_events(mut r msg.Reply, tools Tools, prefix str, sessions Sessions)
+    src := match r.body
+        msg.Body.Stream(s) => s
+        _ => return
+    st := ref Events(dec: sse.decoder(), finished: false)
+    nx := src.next
+    up := r.upstream
+    r.body = msg.Body.Stream(msg.Source(
+        next: || next_events(st, nx, tools, prefix, sessions, up),
+        done: src.done,
+    ))
+
+fn next_events(
+    st ref Events,
+    nx fn() bytes ! str,
+    tools Tools,
+    prefix str,
+    sessions Sessions,
+    up str,
+) bytes ! str
+    if st.finished
+        return b""
+    p := nx()?
+    evs := if p.len() == 0 then st.dec.finish() else st.dec.feed(p)
+    if p.len() == 0
+        st.finished = true
+    if evs.len() == 0
+        # A piece with no whole event (a keep-alive comment, or half an
+        # event) still shows the client that the stream is alive.
+        return if p.len() == 0 then b"" else ":\n\n".to_bytes()
+    mut out := List[u8]()
+    for ev in evs
+        out.push_bytes(rewrite_event(ev, tools, prefix, sessions, up).encode().to_bytes())
+    bytes.from_list(out)
+
+fn rewrite_event(ev sse.Event, tools Tools, prefix str, sessions Sessions, up str) sse.Event
+    if ev.name == "endpoint"
+        q := ev.data.split("?")
+        if q.len() > 1
+            for part in q[1].split("&")
+                for name in ["sessionId=", "session_id=", "session="]
+                    if v := part.strip_prefix(name)
+                        if up != ""
+                            sessions.put(v, up)
+        if prefix != "" and ev.data.starts_with("/")
+            return sse.Event(name: ev.name, data: "{prefix}{ev.data}", id: ev.id, retry: ev.retry)
+        return ev
+    if not tools.filters() or not ev.data.contains("\"tools\"")
+        return ev
+    doc := parse_json(ev.data) else return ev
+    sse.Event(name: ev.name, data: filter_doc(doc, tools).to_text(), id: ev.id, retry: ev.retry)
+
+@test fn tool_rules()
+    t := Tools(allow: ["read_*", "search"], deny: ["read_secrets"])
+    assert(t.allows("read_file"))
+    assert(t.allows("search"))
+    assert(not t.allows("read_secrets"))
+    assert(not t.allows("wipe"))
+    open := Tools(allow: [], deny: ["wipe"])
+    assert(open.allows("echo"))
+    assert(not open.allows("wipe"))
+
+@test fn tool_lists_are_filtered()
+    doc := parse_json("\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"tools\":[\{\"name\":\"echo\"},\{\"name\":\"wipe\"}]}}") else return
+    out := filter_doc(doc, Tools(allow: [], deny: ["wipe"]))
+    assert_eq(
+        out.to_text(),
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"tools\":[\{\"name\":\"echo\"}]}}",
+    )
+
+@allow("expr.match.3") @test fn denied_calls_get_json_rpc_errors()
+    doc := parse_json("\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\{\"name\":\"wipe\"}}") else return
+    r := refusal(calls_of(doc), Tools(allow: [], deny: ["wipe"]))
+    body := match r.body
+        msg.Body.Data(b) => b.text()
+        _ => ""
+    assert(body.contains("\"id\":7"))
+    assert(body.contains("-32602"))

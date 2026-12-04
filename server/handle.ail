@@ -2,6 +2,7 @@
 ## in order (access rules, redirects, the handler, headers, compression),
 ## and fall back to error pages. Protocol-independent: HTTP/1.1 and HTTP/2
 ## both call `answer`.
+use ai
 use config
 use files
 use msg
@@ -17,7 +18,8 @@ pub struct Ctx
     pub lim mw.Limiter
     pub auth mw.Auth
     pub cache mw.Cache
-    pub tokens mw.Tokens
+    ## Token quotas, the semantic cache and MCP sessions (spec 3.12).
+    pub ai ai.State
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -68,7 +70,7 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
         root: text_setting(t.chosen.settings, "root", "path", ""),
     )
     s := t.chosen.settings
-    mut r := run_chain(ctx, req, t.chosen, v)
+    mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
     if _ := r.tunnel
         return r
     user := r.user
@@ -89,7 +91,7 @@ fn to_https(req msg.Request) msg.Reply
 
 ## Access rules, CORS preflights, authentication, rate limits, host
 ## redirects, then the handler.
-fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.Reply
+fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site str) msg.Reply
     s := ch.settings
     if not allowed(s, first)
         return msg.error_page(403)
@@ -100,7 +102,7 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
     if r := maintenance_reply(s)
         return r
     if c := config.find(s, "crawlers")
-        if r := mw.screen(c, first)
+        if r := ai.screen_crawlers(ctx.ai, c, first)
             return r
     if c := config.find(s, "cors")
         if mw.is_preflight(first)
@@ -112,12 +114,12 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
         mw.Outcome.Pass(user) => req.user = user
     mut v := vars
     v.req = req
-    mut r := after_auth(ctx, req, s, v)
+    mut r := after_auth(ctx, req, s, v, site)
     r.user = req.user
     r
 
 ## Rate limits, host redirects and the handler, for a request let in.
-fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars) msg.Reply
+fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars, site str) msg.Reply
     mut req := first
     mut v := v0
     verdict := mw.check_all(ctx.lim, s, req)
@@ -127,11 +129,6 @@ fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars)
         return r
     if verdict.delay_ms > 0
         time.sleep_ms(verdict.delay_ms)
-    ch := mw.admit(ctx.tokens, s, req)
-    if ch.retry_s > 0
-        mut r := msg.text(429, "The token limit for this key is used up; retry later.\n")
-        r.set("retry-after", "{ch.retry_s}")
-        return r
     # Extension middleware (`plugin`), in file order.
     if r := run_plugins(s, mut req)
         return r
@@ -144,9 +141,37 @@ fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars)
             if hit
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    # The semantic cache (spec 3.12): a hit costs no backend call and no
+    # tokens, so it comes before the token quota.
+    if rule := ai.rule_of(s)
+        look := ctx.ai.cache.lookup(rule, req, v, site)
+        if hit := look.hit
+            return hit
+        mut r := quota_then(ctx, req, s, v, handler, site)
+        ctx.ai.cache.store(rule, look, mut r)
+        return r
     if c := config.find(s, "cache")
-        return cached(ctx, req, s, v, c, handler, ch)
-    dispatch(ctx, req, s, v, handler, ch)
+        return cached(ctx, req, s, v, c, handler, site)
+    quota_then(ctx, req, s, v, handler, site)
+
+## Token quotas (spec 3.12): a key whose budget is spent is refused before
+## the backend is asked; otherwise the reply's usage is counted as it
+## streams back.
+fn quota_then(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+    site str,
+) msg.Reply
+    mut charges := ai.charges(s, req, site)
+    if charges.len() > 0
+        if no := ai.refuse(ctx.ai.quotas, mut charges, time.now_ms())
+            return no
+    mut r := run_handler(ctx, req, s, v, handler)
+    ai.count(ctx.ai.quotas, charges, mut r)
+    r
 
 ## The handler's reply, from the cache when it has it (spec 3.6). Only one
 ## request fetches a missing key; the others wait for it (`coalesce`). A
@@ -159,15 +184,15 @@ fn cached(
     v route.Vars,
     c config.Setting,
     handler config.Setting,
-    ch mw.Charges,
+    site str,
 ) msg.Reply
     match mw.lookup(ctx.cache, c, req, v)
-        mw.Found.Skip => dispatch(ctx, req, s, v, handler, ch)
+        mw.Found.Skip => quota_then(ctx, req, s, v, handler, site)
         mw.Found.Fresh(_, r) => r
         mw.Found.Stale(key, old) =>
             if not mw.begin_fill(ctx.cache, key)
                 return old
-            got := dispatch(ctx, req, s, v, handler, ch)
+            got := quota_then(ctx, req, s, v, handler, site)
             out := if got.status >= 500 then old else mw.store(ctx.cache, c, key, req, got)
             mw.end_fill(ctx.cache, key)
             out
@@ -176,22 +201,11 @@ fn cached(
                 if mw.coalesce(c)
                     if r := mw.wait_fill(ctx.cache, key, req)
                         return r
-                return dispatch(ctx, req, s, v, handler, ch)
-            got := dispatch(ctx, req, s, v, handler, ch)
+                return quota_then(ctx, req, s, v, handler, site)
+            got := quota_then(ctx, req, s, v, handler, site)
             out := mw.store(ctx.cache, c, key, req, got)
             mw.end_fill(ctx.cache, key)
             out
-
-## The reply of `handler`, with the tokens it reports charged to `ch`.
-fn dispatch(
-    ctx Ctx,
-    req msg.Request,
-    s List[config.Setting],
-    v route.Vars,
-    handler config.Setting,
-    ch mw.Charges,
-) msg.Reply
-    mw.metered(ctx.tokens, ch, run_handler(ctx, req, s, v, handler))
 
 fn run_handler(
     ctx Ctx,
@@ -205,7 +219,7 @@ fn run_handler(
         "redirect" => redirect_to(handler, req, v, true)
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
-        "mcp" => proxy.gateway(ctx.ups, req, handler, s, v)
+        "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
         "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
         _ => msg.error_page(501)
 

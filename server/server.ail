@@ -5,6 +5,7 @@
 ##
 ## Connections are plain AIL tasks with straight-line code (spec 5.1); the
 ## runtime decides how they share threads.
+use ai
 use config
 use http1
 use msg
@@ -37,8 +38,9 @@ pub struct Shared
     pub auth mw.Auth
     ## The response cache, kept across reloads.
     pub cache mw.Cache
-    ## LLM token buckets, kept across reloads.
-    pub tokens mw.Tokens
+    ## Token quotas, the semantic cache and MCP sessions (spec 3.12), kept
+    ## across reloads.
+    pub ai ai.State
     ## Prometheus counters, kept across reloads.
     pub metrics Metrics
     ## The configurations put in force, newest last (admin API rollback).
@@ -186,6 +188,9 @@ pub BUILT := {
     "split",
     "generation_timeout",
     "load_header",
+    "semantic",
+    "embeddings",
+    "threshold",
     "size",
     "ttl",
     "stale",
@@ -194,6 +199,7 @@ pub BUILT := {
     "pay",
     "price",
     "robots",
+    "ranges",
     "llms_txt",
     "cors",
     "errors",
@@ -394,7 +400,7 @@ fn serve(
         lim: mw.new_limiter(),
         auth: mw.new_auth(),
         cache: mw.new_cache(),
-        tokens: mw.new_tokens(),
+        ai: ai.new_state(),
         metrics: new_metrics(),
         history: Mutex(List[Applied]()),
         applied: Atomic(0),
@@ -413,6 +419,7 @@ fn serve(
         base_text: Mutex(fs.read_text(path) else ""),
         provided: Mutex(provided),
     )
+    sh.ai.cache.configure(c)
     limits_of(c, sh)
     _ := remember(sh, "start", fs.read_text(path) else "", base)
     mut opened := List[Open]()
@@ -669,6 +676,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         groups: old.pool.groups,
         found: old.pool.found,
     )
+    sh.ai.cache.configure(c)
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
@@ -919,7 +927,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             lim: sh.lim,
             auth: sh.auth,
             cache: sh.cache,
-            tokens: sh.tokens,
+            ai: sh.ai,
         )
         mut req := h.req
         req.peer = peer
@@ -1037,6 +1045,7 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
         bytes: bytes,
         ms: ms,
         upstream: reply.upstream,
+        notes: reply.notes_now(),
     ))
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
@@ -1065,7 +1074,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         lim: sh.lim,
         auth: sh.auth,
         cache: sh.cache,
-        tokens: sh.tokens,
+        ai: sh.ai,
     )
     mut method := ""
     mut target := "/"

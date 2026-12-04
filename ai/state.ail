@@ -1,0 +1,14 @@
+## What the AI features share between connections and keep across reloads.
+
+pub struct State
+    ## Token counts per API key (`tokens`).
+    pub quotas Quotas
+    ## Cached model replies (`cache` with `semantic`).
+    pub cache Cache
+    ## Which MCP server holds each session.
+    pub sessions Sessions
+    ## Crawler address ranges read from `ranges` files.
+    pub ranges Ranges
+
+pub fn new_state() State
+    State(quotas: new_quotas(), cache: new_cache(), sessions: new_sessions(), ranges: new_ranges())

@@ -179,6 +179,10 @@ pub struct Reply
     pub upstream str = ""
     ## Set on a `101` reply that switches the connection to a tunnel.
     pub tunnel Tunnel? = none
+    ## Extra fields for the JSON access log (the MCP method and tool, the
+    ## tokens a model reply used), added by handlers; shared, so a streamed
+    ## body can add to them once it ends. Empty, or one shared cell.
+    pub notes List[Mutex[List[Header]]] = []
     ## The user `auth` let in, for logs.
     pub user str = ""
     ## Trailers to send after the body (to HTTP/2 clients), which the
@@ -235,6 +239,26 @@ pub fn Reply.set(mut self, name str, value str)
 ## Adds a value of header `name`, keeping the others.
 pub fn Reply.add(mut self, name str, value str)
     self.headers.push(Header(name: name, value: value))
+
+## Adds a field to the reply's log notes (`notes`).
+pub fn Reply.note(mut self, name str, value str)
+    cell := self.notes_cell()
+    with cell as mut l
+        l.push(Header(name: name, value: value))
+
+## The reply's log notes, made empty first when it has none.
+pub fn Reply.notes_cell(mut self) Mutex[List[Header]]
+    if self.notes.len() > 0
+        return self.notes[0]
+    cell := Mutex(List[Header]())
+    self.notes = [cell]
+    cell
+
+## The reply's log notes.
+pub fn Reply.notes_now(self) List[Header]
+    if self.notes.len() == 0
+        return []
+    self.notes[0].get()
 
 ## Removes header `name`.
 pub fn Reply.remove(mut self, name str)

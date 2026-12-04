@@ -1,0 +1,501 @@
+## The semantic response cache (spec 3.12): a `cache` block with `semantic
+## exact` answers a model request that has been answered before, without
+## asking the backend. Requests are compared after normalisation (the JSON
+## body with its members sorted and per-request fields dropped), so two
+## requests that differ only in layout share an entry. `semantic similar`
+## also answers a request whose text is close enough to a cached one, by the
+## cosine of their embeddings from an endpoint the operator names.
+use config
+use msg
+use route
+
+## The memory every cache block shares, in shards.
+pub struct Cache
+    shards List[Mutex[Shard]]
+    ## The vectors of `semantic similar` entries, by request shape.
+    sims Mutex[Map[str, List[Sim]]]
+    ## The byte budget (`size`), split evenly across the shards.
+    limit Atomic[int]
+    tick Atomic[int]
+
+struct Shard
+    map Map[str, Entry]
+    used int
+
+struct Entry
+    status int
+    headers List[msg.Header]
+    body bytes
+    stored int
+    expires int
+    last int
+
+struct Sim
+    key str
+    vec List[float]
+    expires int
+
+## Many small shards: reading or changing a `Mutex[Map]` copies the whole
+## map today (kksimp/ail#2275). Each shard gets an equal share of `size`,
+## which also bounds the largest reply kept (1 MiB at the default 64 MiB).
+CACHE_SHARDS := 64
+
+## 64 MiB unless a cache block sets `size`.
+pub DEFAULT_SIZE := 67108864
+## One hour unless a cache block sets `ttl`.
+pub DEFAULT_TTL := 3600000
+## How close two requests must be for `semantic similar`.
+pub DEFAULT_THRESHOLD := 0.95
+## A request body larger than this is not looked up.
+BODY_MAX := 1048576
+
+pub fn new_cache() Cache
+    Cache(
+        shards: [Mutex(Shard(map: Map[str, Entry](), used: 0)) for _ in 0..CACHE_SHARDS],
+        sims: Mutex(Map[str, List[Sim]]()),
+        limit: Atomic(DEFAULT_SIZE),
+        tick: Atomic(0),
+    )
+
+## Sets the byte budget: the largest `size` of the semantic cache blocks in
+## `c`.
+pub fn Cache.configure(self, c config.Config)
+    mut size := 0
+    for s in c.sites
+        size = largest(s.settings, size)
+        for r in s.routes
+            size = largest_route(r, size)
+    self.limit.store(if size > 0 then size else DEFAULT_SIZE)
+
+fn largest_route(r config.Route, size int) int
+    mut n := largest(r.settings, size)
+    for x in r.routes
+        n = largest_route(x, n)
+    n
+
+fn largest(ss List[config.Setting], size int) int
+    c := config.find(ss, "cache") else return size
+    if config.find(c.children, "semantic") == none
+        return size
+    st := config.find(c.children, "size") else return size
+    n := st.size("size", 0)
+    if n > size then n else size
+
+## A `cache` block that applies, read once per request.
+pub struct Rule
+    pub similar bool
+    pub ttl int
+    pub key str
+    pub embeddings str
+    pub model str
+    pub threshold float
+    pub methods List[str]
+
+## The semantic cache rule in force in `s`, if any.
+pub fn rule_of(s List[config.Setting]) Rule?
+    c := config.find(s, "cache")?
+    if not c.on("bool", true)
+        return none
+    sem := config.find(c.children, "semantic")?
+    mut r := Rule(
+        similar: sem.text("mode", "exact") == "similar",
+        ttl: DEFAULT_TTL,
+        key: "",
+        embeddings: "",
+        model: "",
+        threshold: DEFAULT_THRESHOLD,
+        methods: ["POST"],
+    )
+    for ch in c.children
+        match ch.name
+            "ttl" => r.ttl = ch.duration("duration", DEFAULT_TTL)
+            "key" => r.key = ch.texts("parts").join("")
+            "embeddings" =>
+                r.embeddings = ch.text("url", "")
+                r.model = ch.text("model", "")
+            "threshold" => r.threshold = float_of(ch, DEFAULT_THRESHOLD)
+            "methods" => r.methods = [m.to_upper() for m in ch.texts("names")]
+            _ => continue
+    r
+
+@allow("expr.match.3") fn float_of(st config.Setting, fallback float) float
+    v := st.get("float") else return fallback
+    match v
+        config.Value.Float(x) => x
+        config.Value.Int(n) => n.to_float()
+        _ => fallback
+
+## What a lookup found: the entry key and shape to store a reply under, the
+## request's vector for `similar`, and the reply when it was a hit.
+pub struct Lookup
+    pub key str
+    pub shape str
+    pub vec List[float]
+    pub hit msg.Reply?
+    ## False when the request can't be cached (not JSON, too large, or the
+    ## client asked for a fresh answer).
+    pub usable bool
+
+fn unusable() Lookup
+    Lookup(key: "", shape: "", vec: [], hit: none, usable: false)
+
+## Looks `req` up under `rule`. A request that says `Cache-Control:
+## no-cache` or `no-store` is never answered from the cache.
+pub fn Cache.lookup(self, rule Rule, req msg.Request, v route.Vars, site str) Lookup
+    if not rule.methods.contains(req.method) or req.body.len() > BODY_MAX
+        return unusable()
+    if cc := req.header("cache-control")
+        if msg.token_in(cc, "no-cache") or msg.token_in(cc, "no-store")
+            return unusable()
+    text := req.body.to_str() else return unusable()
+    doc := parse_json(text) else return unusable()
+    # By default each API key has its own entries, so one tenant never sees
+    # another's answers; `key` widens or narrows that.
+    scope := if rule.key != "" then route.expand(
+        rule.key,
+        v,
+    ) else "{req.host}{req.path}|{api_key(req)}"
+    norm := canonical(drop_fields(doc))
+    key := "{site}|{scope}|{norm}"
+    now := time.now_ms()
+    if hit := self.get(key, now)
+        return Lookup(key: key, shape: "", vec: [], hit: hit, usable: true)
+    if not rule.similar or rule.embeddings == ""
+        return Lookup(key: key, shape: "", vec: [], hit: none, usable: true)
+    shape := "{site}|{scope}|{canonical(without_text(drop_fields(doc)))}"
+    words := texts_of(doc).join("\n")
+    if words == ""
+        return Lookup(key: key, shape: "", vec: [], hit: none, usable: true)
+    vec := embed(rule, words) else return Lookup(
+        key: key,
+        shape: "",
+        vec: [],
+        hit: none,
+        usable: true,
+    )
+    if near := self.nearest(shape, vec, rule.threshold, now)
+        if hit := self.get(near, now)
+            mut r := hit
+            r.set("x-cache", "HIT; similar")
+            return Lookup(key: key, shape: shape, vec: vec, hit: r, usable: true)
+    Lookup(key: key, shape: shape, vec: vec, hit: none, usable: true)
+
+## Stores the reply to a request that missed, once its body has been read
+## (as it streams to the client). Only complete `200` replies are stored.
+@allow("expr.match.3") pub fn Cache.store(self, rule Rule, look Lookup, mut r msg.Reply)
+    if not look.usable
+        return
+    r.set("x-cache", "MISS")
+    if r.status != 200
+        return
+    if cc := r.header("cache-control")
+        if msg.token_in(cc, "no-store") or msg.token_in(cc, "private")
+            return
+    cap := self.limit.load() / CACHE_SHARDS
+    hs := [h for h in r.headers if keep_header(h.name)]
+    match r.body
+        msg.Body.Data(b) =>
+            if b.len() <= cap
+                self.put(rule, look, r.status, hs, b)
+        msg.Body.Stream(src) =>
+            st := ref Copy(buf: List[u8](), over: false, cap: cap)
+            nx := src.next
+            dn := src.done
+            c := self
+            status := r.status
+            r.body = msg.Body.Stream(msg.Source(
+                next: || copy_next(st, nx),
+                done: |ok| copy_done(c, rule, look, status, hs, st, dn, ok),
+            ))
+        _ => return
+
+## Headers kept with an entry: not the per-reply ones.
+fn keep_header(name str) bool
+    name != "date"
+        and name != "set-cookie"
+        and name != "x-cache"
+        and name != "age"
+        and not name.starts_with("x-ratelimit-")
+
+struct Copy
+    buf List[u8]
+    over bool
+    cap int
+
+fn copy_next(st ref Copy, nx fn() bytes ! str) bytes ! str
+    p := nx()?
+    if not st.over
+        if st.buf.len() + p.len() > st.cap
+            st.over = true
+            st.buf = List[u8]()
+        else
+            st.buf.push_bytes(p)
+    p
+
+fn copy_done(
+    c Cache,
+    rule Rule,
+    look Lookup,
+    status int,
+    hs List[msg.Header],
+    st ref Copy,
+    dn fn(bool),
+    ok bool,
+)
+    dn(ok)
+    if ok and not st.over
+        c.put(rule, look, status, hs, bytes.from_list(st.buf))
+
+fn Cache.shard(self, key str) Mutex[Shard]
+    mut h := 2166136261
+    for c in key.to_bytes()
+        h = ((h ^ c.to_int()) * 16777619) % 4294967296
+    self.shards[h % CACHE_SHARDS]
+
+## The cached reply for `key`, if it is there and fresh.
+fn Cache.get(self, key str, now int) msg.Reply?
+    tick := self.tick.add(1)
+    mut found := List[Entry]()
+    with self.shard(key) as mut sh
+        if e := sh.map.get(key)
+            if e.expires > now
+                mut e2 := e
+                e2.last = tick
+                sh.map[key] = e2
+                found.push(e)
+            else
+                sh.used -= e.body.len()
+                sh.map.remove(key)
+    e := found.first()?
+    mut r := msg.Reply(
+        status: e.status,
+        headers: e.headers,
+        body: msg.Body.Data(e.body),
+        length: e.body.len(),
+        handler: "cache",
+    )
+    r.set("x-cache", "HIT")
+    r.set("age", "{(now - e.stored) / 1000}")
+    r
+
+fn Cache.put(self, rule Rule, look Lookup, status int, hs List[msg.Header], body bytes)
+    now := time.now_ms()
+    e := Entry(
+        status: status,
+        headers: hs,
+        body: body,
+        stored: now,
+        expires: now + rule.ttl,
+        last: self.tick.add(1),
+    )
+    budget := self.limit.load() / CACHE_SHARDS
+    with self.shard(look.key) as mut sh
+        if old := sh.map.get(look.key)
+            sh.used -= old.body.len()
+        sh.map[look.key] = e
+        sh.used += body.len()
+        if sh.used > budget
+            evict(mut sh, budget, now)
+    if look.shape != "" and look.vec.len() > 0
+        with self.sims as mut m
+            mut l := m.get(look.shape) else List[Sim]()
+            l = l.filter(|x| x.expires > now and x.key != look.key)
+            l.push(Sim(key: look.key, vec: look.vec, expires: e.expires))
+            m[look.shape] = l
+
+## Drops expired entries, then the least recently used, until the shard is
+## under nine tenths of its budget.
+fn evict(mut sh Shard, budget int, now int)
+    mut order := List[(int, str)]()
+    for k in sh.map.keys()
+        e := sh.map.get(k) else continue
+        if e.expires <= now
+            sh.used -= e.body.len()
+            sh.map.remove(k)
+        else
+            order.push((e.last, k))
+    target := budget * 9 / 10
+    if sh.used <= target
+        return
+    for p in order.sorted()
+        if sh.used <= target
+            break
+        e := sh.map.get(p.1) else continue
+        sh.used -= e.body.len()
+        sh.map.remove(p.1)
+
+## The key of the cached request most similar to `vec` with the same shape,
+## if it reaches `threshold`.
+fn Cache.nearest(self, shape str, vec List[float], threshold float, now int) str?
+    l := (self.sims.get()).get(shape)?
+    mut best := ""
+    mut best_sim := threshold
+    for s in l
+        if s.expires <= now
+            continue
+        sim := cosine(vec, s.vec)
+        if sim >= best_sim
+            best_sim = sim
+            best = s.key
+    if best == "" then none else best
+
+## The cosine of the angle between two vectors (0 when either is empty or
+## their lengths differ).
+pub fn cosine(a List[float], b List[float]) float
+    if a.len() != b.len() or a.len() == 0
+        return 0.0
+    mut dot := 0.0
+    mut na := 0.0
+    mut nb := 0.0
+    for i in 0..a.len()
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    if na == 0.0 or nb == 0.0
+        return 0.0
+    dot / (na.sqrt() * nb.sqrt())
+
+## Asks the embeddings endpoint for the vector of `text`. Every common reply
+## shape is read: `data[0].embedding`, `embedding`, `embeddings[0]` and
+## `embedding.values`.
+fn embed(rule Rule, text str) List[float]?
+    mut o := net.options()
+    o.timeout_ms = 5000
+    o.max_redirects = 0
+    o.headers = {"content-type": "application/json"}
+    mut body := Json.Obj([])
+    body.set("input", Json.Str(text))
+    if rule.model != ""
+        body.set("model", Json.Str(rule.model))
+    o.body = body.to_text()
+    resp := net.request("POST", rule.embeddings, o) else return none
+    if resp.status != 200
+        return none
+    doc := parse_json(resp.body) else return none
+    vector_of(doc)
+
+pub fn vector_of(doc Json) List[float]?
+    if data := doc.get("data")
+        first := data.at(0)?
+        return nums(first.get("embedding")?)
+    if e := doc.get("embedding")
+        if vals := e.get("values")
+            return nums(vals)
+        return nums(e)
+    if es := doc.get("embeddings")
+        return nums(es.at(0)?)
+    none
+
+fn nums(j Json) List[float]?
+    items := j.as_arr()?
+    mut out := List[float]()
+    for x in items
+        out.push(x.as_num()?)
+    if out.len() == 0 then none else out
+
+## Members that differ per request without changing the answer.
+DROPPED := {"user", "metadata", "request_id", "stream_options", "service_tier", "store"}
+
+## Members whose text is the request's content.
+TEXT_KEYS := {"content", "text", "prompt", "input", "system", "instructions"}
+
+@allow("expr.match.3") fn drop_fields(doc Json) Json
+    match doc
+        Json.Obj(ms) => Json.Obj([m for m in ms if not DROPPED.contains(m.key)])
+        _ => doc
+
+## The JSON text of `j` with every object's members sorted by name, so the
+## same request written two ways has one form.
+@allow("expr.match.3") pub fn canonical(j Json) str
+    match j
+        Json.Obj(ms) =>
+            names := [m.key for m in ms].sorted()
+            mut parts := List[str]()
+            for n in names
+                for m in ms
+                    if m.key == n
+                        parts.push("{Json.Str(n).to_text()}:{canonical(m.value)}")
+                        break
+            "\{{parts.join(",")}}"
+        Json.Arr(items) => "[{[canonical(x) for x in items].join(",")}]"
+        Json.Str(s) => Json.Str(s.trim()).to_text()
+        _ => j.to_text()
+
+## `j` with the text of its content members emptied: what must match
+## exactly for two requests to be compared by meaning.
+@allow("expr.match.3") fn without_text(j Json) Json
+    match j
+        Json.Obj(ms) =>
+            mut out := List[JsonMember]()
+            for m in ms
+                if TEXT_KEYS.contains(m.key) and is_str(m.value)
+                    out.push(JsonMember(key: m.key, value: Json.Str("")))
+                else
+                    out.push(JsonMember(key: m.key, value: without_text(m.value)))
+            Json.Obj(out)
+        Json.Arr(items) => Json.Arr([without_text(x) for x in items])
+        _ => j
+
+@allow("expr.match.3") fn is_str(j Json) bool
+    match j
+        Json.Str(_) => true
+        _ => false
+
+## The texts of the content members, in order.
+fn texts_of(j Json) List[str]
+    mut out := List[str]()
+    collect_texts(j, mut out)
+    out
+
+@allow("expr.match.3") fn collect_texts(j Json, mut out List[str])
+    match j
+        Json.Obj(ms) =>
+            for m in ms
+                if TEXT_KEYS.contains(m.key)
+                    if t := m.value.as_str()
+                        out.push(t)
+                        continue
+                collect_texts(m.value, mut out)
+        Json.Arr(items) =>
+            for x in items
+                collect_texts(x, mut out)
+        _ => return
+
+@test fn requests_normalise()
+    a := parse_json("\{\"model\":\"m\",\"messages\":[\{\"role\":\"user\",\"content\":\"hi \"}],\"user\":\"u1\"}") else return
+    b := parse_json("\{ \"messages\": [\{\"content\":\"hi\", \"role\":\"user\"}], \"model\": \"m\", \"user\": \"u2\" }") else return
+    assert_eq(canonical(drop_fields(a)), canonical(drop_fields(b)))
+    assert_eq(texts_of(a), ["hi "])
+    c := parse_json("\{\"model\":\"m\",\"messages\":[\{\"role\":\"user\",\"content\":\"other\"}]}") else return
+    assert_eq(canonical(without_text(drop_fields(a))), canonical(without_text(c)))
+
+@test fn vectors_from_every_shape()
+    assert_eq(
+        vector_of(parse_json("\{\"data\":[\{\"embedding\":[1,2]}]}") else Json.Null),
+        [1.0, 2.0],
+    )
+    assert_eq(vector_of(parse_json("\{\"embedding\":\{\"values\":[3]}}") else Json.Null), [3.0])
+    assert_eq(vector_of(parse_json("\{\"embeddings\":[[4,5]]}") else Json.Null), [4.0, 5.0])
+    assert(cosine([1.0, 0.0], [1.0, 0.0]) > 0.999)
+    assert(cosine([1.0, 0.0], [0.0, 1.0]) < 0.001)
+
+@test fn entries_expire_and_evict()
+    c := new_cache()
+    c.limit.store(CACHE_SHARDS * 100)
+    rule := Rule(
+        similar: false,
+        ttl: 1000,
+        key: "",
+        embeddings: "",
+        model: "",
+        threshold: 0.9,
+        methods: ["POST"],
+    )
+    look := Lookup(key: "k", shape: "", vec: [], hit: none, usable: true)
+    c.put(rule, look, 200, [], b"hello")
+    got := c.get("k", time.now_ms()) else
+        assert(false)
+        return
+    assert_eq(got.header("x-cache"), "HIT")
+    if late := c.get("k", time.now_ms() + 2000)
+        assert_eq(late.status, 0)

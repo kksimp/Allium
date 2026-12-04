@@ -1,0 +1,33 @@
+# Row 17: Kong Enterprise's ai-rate-limiting-advanced, per consumer, behind key-auth on the Authorization header.
+# bench/run.sh appends the 10,000 consumers (key "Bearer sk-bench-key-NNNNN").
+_format_version: "3.0"
+services:
+  - name: mock
+    url: http://127.0.0.1:9100
+    routes:
+      - name: chat
+        paths: ["/v1/chat/completions"]
+        strip_path: false
+        plugins:
+          - name: key-auth
+            config:
+              key_names: ["Authorization"]
+          - name: ai-proxy
+            config:
+              route_type: llm/v1/chat
+              auth:
+                header_name: Authorization
+                header_value: Bearer sk-mock
+              model:
+                provider: openai
+                name: mock
+                options:
+                  upstream_url: http://127.0.0.1:9100/v1/chat/completions
+          - name: ai-rate-limiting-advanced
+            config:
+              identifier: consumer
+              strategy: local
+              llm_providers:
+                - name: openai
+                  limit: [1000000000]
+                  window_size: [60]

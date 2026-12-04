@@ -32,7 +32,7 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
     i := match policy.0
         "least-conn" => least(g, live, stats, now)
         "least-time" => least_time(g, live, stats, now)
-        "queue-depth" => shortest_queue(g, live, stats)
+        "queue-depth" => shortest_queue(g, live, stats, now)
         "first" => live[0]
         "random" => two_choices(g, live, stats)
         "ip-hash" => hashed(g, live, req.remote_ip())
@@ -87,20 +87,35 @@ fn least(g Group, live List[int], stats Map[str, Stat], now int) int
             best = i
     best
 
-## The backend with the least work: what it last reported in its
-## `load_header`, plus the requests this server has in flight to it since,
-## relative to its weight. Without reports it is least-conn.
-fn shortest_queue(g Group, live List[int], stats Map[str, Stat]) int
-    mut best := live[0]
-    mut best_load := -1.0
+## How long a backend's load report counts (`balance queue-depth`).
+pub LOAD_FRESH_MS := 10000
+
+## The live backend with the shortest queue per unit of weight: its last
+## report (`load_header`), moved by the change in Allium's own requests in
+## flight to it since then, or only those in flight when it hasn't reported
+## lately. Ties are broken at random, so equal backends share new requests.
+fn shortest_queue(g Group, live List[int], stats Map[str, Stat], now int) int
+    mut best := List[int]()
+    mut best_q := -1.0
     for i in live
         b := g.backends[i]
-        s := stats.get(b.key) else Stat()
-        load := (s.load + s.active).to_float() / b.weight.to_float()
-        if best_load < 0.0 or load < best_load
-            best_load = load
-            best = i
-    best
+        st := stats.get(b.key) else Stat()
+        q := queue_of(st, now).to_float() / b.weight.to_float()
+        if best_q < 0.0 or q < best_q
+            best_q = q
+            best = [i]
+        elif q == best_q
+            best.push(i)
+    best[random.int(0, best.len() - 1)]
+
+## The queue estimate for one backend.
+pub fn queue_of(s Stat, now int) int
+    if s.load_at == 0 or now - s.load_at > LOAD_FRESH_MS
+        return s.active
+    # A report counts the request it was sent with, and others of ours that
+    # have finished since; those no longer wait there.
+    q := s.load + s.active - s.active_at
+    if q > 0 then q else 0
 
 ## Two random live backends; the one with fewer in flight wins.
 fn two_choices(g Group, live List[int], stats Map[str, Stat]) int
