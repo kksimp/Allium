@@ -1,0 +1,345 @@
+## HTTP/1.1 request heads (RFC 9112), read strictly. Anything a proxy behind
+## Allium could read differently is refused, so a request can't be smuggled
+## past it: conflicting or malformed `Content-Length`, `Transfer-Encoding`
+## together with `Content-Length`, a transfer coding other than `chunked`
+## last, a bare CR, whitespace before a header's colon, and obsolete line
+## folding all get `400`.
+use msg
+
+## Bounds on what a client may send before its request is read.
+pub struct Limits
+    ## The whole head: request line and headers (431 above it).
+    pub max_head int = 32768
+    ## The request line (414 above it).
+    pub max_line int = 8192
+    ## How many header fields (431 above it).
+    pub max_headers int = 100
+
+## Why a request was refused: the status to answer with (0 when the
+## connection should simply close, as when the client went away).
+pub error struct Bad "{self.status} {self.message}"
+    pub status int
+    pub message str
+
+fn bad(status int, message str) Bad
+    Bad(status: status, message: message)
+
+## How the request's body is framed (RFC 9112 6.3).
+pub enum Framing
+    NoBody
+    Length(n int)
+    Chunked
+
+## A request head: the request (with no body yet) and how its body comes.
+pub struct Head
+    pub req msg.Request
+    pub framing Framing
+    ## Whether the client asked for `100 Continue`.
+    pub expect_continue bool = false
+    ## Whether the connection stays open after this request.
+    pub keep_alive bool = true
+
+## The index just past the blank line that ends a head in `buf`, or none
+## when it hasn't all arrived. Lines end in LF, with an optional CR before
+## it (RFC 9112 2.2 lets a recipient accept a bare LF).
+pub fn head_end(buf bytes) int?
+    mut i := 0
+    n := buf.len()
+    mut line_start := 0
+    while i < n
+        if buf[i] == 10
+            len := i - line_start
+            if len == 0 or (len == 1 and buf[line_start] == 13)
+                if line_start > 0
+                    return i + 1
+            line_start = i + 1
+        i += 1
+    none
+
+## Leading empty lines before a request line, which RFC 9112 2.2 says a
+## server should ignore: how many bytes of them `buf` starts with.
+pub fn leading_blank(buf bytes) int
+    mut i := 0
+    while i < buf.len()
+        c := buf[i]
+        if c == 10
+            i += 1
+        elif c == 13 and i + 1 < buf.len() and buf[i + 1] == 10
+            i += 2
+        else
+            break
+    i
+
+## Splits a head into its lines, without line ends. A CR that is not
+## right before the LF is refused.
+fn lines_of(head bytes) List[bytes] ! Bad
+    mut out := List[bytes]()
+    mut start := 0
+    mut i := 0
+    while i < head.len()
+        c := head[i]
+        if c == 10
+            mut end := i
+            if end > start and head[end - 1] == 13
+                end -= 1
+            out.push(head[start..end])
+            start = i + 1
+        elif c == 13 and (i + 1 >= head.len() or head[i + 1] != 10)
+            return bad(400, "bare CR in the request head")
+        elif c == 0
+            return bad(400, "NUL in the request head")
+        i += 1
+    out
+
+## Whether `c` may appear in a token (RFC 9110 5.6.2).
+pub fn tchar(c u8) bool
+    if c >= 97 and c <= 122
+        return true
+    if c >= 65 and c <= 90
+        return true
+    if c >= 48 and c <= 57
+        return true
+    match c
+        33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => true
+        _ => false
+
+fn is_token(b bytes) bool
+    if b.len() == 0
+        return false
+    for c in b
+        if not tchar(c)
+            return false
+    true
+
+## Reads a head (as `head_end` found it) into a `Head`, checking every rule
+## above. `tls` and `port` describe the connection, `peer` the client.
+pub fn parse_head(head bytes, lim Limits) Head ! Bad
+    if head.len() > lim.max_head
+        return bad(431, "request head too large")
+    ls := lines_of(head)?
+    if ls.len() == 0
+        return bad(400, "empty request")
+    line := ls[0]
+    if line.len() > lim.max_line
+        return bad(414, "request line too long")
+    sp1 := line.find(b" ") else return bad(400, "malformed request line")
+    rest := line[sp1 + 1..]
+    sp2 := rest.find(b" ") else return bad(400, "malformed request line")
+    mb := line[0..sp1]
+    tb := rest[0..sp2]
+    vb := rest[sp2 + 1..]
+    if not is_token(mb)
+        return bad(400, "malformed method")
+    if tb.len() == 0
+        return bad(400, "empty request target")
+    for c in tb
+        if c <= 32 or c == 127
+            return bad(400, "malformed request target")
+    version := vb.to_str() else return bad(400, "malformed version")
+    if version != "HTTP/1.1" and version != "HTTP/1.0"
+        if version.starts_with("HTTP/") and version.len() == 8
+            return bad(505, "unsupported HTTP version {version}")
+        return bad(400, "malformed version")
+    method := mb.to_str() else return bad(400, "malformed method")
+    target := tb.to_str() else return bad(400, "request target is not UTF-8")
+    mut headers := List[msg.Header]()
+    for k in 1..ls.len() - 1
+        l := ls[k]
+        if l.len() == 0
+            continue
+        if l[0] == 32 or l[0] == 9
+            return bad(400, "obsolete line folding")
+        colon := l.find(b":") else return bad(400, "header line without a colon")
+        nb := l[0..colon]
+        if not is_token(nb)
+            return bad(400, "malformed header name")
+        vbytes := l[colon + 1..]
+        for c in vbytes
+            if (c < 32 and c != 9) or c == 127
+                return bad(400, "control character in a header value")
+        name := nb.text().to_lower()
+        value := vbytes.text().trim()
+        headers.push(msg.Header(name: name, value: value))
+        if headers.len() > lim.max_headers
+            return bad(431, "too many header fields")
+    finish(method, target, version, headers)
+
+## The checks that need the whole head, and the request they give.
+fn finish(method str, target str, version str, headers List[msg.Header]) Head ! Bad
+    mut req := msg.Request(method: method, target: target, path: "/", query: "", version: version, headers: headers)
+    # The target: origin-form, absolute-form or `*` (RFC 9112 3.2).
+    mut host_from_target := ""
+    mut raw := target
+    if target == "*"
+        if method != "OPTIONS"
+            return bad(400, "`*` is only for OPTIONS")
+        raw = "/"
+    elif not target.starts_with("/")
+        if method == "CONNECT"
+            return bad(405, "CONNECT is not supported")
+        low := target.to_lower()
+        mut after := ""
+        if low.starts_with("http://")
+            after = target.slice(7, target.len())
+        elif low.starts_with("https://")
+            after = target.slice(8, target.len())
+        else
+            return bad(400, "malformed request target")
+        slash := after.find("/")
+        auth := if slash == none then after else after.slice(0, slash else 0)
+        host_from_target = auth
+        raw = if slash == none then "/" else after.slice(slash else 0, after.len())
+    q := raw.find("?")
+    raw_path := if q == none then raw else raw.slice(0, q else 0)
+    req.query = if q == none then "" else raw.slice((q else 0) + 1, raw.len())
+    if hash := raw_path.find("#")
+        return bad(400, "fragment in the request target")
+    req.path = normalize(raw_path)?
+    # Host (RFC 9112 3.2): exactly one in HTTP/1.1.
+    hosts := req.header_all("host")
+    if hosts.len() > 1
+        return bad(400, "more than one Host header")
+    if version == "HTTP/1.1" and hosts.len() == 0 and host_from_target == ""
+        return bad(400, "missing Host header")
+    host_text := if host_from_target != "" then host_from_target elif hosts.len() == 1 then hosts[0] else ""
+    req.host = host_name(host_text)?
+    # Framing (RFC 9112 6.1-6.3).
+    tes := req.header_all("transfer-encoding")
+    cls := req.header_all("content-length")
+    mut framing := Framing.NoBody
+    if tes.len() > 0
+        if cls.len() > 0
+            return bad(400, "Transfer-Encoding with Content-Length")
+        if version == "HTTP/1.0"
+            return bad(400, "Transfer-Encoding in HTTP/1.0")
+        codings := [c.trim().to_lower() for c in tes.join(",").split(",")]
+        if codings.last() != "chunked"
+            return bad(400, "Transfer-Encoding does not end with chunked")
+        for k in 0..codings.len() - 1
+            if codings[k] == "chunked"
+                return bad(400, "chunked applied twice")
+        if codings.len() > 1
+            return bad(501, "unsupported transfer coding {codings[0]}")
+        framing = Framing.Chunked
+    elif cls.len() > 0
+        mut n := -1
+        for v in cls
+            for part in v.split(",")
+                k := content_length(part.trim()) else return bad(400, "malformed Content-Length")
+                if n >= 0 and k != n
+                    return bad(400, "conflicting Content-Length values")
+                n = k
+        if n > 0
+            framing = Framing.Length(n)
+    # Expect (RFC 9110 10.1.1).
+    mut cont := false
+    if e := req.header("expect")
+        if e.to_lower() != "100-continue"
+            return bad(417, "unsupported expectation")
+        cont = version == "HTTP/1.1"
+    mut keep := req.has_token("connection", "keep-alive")
+    if version == "HTTP/1.1"
+        keep = not req.has_token("connection", "close")
+    Head(req: req, framing: framing, expect_continue: cont, keep_alive: keep)
+
+## A Content-Length value: digits only, at most 18 of them.
+fn content_length(s str) int?
+    if s.len() == 0 or s.len() > 18
+        return none
+    for c in s.chars()
+        if not c.is_digit()
+            return none
+    s.to_int()
+
+## The host name of a Host value: lower case, without the port, checked.
+## An empty value is allowed (HTTP/1.0 without Host).
+pub fn host_name(v str) str ! Bad
+    if v == ""
+        return ""
+    mut h := v.to_lower()
+    if h.starts_with("[")
+        close := h.find("]") else return bad(400, "malformed Host")
+        rest := h.slice(close + 1, h.len())
+        if rest != "" and not valid_port(rest)
+            return bad(400, "malformed Host port")
+        return h.slice(0, close + 1)
+    if colon := h.find(":")
+        if not valid_port(h.slice(colon, h.len()))
+            return bad(400, "malformed Host port")
+        h = h.slice(0, colon)
+    if h.ends_with(".")
+        h = h.slice(0, h.len() - 1)
+    for c in h.chars()
+        ok := c.is_alpha() or c.is_digit() or c == '-' or c == '.' or c == '_'
+        if not ok
+            return bad(400, "malformed Host")
+    h
+
+fn valid_port(s str) bool
+    if not s.starts_with(":") or s.len() < 2 or s.len() > 6
+        return false
+    for c in s.slice(1, s.len()).chars()
+        if not c.is_digit()
+            return false
+    true
+
+## The path a raw request path names: percent-decoded, with empty, `.` and
+## `..` segments resolved. A path that is not absolute, has a bad escape,
+## decodes to NUL or invalid UTF-8, or climbs above `/` is refused.
+pub fn normalize(raw str) str ! Bad
+    if not raw.starts_with("/")
+        return bad(400, "the path does not start with /")
+    decoded := percent_decode(raw) else return bad(400, "malformed percent-encoding in the path")
+    mut segs := List[str]()
+    parts := decoded.split("/")
+    for i in 1..parts.len()
+        p := parts[i]
+        if p == "" or p == "."
+            continue
+        if p == ".."
+            if segs.pop() == none
+                return bad(400, "the path climbs above the root")
+            continue
+        segs.push(p)
+    last := parts[parts.len() - 1]
+    trailing := segs.len() > 0 and (last == "" or last == "." or last == "..")
+    mut out := "/{segs.join("/")}"
+    if trailing
+        out = "{out}/"
+    out
+
+fn hexval(c u8) int
+    if c >= 48 and c <= 57
+        return c.to_int() - 48
+    if c >= 97 and c <= 102
+        return c.to_int() - 87
+    if c >= 65 and c <= 70
+        return c.to_int() - 55
+    -1
+
+## Decodes `%XX` escapes. None for a bad escape, `%00`, or a result that
+## is not UTF-8.
+pub fn percent_decode(s str) str?
+    b := s.to_bytes()
+    if b.find(b"%") == none
+        return s
+    mut out := List[u8]()
+    mut i := 0
+    while i < b.len()
+        c := b[i]
+        if c == 37
+            if i + 2 >= b.len()
+                return none
+            hi := hexval(b[i + 1])
+            lo := hexval(b[i + 2])
+            if hi < 0 or lo < 0
+                return none
+            v := hi * 16 + lo
+            if v == 0
+                return none
+            out.push(v.to_u8())
+            i += 3
+        else
+            out.push(c)
+            i += 1
+    bytes.from_list(out).to_str()

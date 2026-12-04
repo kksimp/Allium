@@ -1,0 +1,203 @@
+## The running form of a configuration: which ports to listen on, which
+## site answers which host on each, and each site's compiled routes. Built
+## once per load or reload; requests only read it.
+use config
+use msg
+
+## A whole configuration, ready to serve.
+pub struct Plan
+    pub ports List[Port] = []
+    pub sites List[Site] = []
+    pub global List[config.Setting] = []
+    pub upstreams List[config.Upstream] = []
+
+## One listening port and the hosts it answers.
+pub struct Port
+    pub port int
+    pub tls bool
+    ## Host to site index; `REDIRECT` sends the host to HTTPS.
+    pub exact Map[str, int] = {}
+    ## `.example.com` suffixes of `*.example.com` sites, longest first.
+    pub wild List[Wild] = []
+    ## The site for hosts no other site names, or -1.
+    pub any int = -1
+    ## The certificates of the TLS sites on this port.
+    pub certs List[Cert] = []
+
+pub struct Wild
+    pub suffix str
+    pub site int
+
+## A certificate source for a TLS site.
+pub struct Cert
+    ## The host names it is for (wildcards as `*.example.com`).
+    pub names List[str]
+    ## `files` (cert and key paths), `auto` (ACME) or `internal`.
+    pub mode str
+    pub cert str = ""
+    pub key str = ""
+
+## The site index that means "redirect this host to HTTPS".
+pub REDIRECT := -2
+
+## One site.
+pub struct Site
+    ## How the site is named in logs: its first address as written.
+    pub name str
+    pub root Node
+    pub hosts List[str] = []
+
+## Builds the plan for `c`. Fails with a message when the configuration asks
+## for something the server can't do yet, or two sites claim one port in
+## different ways.
+pub fn build_plan(c config.Config) Plan ! str
+    mut p := Plan(global: c.global, upstreams: c.upstreams)
+    for si in 0..c.sites.len()
+        s := c.sites[si]
+        root := compile_site(s)?
+        p.sites.push(Site(name: s.addresses[0].text, root: root, hosts: [a.host for a in s.addresses]))
+        tls_set := s.setting("tls")
+        for a in s.addresses
+            pi := p.port_index(a.port, a.https)?
+            if a.host == ""
+                if p.ports[pi].any >= 0
+                    return "two sites answer any host on port {a.port}"
+                p.ports[pi].any = si
+            elif a.host.starts_with("*.")
+                p.ports[pi].wild.push(Wild(suffix: a.host.slice(1, a.host.len()), site: si))
+            else
+                p.ports[pi].exact[a.host] = si
+            if a.https
+                p.ports[pi].add_cert(a.host, cert_of(tls_set))
+            if a.redirect_http
+                ri := p.port_index(80, false)?
+                if a.host != "" and not p.ports[ri].exact.contains(a.host)
+                    p.ports[ri].exact[a.host] = REDIRECT
+    # A plain site on port 80 wins over the redirect for its host.
+    for si in 0..c.sites.len()
+        for a in c.sites[si].addresses
+            if a.port == 80 and not a.https and a.host != ""
+                pi := p.port_index(80, false)?
+                p.ports[pi].exact[a.host] = si
+    for mut port in p.ports
+        port.wild = port.wild.sorted(by: |w| -w.suffix.len())
+    p
+
+## The index of the port entry for `port`, adding it the first time.
+fn Plan.port_index(mut self, port int, tls bool) int ! str
+    for i in 0..self.ports.len()
+        if self.ports[i].port == port
+            if self.ports[i].tls != tls
+                return "port {port} is used both with and without TLS"
+            return i
+    self.ports.push(Port(port: port, tls: tls))
+    self.ports.len() - 1
+
+## Records that `host` is served on this port with certificates from `c`.
+fn Port.add_cert(mut self, host str, c Cert)
+    for mut have in self.certs
+        if have.mode == c.mode and have.cert == c.cert and have.key == c.key
+            if not have.names.contains(host)
+                have.names.push(host)
+            return
+    mut nc := c
+    nc.names = [host]
+    self.certs.push(nc)
+
+## The certificate source a site's `tls` setting names.
+fn cert_of(t config.Setting?) Cert
+    s := t else return Cert(names: [], mode: "auto")
+    if s.has("cert")
+        return Cert(names: [], mode: "files", cert: s.text("cert", ""), key: s.text("key", ""))
+    if c := config.find(s.children, "cert")
+        k := config.find(s.children, "key")
+        return Cert(names: [], mode: "files", cert: c.text("path", ""), key: if k == none then "" else (k else c).text("path", ""))
+    if s.text("mode", "") == "internal"
+        return Cert(names: [], mode: "internal")
+    Cert(names: [], mode: "auto")
+
+## The site that answers `host` on this port: an exact name, then the
+## longest wildcard, then the site for any host; -1 when none does.
+pub fn Port.site_for(self, host str) int
+    if i := self.exact.get(host)
+        return i
+    for w in self.wild
+        if host.ends_with(w.suffix) and host.len() > w.suffix.len()
+            return w.site
+    self.any
+
+## The global setting named `name`.
+pub fn Plan.setting(self, name str) config.Setting?
+    config.find(self.global, name)
+
+@test fn hosts_pick_sites()
+    c := config.parse(
+        """
+        example.com, www.example.com
+            tls /c.pem /k.pem
+            respond 200
+        *.example.com
+            tls /w.pem /wk.pem
+            respond 201
+        :8080
+            respond 202
+        http://plain.test
+            respond 203
+        """,
+        "t.conf",
+    )?
+    p := build_plan(c)?
+    assert_eq(p.ports.len(), 3)
+    https := p.ports.find(|x| x.port == 443)?
+    assert(https.tls)
+    assert_eq(https.site_for("example.com"), 0)
+    assert_eq(https.site_for("api.example.com"), 1)
+    assert_eq(https.site_for("example.org"), -1)
+    assert_eq(https.certs.len(), 2)
+    assert_eq(https.certs[0].names, ["example.com", "www.example.com"])
+    plain := p.ports.find(|x| x.port == 80)?
+    assert_eq(plain.site_for("example.com"), REDIRECT)
+    assert_eq(plain.site_for("plain.test"), 3)
+    other := p.ports.find(|x| x.port == 8080)?
+    assert_eq(other.site_for("whatever"), 2)
+
+@test fn routes_follow_the_precedence_rules()
+    c := config.parse(
+        """
+        :8080
+            respond 200 "site"
+            /api/*
+                respond 200 "api"
+                /api/admin/*
+                    respond 200 "admin"
+            /api/login
+                respond 200 "login"
+            ~ ^/img/(.*)\\.png$
+                respond 200 "png"
+            when header X-Beta = 1
+                respond 200 "beta"
+        """,
+        "t.conf",
+    )?
+    p := build_plan(c)?
+    root := p.sites[0].root
+    assert_eq(body_for(root, "/"), "site")
+    assert_eq(body_for(root, "/api/x"), "api")
+    assert_eq(body_for(root, "/api/admin/x"), "admin")
+    assert_eq(body_for(root, "/api/login"), "login")
+    assert_eq(body_for(root, "/img/cat.png"), "png")
+    ch := root.choose(req_for("/img/cat.png"))
+    assert_eq(ch.captures, ["/img/cat.png", "cat"])
+    mut beta := req_for("/api/x")
+    beta.headers = [msg.Header(name: "x-beta", value: "1")]
+    assert_eq(text_of(root.choose(beta)), "beta")
+
+fn req_for(path str) msg.Request
+    msg.Request(method: "GET", target: path, path: path, query: "", version: "HTTP/1.1")
+
+fn body_for(root Node, path str) str
+    text_of(root.choose(req_for(path)))
+
+fn text_of(ch Chosen) str
+    s := config.find(ch.settings, "respond") else return "?"
+    s.text("body", "")

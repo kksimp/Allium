@@ -1,0 +1,142 @@
+use msg
+use route
+use std.test
+
+fn req(path str, headers List[msg.Header]) msg.Request
+    msg.Request(method: "GET", target: path, path: path, query: "", version: "HTTP/1.1", headers: headers, host: "a")
+
+fn h(name str, value str) msg.Header
+    msg.Header(name: name, value: value)
+
+fn site(dir str) !
+    fs.make_dir("{dir}/sub")?
+    fs.make_dir("{dir}/.git")?
+    fs.write_text("{dir}/index.html", "<h1>home</h1>")?
+    fs.write_text("{dir}/a.txt", "0123456789")?
+    fs.write_text("{dir}/a.txt.gz", "zipped")?
+    fs.write_text("{dir}/sub/index.html", "sub")?
+    fs.write_text("{dir}/.env", "secret")?
+    fs.write_text("{dir}/.git/config", "x")?
+    fs.write_text("{dir}/b.bak", "old")?
+
+fn opts(dir str) Options
+    Options(root: dir, hide: ["*.bak"])
+
+fn go(o Options, r msg.Request) msg.Reply
+    reply := serve(r, o, route.Vars(req: r))
+    _ := match reply.body
+        msg.Body.File(fd, p, off, n) =>
+            fs.fd_close(fd)
+            0
+        msg.Body.Ranges(fd, p, parts, tail) =>
+            fs.fd_close(fd)
+            0
+        msg.Body.Empty | msg.Body.Data | msg.Body.Stream => reply.status
+    reply
+
+@test @needs(fs) fn serves_files_and_indexes()
+    dir := test.temp_dir()
+    site(dir)?
+    o := opts(dir)
+    r := go(o, req("/a.txt", []))
+    assert_eq(r.status, 200)
+    assert_eq(r.length, 10)
+    assert_eq(r.header("content-type"), "text/plain; charset=utf-8")
+    assert_eq(go(o, req("/", [])).length, 13)
+    assert_eq(go(o, req("/sub/", [])).length, 3)
+    d := go(o, req("/sub", []))
+    assert_eq(d.status, 301)
+    assert_eq(d.header("location"), "/sub/")
+    assert_eq(go(o, req("/missing", [])).status, 404)
+
+@test @needs(fs) fn hidden_files_are_never_served()
+    dir := test.temp_dir()
+    site(dir)?
+    o := opts(dir)
+    assert_eq(go(o, req("/.env", [])).status, 404)
+    assert_eq(go(o, req("/.git/config", [])).status, 404)
+    assert_eq(go(o, req("/b.bak", [])).status, 404)
+
+@test @needs(fs) fn symlinks_may_not_leave_the_root()
+    dir := test.temp_dir()
+    site(dir)?
+    fs.make_dir("{dir}/root")?
+    fs.write_text("{dir}/root/in.txt", "in")?
+    fs.write_text("{dir}/outside.txt", "out")?
+    fs.symlink("../outside.txt", "{dir}/root/escape.txt")?
+    fs.symlink("in.txt", "{dir}/root/ok.txt")?
+    o := Options(root: "{dir}/root")
+    assert_eq(go(o, req("/escape.txt", [])).status, 404)
+    assert_eq(go(o, req("/ok.txt", [])).status, 200)
+
+@test @needs(fs) fn conditional_requests()
+    dir := test.temp_dir()
+    site(dir)?
+    o := opts(dir)
+    first := go(o, req("/a.txt", []))
+    etag := first.header("etag")?
+    lm := first.header("last-modified")?
+    assert_eq(go(o, req("/a.txt", [h("if-none-match", etag)])).status, 304)
+    assert_eq(go(o, req("/a.txt", [h("if-none-match", "W/{etag}")])).status, 304)
+    assert_eq(go(o, req("/a.txt", [h("if-modified-since", lm)])).status, 304)
+    assert_eq(go(o, req("/a.txt", [h("if-match", "\"nope\"")])).status, 412)
+    assert_eq(go(o, req("/a.txt", [h("if-match", etag)])).status, 200)
+
+@test @needs(fs) fn byte_ranges()
+    dir := test.temp_dir()
+    site(dir)?
+    o := opts(dir)
+    one := go(o, req("/a.txt", [h("range", "bytes=2-4")]))
+    assert_eq(one.status, 206)
+    assert_eq(one.length, 3)
+    assert_eq(one.header("content-range"), "bytes 2-4/10")
+    tail := go(o, req("/a.txt", [h("range", "bytes=-3")]))
+    assert_eq(tail.header("content-range"), "bytes 7-9/10")
+    bad := go(o, req("/a.txt", [h("range", "bytes=20-30")]))
+    assert_eq(bad.status, 416)
+    assert_eq(bad.header("content-range"), "bytes */10")
+    multi := go(o, req("/a.txt", [h("range", "bytes=0-1,5-6")]))
+    assert_eq(multi.status, 206)
+    assert((multi.header("content-type") else "").starts_with("multipart/byteranges"))
+    stale := go(o, req("/a.txt", [h("range", "bytes=0-1"), h("if-range", "\"old\"")]))
+    assert_eq(stale.status, 200)
+
+@test @needs(fs) fn precompressed_neighbours()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    o.precompressed = true
+    r := go(o, req("/a.txt", [h("accept-encoding", "gzip, br;q=0")]))
+    assert_eq(r.header("content-encoding"), "gzip")
+    assert_eq(r.length, 6)
+    plain := go(o, req("/a.txt", [h("accept-encoding", "gzip;q=0")]))
+    assert_eq(plain.header("content-encoding"), none)
+
+@test @needs(fs) fn try_files_fall_back()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    o.try = ["\{path}", "\{path}/", "/index.html"]
+    assert_eq(go(o, req("/a.txt", [])).length, 10)
+    assert_eq(go(o, req("/app/deep/link", [])).length, 13)
+    o.try = ["\{path}", "=418"]
+    assert_eq(go(o, req("/nope", [])).status, 418)
+
+@test fn range_headers_parse()
+    assert_eq(parse_ranges("bytes=0-0", 5), [(0, 0)])
+    assert_eq(parse_ranges("bytes=3-", 5), [(3, 4)])
+    assert_eq(parse_ranges("bytes=-10", 5), [(0, 4)])
+    assert_eq(parse_ranges("bytes=2-100", 5), [(2, 4)])
+    assert_eq(parse_ranges("bytes=5-6", 5)?.len(), 0)
+    assert_eq(parse_ranges("bytes=4-2", 5), none)
+    assert_eq(parse_ranges("items=0-1", 5), none)
+    assert_eq(parse_ranges("bytes=a-b", 5), none)
+
+@test fn globs_and_encodings()
+    assert(glob("*.bak", "x.bak"))
+    assert(glob("secret?", "secret1"))
+    assert(not glob("*.bak", "x.bak2"))
+    assert(accepts("gzip, deflate, br", "br"))
+    assert(not accepts("gzip;q=0", "gzip"))
+    assert(accepts("*", "zstd"))
+    assert_eq(esc("<a href='x'>&"), "&lt;a href=&#39;x&#39;&gt;&amp;")

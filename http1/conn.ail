@@ -1,0 +1,263 @@
+## Reading requests from a connection and writing replies to it, for
+## HTTP/1.0 and HTTP/1.1 (RFC 9112). Requests are read one at a time, so
+## pipelined requests are answered in order.
+use msg
+
+## A connection being read: the bytes received and not yet used.
+pub struct Reader
+    pub conn net.Conn
+    buf bytes = b""
+    ## How long to wait for a new request on an idle connection, and for the
+    ## rest of a head or body once it has started (milliseconds).
+    pub idle_ms int = 75000
+    pub read_ms int = 60000
+
+pub fn reader(conn net.Conn) Reader
+    Reader(conn: conn)
+
+## Reads more bytes. False when the client closed its side.
+fn Reader.more(mut self) bool ! Bad
+    got := self.conn.read_bytes(65536) else err
+        return bad(0, "read failed: {err}")
+    if got.len() == 0
+        return false
+    if self.buf.len() == 0
+        self.buf = got
+    else
+        self.buf = self.buf + got
+    true
+
+## The next request head, or none when the client closed the connection
+## between requests.
+pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad
+    mut started := self.buf.len() > 0
+    while true
+        skip := leading_blank(self.buf)
+        if skip > 0
+            self.buf = self.buf[skip..]
+        if end := head_end(self.buf)
+            h := parse_head(self.buf[0..end], lim)?
+            self.buf = self.buf[end..]
+            return h
+        if self.buf.len() > lim.max_head
+            if self.buf.find(b"\n") == none
+                return bad(414, "request line too long")
+            return bad(431, "request head too large")
+        self.conn.set_timeout(if started then self.read_ms else self.idle_ms)
+        if not self.more()?
+            if self.buf.len() == 0
+                return none
+            return bad(0, "the client closed the connection inside a request head")
+        started = true
+    none
+
+## Reads a body framed as `f`, refusing one over `max` bytes with 413.
+pub fn Reader.read_body(mut self, f Framing, max int) bytes ! Bad
+    self.conn.set_timeout(self.read_ms)
+    match f
+        Framing.NoBody => b""
+        Framing.Length(n) =>
+            if n > max
+                return bad(413, "request body over the limit")
+            while self.buf.len() < n
+                if not self.more()?
+                    return bad(0, "the client closed the connection inside a body")
+            body := self.buf[0..n]
+            self.buf = self.buf[n..]
+            body
+        Framing.Chunked => self.read_chunked(max)?
+
+## The next line of a chunked body (without its line end), at most `limit`
+## bytes long.
+fn Reader.line(mut self, limit int) bytes ! Bad
+    while true
+        if i := self.buf.find(b"\n")
+            mut end := i
+            if end > 0 and self.buf[end - 1] == 13
+                end -= 1
+            l := self.buf[0..end]
+            self.buf = self.buf[i + 1..]
+            if l.find(b"\r") != none
+                return bad(400, "bare CR in chunked framing")
+            return l
+        if self.buf.len() > limit
+            return bad(400, "chunked framing line too long")
+        if not self.more()?
+            return bad(0, "the client closed the connection inside a chunked body")
+    b""
+
+## A chunked body (RFC 9112 7.1): sizes in hex, extensions ignored,
+## trailers read and dropped.
+fn Reader.read_chunked(mut self, max int) bytes ! Bad
+    mut out := List[u8]()
+    while true
+        l := self.line(4096)?
+        mut hexpart := l
+        if semi := l.find(b";")
+            hexpart = l[0..semi]
+        size := chunk_size(hexpart) else return bad(400, "malformed chunk size")
+        if size == 0
+            break
+        if out.len() + size > max
+            return bad(413, "request body over the limit")
+        while self.buf.len() < size + 1
+            if not self.more()?
+                return bad(0, "the client closed the connection inside a chunk")
+        out.push_bytes(self.buf[0..size])
+        self.buf = self.buf[size..]
+        end := self.line(2)?
+        if end.len() != 0
+            return bad(400, "chunk data longer than its size")
+    # Trailer fields, up to the blank line.
+    mut total := 0
+    while true
+        t := self.line(8192)?
+        if t.len() == 0
+            break
+        total += t.len()
+        if total > 8192
+            return bad(431, "trailers too large")
+    bytes.from_list(out)
+
+## A chunk size: 1 to 15 hex digits, no sign or spaces.
+fn chunk_size(b bytes) int?
+    if b.len() == 0 or b.len() > 15
+        return none
+    mut n := 0
+    for c in b
+        v := hexval(c)
+        if v < 0
+            return none
+        n = n * 16 + v
+    n
+
+## Writes `100 Continue`, for a client that waits for it before its body.
+pub fn send_continue(conn net.Conn) ! Bad
+    conn.write_bytes(b"HTTP/1.1 100 Continue\r\n\r\n") else err
+        return bad(0, "write failed: {err}")
+
+## What the writer needs to know about the exchange besides the reply.
+pub struct Exchange
+    pub method str
+    pub version str
+    pub keep_alive bool
+    ## The `Date` value to send (one per second is enough).
+    pub date str
+    ## The `Server` value, or "" for none.
+    pub server str = "allium"
+
+## The status line and headers for `r`. `chunked` says the body is sent
+## chunked; otherwise `Content-Length` is `r.length` unless the reply has no
+## body on the wire.
+pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
+    mut s := List[u8]()
+    s.push_bytes("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\n".to_bytes())
+    if x.server != ""
+        s.push_bytes("server: {x.server}\r\n".to_bytes())
+    s.push_bytes("date: {x.date}\r\n".to_bytes())
+    for h in r.headers
+        if h.name == "content-length" or h.name == "transfer-encoding" or h.name == "connection"
+            continue
+        s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
+    no_body := r.status < 200 or r.status == 204 or r.status == 304
+    if chunked
+        s.push_bytes(b"transfer-encoding: chunked\r\n")
+    elif not no_body and r.length >= 0
+        s.push_bytes("content-length: {r.length}\r\n".to_bytes())
+    if not x.keep_alive
+        s.push_bytes(b"connection: close\r\n")
+    elif x.version == "HTTP/1.0"
+        s.push_bytes(b"connection: keep-alive\r\n")
+    s.push_bytes(b"\r\n")
+    bytes.from_list(s)
+
+fn wr(conn net.Conn, b bytes) ! Bad
+    conn.write_bytes(b) else err
+        return bad(0, "write failed: {err}")
+
+## Sends `r` and returns how many body bytes went out. A body whose length
+## is not known is sent chunked to an HTTP/1.1 client, or delimited by
+## closing the connection for HTTP/1.0 (`x.keep_alive` must then be false).
+## Every descriptor in the body is closed, whether it was sent or not.
+pub fn write_reply(conn net.Conn, r msg.Reply, x Exchange) int ! Bad
+    skip := msg.bodiless(x.method, r.status)
+    chunked := not skip and r.length < 0 and x.version == "HTTP/1.1"
+    head := head_bytes(r, x, chunked)
+    match r.body
+        msg.Body.Empty =>
+            wr(conn, head)?
+            0
+        msg.Body.Data(b) =>
+            if skip
+                wr(conn, head)?
+                return 0
+            if b.len() <= 65536
+                wr(conn, head + b)?
+            else
+                wr(conn, head)?
+                wr(conn, b)?
+            b.len()
+        msg.Body.File(fd, p, off, n) => write_file(conn, head, skip, fd, off, n)?
+        msg.Body.Ranges(fd, p, parts, tail) => write_ranges(conn, head, skip, fd, parts, tail)?
+        msg.Body.Stream(src) =>
+            wr(conn, head)?
+            if skip
+                f := src.done
+                f(false)
+                return 0
+            pump(conn, src, chunked)?
+
+fn write_file(conn net.Conn, head bytes, skip bool, fd int, off int, n int) int ! Bad
+    defer fs.fd_close(fd)
+    wr(conn, head)?
+    if skip
+        return 0
+    send_range(conn, fd, off, n)?
+    n
+
+fn write_ranges(conn net.Conn, head bytes, skip bool, fd int, parts List[msg.Part], tail str) int ! Bad
+    defer fs.fd_close(fd)
+    wr(conn, head)?
+    if skip
+        return 0
+    mut sent := 0
+    for part in parts
+        wr(conn, part.head.to_bytes())?
+        send_range(conn, fd, part.offset, part.length)?
+        sent += part.head.byte_len() + part.length
+    wr(conn, tail.to_bytes())?
+    sent + tail.byte_len()
+
+## Sends `n` bytes of `fd` from `off`, with `sendfile` where the platform
+## has it.
+fn send_range(conn net.Conn, fd int, off int, n int) ! Bad
+    mut at := off
+    mut left := n
+    while left > 0
+        k := conn.send_file(fd, at, left) else err
+            return bad(0, "send failed: {err}")
+        if k <= 0
+            return bad(0, "the file ended early")
+        at += k
+        left -= k
+
+## Copies a streamed body to the client as it arrives.
+fn pump(conn net.Conn, src msg.Source, chunked bool) int ! Bad
+    next := src.next
+    done := src.done
+    mut sent := 0
+    while true
+        piece := next() else err
+            done(false)
+            return bad(0, "the backend failed mid-body: {err}")
+        if piece.len() == 0
+            break
+        sent += piece.len()
+        out := if chunked then "{piece.len().to_hex()}\r\n".to_bytes() + piece + b"\r\n" else piece
+        conn.write_bytes(out) else err
+            done(false)
+            return bad(0, "write failed: {err}")
+    done(true)
+    if chunked
+        wr(conn, b"0\r\n\r\n")?
+    sent

@@ -1,0 +1,116 @@
+use msg
+
+fn head_of(text str) Head ! Bad
+    b := text.to_bytes()
+    end := head_end(b) else return Bad(status: 0, message: "incomplete")
+    parse_head(b[0..end], Limits())
+
+fn status_of(text str) int
+    h := head_of(text) else err
+        return err.status
+    200
+
+@test fn reads_a_simple_request()
+    h := head_of("GET /a/b?x=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nAccept: */*\r\n\r\n")?
+    assert_eq(h.req.method, "GET")
+    assert_eq(h.req.path, "/a/b")
+    assert_eq(h.req.query, "x=1")
+    assert_eq(h.req.host, "example.com")
+    assert_eq(h.req.header("accept"), "*/*")
+    assert(h.keep_alive)
+    assert_eq(h.framing, Framing.NoBody)
+
+@test fn bare_lf_lines_are_accepted()
+    h := head_of("GET / HTTP/1.1\nHost: a\n\n")?
+    assert_eq(h.req.host, "a")
+
+@test fn head_end_needs_the_blank_line()
+    assert_eq(head_end("GET / HTTP/1.1\r\nHost: a\r\n".to_bytes()), none)
+    assert_eq(head_end("GET / HTTP/1.1\r\n\r\nxyz".to_bytes()), 18)
+    assert_eq(leading_blank("\r\n\nGET".to_bytes()), 3)
+
+@test fn smuggling_shapes_are_refused()
+    # Content-Length with Transfer-Encoding (RFC 9112 6.1).
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+    # Two different lengths.
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), 400)
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 6\r\n\r\n"), 400)
+    # Signs, spaces and hex in a length.
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n"), 400)
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\n"), 400)
+    # chunked not last, or twice, or obfuscated.
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"), 400)
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n"), 400)
+    # Whitespace before the colon, folding, bare CR.
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n  2\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\rX: 1\r\n\r\n"), 400)
+    # TE in HTTP/1.0.
+    assert_eq(status_of("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+
+@test fn equal_lengths_are_one_length()
+    h := head_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")?
+    assert_eq(h.framing, Framing.Length(5))
+    c := head_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n")?
+    assert_eq(c.framing, Framing.Chunked)
+
+@test fn host_rules()
+    assert_eq(status_of("GET / HTTP/1.1\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a b\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a:80x\r\n\r\n"), 400)
+    h := head_of("GET / HTTP/1.0\r\n\r\n")?
+    assert_eq(h.req.host, "")
+    assert(not h.keep_alive)
+    v6 := head_of("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")?
+    assert_eq(v6.req.host, "[::1]")
+    abs := head_of("GET http://Other.Example/p?q HTTP/1.1\r\nHost: a\r\n\r\n")?
+    assert_eq(abs.req.host, "other.example")
+    assert_eq(abs.req.path, "/p")
+    assert_eq(abs.req.query, "q")
+
+@test fn versions_and_lines()
+    assert_eq(status_of("GET / HTTP/2.0\r\nHost: a\r\n\r\n"), 505)
+    assert_eq(status_of("GET / HTTX/1.1\r\nHost: a\r\n\r\n"), 400)
+    assert_eq(status_of("GET  / HTTP/1.1\r\nHost: a\r\n\r\n"), 400)
+    assert_eq(status_of("G@T / HTTP/1.1\r\nHost: a\r\n\r\n"), 400)
+    assert_eq(status_of("GET /\u{1} HTTP/1.1\r\nHost: a\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nX-A: a\u{1}b\r\n\r\n"), 400)
+    assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nExpect: magic\r\n\r\n"), 417)
+    h := head_of("PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")?
+    assert(h.expect_continue)
+    assert_eq(status_of("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n"), 200)
+    assert_eq(status_of("GET * HTTP/1.1\r\nHost: a\r\n\r\n"), 400)
+
+@test fn paths_are_normalized()
+    assert_eq(normalize("/a/./b/../c")?, "/a/c")
+    assert_eq(normalize("//a///b/")?, "/a/b/")
+    assert_eq(normalize("/a%20b")?, "/a b")
+    assert_eq(normalize("/a/..")?, "/")
+    assert_eq(normalize("/a/b/..")?, "/a/")
+    assert_eq(norm_status("/%2e%2e/etc/passwd"), 400)
+    assert_eq(norm_status("/a%00b"), 400)
+    assert_eq(norm_status("/a%zz"), 400)
+    assert_eq(norm_status("/.."), 400)
+
+@test fn limits_are_enforced()
+    long := "GET /{"a".repeat(9000)} HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert_eq(status_of(long), 414)
+    mut many := "GET / HTTP/1.1\r\nHost: a\r\n"
+    for i in 0..120
+        many = "{many}X-{i}: v\r\n"
+    assert_eq(status_of("{many}\r\n"), 431)
+
+@test fn connection_tokens()
+    h := head_of("GET / HTTP/1.1\r\nHost: a\r\nConnection: Close\r\n\r\n")?
+    assert(not h.keep_alive)
+    k := head_of("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")?
+    assert(k.keep_alive)
+
+fn norm_status(p str) int
+    _ := normalize(p) else err
+        return err.status
+    200
+
+

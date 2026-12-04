@@ -1,0 +1,204 @@
+## Choosing the route for a request (docs/config.md, "Which route wins"),
+## and the settings that apply to it.
+##
+## Routes are compiled once per configuration into `Node`s whose settings
+## are already merged with their parents', so a request only walks down the
+## tree and never merges anything.
+use config
+use msg
+
+## The handler settings: a node has at most one, and a child that sets one
+## replaces its parent's.
+pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "respond", "mcp"}
+
+## A compiled route (or a site's top level).
+pub struct Node
+    ## The settings in force here: the parent's, replaced by name with this
+    ## route's own.
+    pub settings List[config.Setting] = []
+    ## The matchers, as written (for logs and `allium explain`).
+    pub label str = ""
+    pub children List[Node] = []
+    ## Child indexes by kind, in the order they are tried.
+    whens List[int] = []
+    exact Map[str, int] = {}
+    prefixes List[Pre] = []
+    patterns List[Pat] = []
+    ## The conditions of each child that is a `when` route (empty for others).
+    conds List[List[config.Cond]] = []
+
+struct Pre
+    path str
+    child int
+
+struct Pat
+    re regex.Regex
+    child int
+    len int
+
+## The route chosen for a request: its settings, and the groups its
+## pattern captured (for `{1}` to `{9}`).
+pub struct Chosen
+    pub settings List[config.Setting]
+    pub captures List[str] = []
+    pub label str = ""
+
+## Compiles a site's settings and routes.
+pub fn compile_site(site config.Site) Node ! str
+    compile(site.settings, site.routes, List[config.Setting](), "")
+
+fn compile(own List[config.Setting], routes List[config.Route], parent List[config.Setting], label str) Node ! str
+    merged := merge(parent, own)
+    mut n := Node(settings: merged, label: label)
+    mut whens := List[(int, int)]()
+    mut pats := List[Pat]()
+    for r in routes
+        child := compile(r.settings, r.routes, merged, [m.text() for m in r.matchers].join(", "))?
+        idx := n.children.len()
+        n.children.push(child)
+        n.conds.push(List[config.Cond]())
+        for m in r.matchers
+            match m
+                config.Matcher.Exact(p) => n.exact[p] = idx
+                config.Matcher.Prefix(p) => n.prefixes.push(Pre(path: p, child: idx))
+                config.Matcher.Pattern(re, ic) =>
+                    text := if ic then "(?i){re}" else re
+                    compiled := regex.compile(text) else err
+                        return "{r.at.file}:{r.at.line}:{r.at.col}: bad pattern {re}: {err}"
+                    pats.push(Pat(re: compiled, child: idx, len: re.len()))
+                config.Matcher.When(cs) =>
+                    n.conds[idx] = cs
+                    whens.push((cs.len(), idx))
+    n.whens = [w.1 for w in whens.sorted(by: |w| (-w.0, w.1))]
+    n.prefixes = n.prefixes.sorted(by: |p| -p.path.len())
+    n.patterns = pats.sorted(by: |p| -p.len)
+    n
+
+## `own` laid over `parent`: a name set in `own` replaces every setting of
+## that name in `parent`, and a handler in `own` removes the parent's.
+pub fn merge(parent List[config.Setting], own List[config.Setting]) List[config.Setting]
+    names := {s.name for s in own}
+    own_handler := own.any(|s| is_handler(s))
+    mut out := List[config.Setting]()
+    for s in parent
+        if names.contains(s.name)
+            continue
+        if own_handler and is_handler(s)
+            continue
+        out.push(s)
+    out.extend(own)
+    out
+
+## Whether a setting produces the response itself.
+pub fn is_handler(s config.Setting) bool
+    HANDLER_NAMES.contains(s.name) or (s.name == "redirect" and not s.has("from"))
+
+## The route for `req` under `n`, walking down as long as a child matches.
+pub fn Node.choose(self, req msg.Request) Chosen
+    mut caps := List[str]()
+    mut node := self
+    while true
+        i, got := node.pick(req)
+        if i < 0
+            break
+        if got.len() > 0
+            caps = got
+        node = node.children[i]
+    Chosen(settings: node.settings, captures: caps, label: node.label)
+
+## The child of this node that matches `req`, with any captures; -1 when
+## none does.
+fn Node.pick(self, req msg.Request) (int, List[str])
+    for i in self.whens
+        if all_hold(self.conds[i], req)
+            return (i, List[str]())
+    if i := self.exact.get(req.path)
+        return (i, List[str]())
+    for p in self.prefixes
+        if req.path.starts_with(p.path)
+            return (p.child, List[str]())
+    for p in self.patterns
+        if c := regex.captures(p.re, req.path)
+            return (p.child, [g else "" for g in c.groups])
+    (-1, List[str]())
+
+## Whether every condition of a `when` route holds for `req`.
+pub fn all_hold(conds List[config.Cond], req msg.Request) bool
+    conds.all(|c| holds(c, req))
+
+## Whether one condition holds (docs/config.md, "`when` conditions").
+pub fn holds(c config.Cond, req msg.Request) bool
+    match c.field
+        "header" =>
+            vs := req.header_all(c.name.to_lower())
+            if c.values.len() == 0
+                return vs.len() > 0
+            vs.any(|v| c.values.contains(v))
+        "query" =>
+            v := query_value(req.query, c.name) else return false
+            c.values.len() == 0 or c.values.contains(v)
+        "cookie" =>
+            v := cookie_value(req, c.name) else return false
+            c.values.len() == 0 or c.values.contains(v)
+        "method" => c.values.contains(req.method)
+        "host" => c.values.any(|h| h.to_lower() == req.host)
+        "protocol" => c.values.any(|p| protocol_is(req, p))
+        "ip" =>
+            ip := parse_ip(req.remote_ip()) else return false
+            c.values.any(|v| cidr_has(v, ip))
+        _ => false
+
+fn cidr_has(text str, ip List[u8]) bool
+    r := parse_cidr(text) else return false
+    r.contains(ip)
+
+fn protocol_is(req msg.Request, p str) bool
+    match p
+        "http" => not req.tls
+        "https" => req.tls
+        "h1" => req.version.starts_with("HTTP/1")
+        "h2" => req.version == "HTTP/2"
+        "h3" => req.version == "HTTP/3"
+        _ => false
+
+## The decoded value of query parameter `name`, if present.
+pub fn query_value(query str, name str) str?
+    if query == ""
+        return none
+    for pair in query.split("&")
+        kv := pair.split("=", 2)
+        k := form_decode(kv[0])
+        if k == name
+            return if kv.len() == 2 then form_decode(kv[1]) else ""
+    none
+
+## `+` as space and `%XX` escapes; text that doesn't decode stays as it is.
+fn form_decode(s str) str
+    t := s.replace("+", " ")
+    pct_decode(t) else t
+
+fn pct_decode(s str) str?
+    b := s.to_bytes()
+    if b.find(b"%") == none
+        return s
+    mut out := List[u8]()
+    mut i := 0
+    while i < b.len()
+        if b[i] == 37 and i + 2 < b.len()
+            hi := b[i + 1..i + 2].to_str()?.to_lower().chars()[0].to_digit(16)?
+            lo := b[i + 2..i + 3].to_str()?.to_lower().chars()[0].to_digit(16)?
+            out.push((hi * 16 + lo).to_u8())
+            i += 3
+        else
+            out.push(b[i])
+            i += 1
+    bytes.from_list(out).to_str()
+
+## The value of cookie `name` in the request's `Cookie` headers.
+pub fn cookie_value(req msg.Request, name str) str?
+    for h in req.header_all("cookie")
+        for part in h.split(";")
+            kv := part.trim().split("=", 2)
+            if kv.len() == 2 and kv[0] == name
+                return kv[1]
+    none

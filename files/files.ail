@@ -1,0 +1,396 @@
+## Static files (spec 3.2): root mapping, index files, try-files fallbacks,
+## validators and conditional requests, byte ranges, precompressed
+## neighbours and directory listings, with safe defaults: no path outside
+## the root, no symbolic link that leads out of it, and no hidden file.
+##
+## Bodies are sent from open descriptors, so the writer can use `sendfile`.
+use msg
+use route
+
+## How a `files` handler serves.
+pub struct Options
+    pub root str
+    pub index List[str] = ["index.html"]
+    pub browse bool = false
+    ## Extra name patterns never served (`*` and `?` wildcards), besides
+    ## hidden files.
+    pub hide List[str] = []
+    pub precompressed bool = false
+    pub etag bool = true
+    ## Try-files entries, with placeholders (`{path}`, `=404`).
+    pub try List[str] = []
+    ## Response headers to add (such as Cache-Control from `expires`).
+    pub extra List[msg.Header] = []
+
+## A file found for a request.
+struct Found
+    path str
+    size int
+    mtime int
+
+## The most ranges one request may ask for; more is answered with the
+## whole file, as a client asking for that many gains nothing from ranges.
+MAX_RANGES := 64
+
+## Answers `req` from `o.root`.
+pub fn serve(req msg.Request, o Options, v route.Vars) msg.Reply
+    if req.method != "GET" and req.method != "HEAD"
+        mut r := msg.error_page(405)
+        r.set("allow", "GET, HEAD")
+        return r
+    if o.try.len() > 0
+        return serve_try(req, o, v)
+    serve_path(req, o, req.path, true)
+
+## Try-files: the first entry that names an existing file wins; `=CODE`
+## ends the list with that status.
+fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
+    for t in o.try
+        if code := t.strip_prefix("=")
+            n := code.to_int() else 404
+            return msg.error_page(n)
+        want := route.expand(t, v)
+        p := clean(want) else continue
+        if p.ends_with("/")
+            if found_index(o, p) != none
+                return serve_path(req, o, p, false)
+            continue
+        if f := lookup(o, p)
+            return serve_path(req, o, p, false)
+    msg.error_page(404)
+
+## Normalizes a path built from a try entry: absolute, no `..` above root.
+fn clean(p str) str?
+    if not p.starts_with("/")
+        return none
+    mut segs := List[str]()
+    parts := p.split("/")
+    for i in 1..parts.len()
+        s := parts[i]
+        if s == "" or s == "."
+            continue
+        if s == ".."
+            if segs.pop() == none
+                return none
+            continue
+        segs.push(s)
+    trail := p.ends_with("/") and segs.len() > 0
+    out := "/{segs.join("/")}"
+    if trail
+        return "{out}/"
+    out
+
+## The file system path for a request path, or none when the path may not
+## be served: a hidden or hidden-pattern segment, a backslash or drive
+## letter, or a symbolic link that leads outside the root.
+fn fs_path(o Options, p str) str?
+    segs := p.split("/").filter(|s| s != "")
+    for s in segs
+        if s.starts_with(".") and s != ".well-known"
+            return none
+        if s.contains("\\") or s.contains(":")
+            return none
+        for pat in o.hide
+            if glob(pat, s)
+                return none
+    root := strip_slash(o.root)
+    mut at := root
+    for s in segs
+        at = "{at}/{s}"
+        if target := fs.read_link(at)
+            if not inside(root, at, target)
+                return none
+        else err
+            _ := err
+    if segs.len() == 0
+        return root
+    at
+
+fn strip_slash(x str) str
+    mut s := x
+    while s.len() > 1 and s.ends_with("/")
+        s = s.slice(0, s.len() - 1)
+    s
+
+## Whether a symbolic link at `link` holding `target` resolves inside
+## `root`. Only the text is compared, so a link to another link that leaves
+## the root is caught when that one is checked.
+fn inside(root str, link str, target str) bool
+    dir := link.slice(0, link.rfind("/") else 0)
+    full := if target.starts_with("/") then target else "{dir}/{target}"
+    c := clean(full) else return false
+    c == root or c.starts_with("{root}/")
+
+## A file (not a directory) at request path `p`.
+fn lookup(o Options, p str) Found?
+    full := fs_path(o, p)?
+    m := fs.metadata(full) else return none
+    if m.is_dir
+        return none
+    Found(path: full, size: m.size, mtime: m.modified_ms)
+
+## The index file of directory `p` (which ends in `/`).
+fn found_index(o Options, p str) Found?
+    for name in o.index
+        if f := lookup(o, "{p}{name}")
+            return f
+    none
+
+## Serves request path `p`. `redirect_dirs` sends `/dir` to `/dir/`.
+fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
+    full := fs_path(o, p) else return msg.error_page(404)
+    m := fs.metadata(full) else err
+        return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)
+    if m.is_dir
+        if not p.ends_with("/")
+            if redirect_dirs
+                q := if req.query == "" then "" else "?{req.query}"
+                return msg.redirect(301, "{p}/{q}")
+            return msg.error_page(404)
+        if f := found_index(o, p)
+            return send(req, o, f)
+        if o.browse
+            return listing(req, full, p)
+        return msg.error_page(403)
+    if p.ends_with("/")
+        return msg.error_page(404)
+    send(req, o, Found(path: full, size: m.size, mtime: m.modified_ms))
+
+## The reply for one file: validators, conditional requests, ranges and the
+## precompressed neighbour.
+fn send(req msg.Request, o Options, f0 Found) msg.Reply
+    ctype := type_of(f0.path)
+    mut f := f0
+    mut encoding := ""
+    if o.precompressed
+        if pick := neighbour(req, f0)
+            encoding = pick.0
+            f = pick.1
+    etag := "\"{f.mtime.to_hex()}-{f.size.to_hex()}{encoding}\""
+    lm := msg.http_date(f.mtime)
+    mut headers := List[msg.Header]()
+    headers.push(msg.Header(name: "content-type", value: ctype))
+    headers.push(msg.Header(name: "last-modified", value: lm))
+    if o.etag
+        headers.push(msg.Header(name: "etag", value: etag))
+    headers.push(msg.Header(name: "accept-ranges", value: "bytes"))
+    if o.precompressed
+        headers.push(msg.Header(name: "vary", value: "Accept-Encoding"))
+    if encoding != ""
+        headers.push(msg.Header(name: "content-encoding", value: encoding))
+    headers.extend(o.extra)
+    # Preconditions (RFC 9110 13.2.2), in order.
+    if im := req.header("if-match")
+        if not etag_matches(im, etag, true)
+            return msg.Reply(status: 412, headers: headers)
+    elif ius := req.header("if-unmodified-since")
+        if t := msg.parse_http_date(ius)
+            if f.mtime / 1000 * 1000 > t
+                return msg.Reply(status: 412, headers: headers)
+    if inm := req.header("if-none-match")
+        if etag_matches(inm, etag, false)
+            return msg.Reply(status: 304, headers: headers)
+    elif ims := req.header("if-modified-since")
+        if t := msg.parse_http_date(ims)
+            if f.mtime / 1000 * 1000 <= t
+                return msg.Reply(status: 304, headers: headers)
+    fd := fs.fd_open(f.path, 0) else err
+        return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)
+    # Ranges (RFC 9110 14), only when If-Range (if any) still holds.
+    if rh := req.header("range")
+        range_ok := if_range_holds(req, etag, f.mtime)
+        if range_ok and req.method == "GET"
+            if rs := parse_ranges(rh, f.size)
+                if rs.len() == 0
+                    fs.fd_close(fd)
+                    mut r := msg.error_page(416)
+                    r.set("content-range", "bytes */{f.size}")
+                    return r
+                if rs.len() == 1
+                    a, b := rs[0]
+                    mut hs := headers
+                    hs.push(msg.Header(name: "content-range", value: "bytes {a}-{b}/{f.size}"))
+                    return msg.Reply(status: 206, headers: hs, body: msg.Body.File(fd: fd, path: f.path, offset: a, length: b - a + 1), length: b - a + 1, handler: "files")
+                return multipart(headers, fd, f, rs, ctype)
+    msg.Reply(status: 200, headers: headers, body: msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size), length: f.size, handler: "files")
+
+## A `multipart/byteranges` reply for several ranges.
+fn multipart(headers0 List[msg.Header], fd int, f Found, rs List[(int, int)], ctype str) msg.Reply
+    boundary := "allium{f.mtime.to_hex()}{f.size.to_hex()}"
+    mut headers := headers0.filter(|h| h.name != "content-type")
+    headers.push(msg.Header(name: "content-type", value: "multipart/byteranges; boundary={boundary}"))
+    mut parts := List[msg.Part]()
+    mut total := 0
+    for r in rs
+        a, b := r
+        head := "\r\n--{boundary}\r\ncontent-type: {ctype}\r\ncontent-range: bytes {a}-{b}/{f.size}\r\n\r\n"
+        parts.push(msg.Part(head: head, offset: a, length: b - a + 1))
+        total += head.byte_len() + b - a + 1
+    tail := "\r\n--{boundary}--\r\n"
+    total += tail.byte_len()
+    msg.Reply(status: 206, headers: headers, body: msg.Body.Ranges(fd, f.path, parts, tail), length: total, handler: "files")
+
+## Whether an `If-Range` header (if present) still matches the file.
+fn if_range_holds(req msg.Request, etag str, mtime int) bool
+    ir := req.header("if-range") else return true
+    if ir.starts_with("\"")
+        return ir == etag
+    t := msg.parse_http_date(ir) else return false
+    mtime / 1000 * 1000 == t
+
+## Whether an `If-Match` or `If-None-Match` list holds `etag`. `strong`
+## comparison refuses weak tags (RFC 9110 8.8.3.2).
+fn etag_matches(list str, etag str, strong bool) bool
+    if list.trim() == "*"
+        return true
+    for part in list.split(",")
+        mut t := part.trim()
+        if t.starts_with("W/")
+            if strong
+                continue
+            t = t.slice(2, t.len())
+        if t == etag
+            return true
+    false
+
+## The ranges of a `Range` header for a file of `size` bytes, each as the
+## first and last byte. None means "ignore the header and send it all" (a
+## syntax error, another unit, or too many ranges); an empty list means none
+## can be satisfied (416).
+pub fn parse_ranges(h str, size int) List[(int, int)]?
+    spec := h.trim().strip_prefix("bytes=")?
+    items := spec.split(",")
+    if items.len() > MAX_RANGES
+        return none
+    mut out := List[(int, int)]()
+    for item in items
+        it := item.trim()
+        dash := it.find("-")?
+        first := it.slice(0, dash).trim()
+        last := it.slice(dash + 1, it.len()).trim()
+        if first == ""
+            n := digits(last)?
+            if n == 0
+                continue
+            a := if n >= size then 0 else size - n
+            if size > 0
+                out.push((a, size - 1))
+            continue
+        a := digits(first)?
+        mut b := size - 1
+        if last != ""
+            b = digits(last)?
+            if b < a
+                return none
+            if b >= size
+                b = size - 1
+        if a < size
+            out.push((a, b))
+    out
+
+fn digits(s str) int?
+    if s == "" or s.len() > 18
+        return none
+    for c in s.chars()
+        if not c.is_digit()
+            return none
+    s.to_int()
+
+## The precompressed file to send instead of `f`, if the client accepts its
+## encoding and it exists: `.br`, then `.zst`, then `.gz`.
+fn neighbour(req msg.Request, f Found) (str, Found)?
+    ae := req.header("accept-encoding") else return none
+    for enc in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
+        if accepts(ae, enc.0)
+            p := "{f.path}{enc.1}"
+            if m := fs.metadata(p)
+                if not m.is_dir
+                    return (enc.0, Found(path: p, size: m.size, mtime: f.mtime))
+            else err
+                _ := err
+    none
+
+## Whether an `Accept-Encoding` value accepts `coding` (a `q=0` refuses it).
+pub fn accepts(ae str, coding str) bool
+    for part in ae.split(",")
+        bits := part.split(";")
+        name := bits[0].trim().to_lower()
+        if name == coding or name == "*"
+            for b in bits[1..]
+                kv := b.trim().split("=")
+                if kv.len() == 2 and kv[0].trim() == "q"
+                    q := kv[1].trim()
+                    if q == "0" or q == "0.0" or q == "0.00" or q == "0.000"
+                        return false
+            return true
+    false
+
+## A directory listing, as HTML, or as JSON when the client asks for it.
+fn listing(req msg.Request, dir str, p str) msg.Reply
+    names := fs.list_dir(dir) else return msg.error_page(403)
+    shown := names.filter(|n| not n.starts_with("."))
+    want_json := (req.header("accept") else "").contains("application/json")
+    if want_json
+        mut items := List[Json]()
+        for n in shown
+            m := fs.metadata("{dir}/{n}") else continue
+            mut o := Json.Obj([])
+            o.set("name", Json.Str(n))
+            o.set("dir", Json.Bool(m.is_dir))
+            o.set("size", Json.Num(m.size.to_float()))
+            o.set("modified", Json.Str(msg.http_date(m.modified_ms)))
+            items.push(o)
+        return msg.data(200, "application/json", Json.Arr(items).to_text().to_bytes())
+    mut rows := List[str]()
+    if p != "/"
+        rows.push("<li><a href=\"../\">../</a></li>")
+    for n in shown
+        m := fs.metadata("{dir}/{n}") else continue
+        slash := if m.is_dir then "/" else ""
+        rows.push("<li><a href=\"{href(n)}{slash}\">{esc(n)}{slash}</a></li>")
+    t := esc(p)
+    page := "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Index of {t}</title></head>\n<body><h1>Index of {t}</h1>\n<ul>\n{rows.join("\n")}\n</ul></body></html>\n"
+    msg.data(200, "text/html; charset=utf-8", page.to_bytes())
+
+## Text made safe for HTML.
+pub fn esc(s str) str
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+## A file name made safe for a relative link: percent-encoded.
+fn href(name str) str
+    mut out := List[str]()
+    for b in name.to_bytes()
+        c := b.to_int()
+        safe := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126
+        if safe
+            out.push(char.from_code(c).to_str())
+        else
+            out.push("%{c.to_hex().to_upper().pad_left(2, '0')}")
+    out.join("")
+
+## Whether `name` matches a pattern with `*` (any run) and `?` (one
+## character).
+pub fn glob(pat str, name str) bool
+    p := pat.chars()
+    n := name.chars()
+    mut pi := 0
+    mut ni := 0
+    mut star := -1
+    mut mark := 0
+    while ni < n.len()
+        if pi < p.len() and (p[pi] == '?' or p[pi] == n[ni])
+            pi += 1
+            ni += 1
+        elif pi < p.len() and p[pi] == '*'
+            star = pi
+            mark = ni
+            pi += 1
+        elif star >= 0
+            pi = star + 1
+            mark += 1
+            ni = mark
+        else
+            return false
+    while pi < p.len() and p[pi] == '*'
+        pi += 1
+    pi == p.len()
