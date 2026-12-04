@@ -9,11 +9,31 @@ worse.
 
 ## Latest results
 
-No baseline has been published yet. The first baseline of the compared tools
-will be measured on the designer's machines and committed under
-[`bench/results/`](../bench/results/); this section will then link it. Allium
-joins each row as the milestone that builds its feature lands: static files in
-M2, TLS and HTTP/2 in M3, proxying in M4, caching and compression in M5.
+The first baseline of the compared tools, measured 2026-12-04 on Evas-PC (Ryzen
+9 5900X, Windows 11, WSL2 Ubuntu 24.04): server on cores 0-3, origin on 4-7,
+load on 8-23, 5 runs of 30 s after a 5 s warm-up, no errors. Medians, best
+first. Allium joins each row as the milestone that builds its feature lands:
+static files in M2, TLS and HTTP/2 in M3, proxying in M4, caching and
+compression in M5.
+
+| Row | Workload | Results |
+|---|---|---|
+| 1 | 1 KB static file | H2O 84,902 · nginx 73,921 · OpenLiteSpeed 69,839 · Caddy 26,919 req/s |
+| 2 | 100 MB static file | OpenLiteSpeed 23,808 · nginx 19,046 · H2O 11,151 MB/s |
+| 3 | Reverse proxy | HAProxy 45,879 · nginx 32,014 · Envoy 17,041 · Traefik 15,139 · Caddy 10,578 req/s |
+| 4 | New TLS 1.3 connections | H2O 7,242 · nginx 4,769 · HAProxy 3,712 handshakes/s |
+| 5 | HTTP/2 over TLS | H2O 608,807 · nginx 260,501 · HAProxy 225,763 · Envoy 168,853 req/s |
+| 9 | Proxy cache hit | nginx 86,238 · Varnish 58,683 req/s |
+| 10 | On-the-fly gzip | Caddy 3,505 · nginx 1,500 · H2O 1,402 req/s |
+| 11 | Least-connections balancing | HAProxy 53,043 · nginx 49,144 · Envoy 29,899 req/s |
+
+These numbers show which tool Allium must beat on each row, but they are too
+noisy to decide a close result: the spread between runs was 10 to 28% on most
+rows, and up to 55%. WSL2 adds kernel time and jitter, and this run predates
+the harness recording core use, so a load-capped row could not be detected.
+Before the gate run the noise must come down, by more runs, a quiet host
+with a fixed power plan, or native Linux instead of WSL2 (an open question for
+the designer, since spec 7.3 names Evas-PC under WSL2).
 
 ## Running the benchmarks
 
@@ -45,8 +65,11 @@ lists; for the gate run on a 24-thread machine:
 SERVER_CPUS=0-3 UPSTREAM_CPUS=4-7 LOAD_CPUS=8-23 bench/run.sh --label gate
 ```
 
-A row whose load generator saturates its cores is invalid and must be re-run
-with more load cores. Small hosts (4 cores) are fine for checking the harness
+Each run records how busy the server cores and the load cores were (from
+`/proc/stat`). A tool whose load cores averaged 90% or more in any run is
+marked *load-capped* in the summary and cannot lead its row: the load
+generator, not the server, may have set its number. Re-run that row with more
+load cores. Small hosts (4 cores) are fine for checking the harness
 but not for numbers: the TLS rows in particular are limited by the client's
 own handshakes there.
 
