@@ -31,6 +31,9 @@ READ_MS := 60000
 ## `FAIL_TIMEOUT_MS`, unless the configuration says otherwise.
 FAIL_AFTER := 3
 FAIL_TIMEOUT_MS := 10000
+## A WebSocket tunnel with no traffic either way for this long is closed,
+## unless `read_timeout` says otherwise.
+TUNNEL_IDLE_MS := 3600000
 
 ## One backend's place in the balancing.
 pub struct Backend
@@ -174,22 +177,12 @@ fn attempt_one(
         end(pool, b)
         conn.close()
         return failed(502, "write to {b.key}: {err}", true)
-    hb := rd.head_bytes(65536, false) else err
+    rh := reply_head(mut rd, req, b) else err
         end(pool, b)
         conn.close()
-        return failed(
-            if err.message.contains("timed") then 504 else 502,
-            "read from {b.key}: {err}",
-            false,
-        )
-    hbytes := hb else
-        end(pool, b)
-        conn.close()
-        return failed(502, "{b.key} closed the connection", true)
-    rh := http1.parse_response(hbytes, req.method) else err
-        end(pool, b)
-        conn.close()
-        return failed(502, "{b.key}: {err}", false)
+        return err
+    if rh.status == 101
+        return tunnel_of(pool, g, b, conn, mut rd, rh, v)
     mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
     connection_named := tokens_of(rh.headers, "connection")
     for hd in rh.headers
@@ -224,6 +217,58 @@ fn attempt_one(
     if rh.until_close
         r.length = -1
         r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false))
+    r
+
+## Reads the backend's reply head, passing over interim `1xx` replies
+## other than `101` (RFC 9110 15.2). A `101` is an error unless the client
+## asked for a WebSocket.
+fn reply_head(mut rd http1.Reader, req msg.Request, b Backend) http1.RespHead ! Failed
+    while true
+        hb := rd.head_bytes(65536, false) else err
+            return failed(
+                if err.message.contains("timed") then 504 else 502,
+                "read from {b.key}: {err}",
+                false,
+            )
+        hbytes := hb else
+            return failed(502, "{b.key} closed the connection", true)
+        rh := http1.parse_response(hbytes, req.method) else err
+            return failed(502, "{b.key}: {err}", false)
+        if rh.status == 101
+            if not req.wants_websocket()
+                return failed(502, "{b.key} switched protocols unasked", false)
+            return rh
+        if rh.status >= 200
+            return rh
+    failed(502, "{b.key}: no reply", false)
+
+## A `101` reply for a WebSocket: the client and the backend connection
+## become a tunnel, which the server runs once the reply is sent. The
+## backend stays counted as active until the tunnel ends.
+fn tunnel_of(
+    pool Pool,
+    g Group,
+    b Backend,
+    conn net.Conn,
+    mut rd http1.Reader,
+    rh http1.RespHead,
+    v route.Vars,
+) msg.Reply
+    mut r := msg.Reply(status: 101, handler: "proxy", upstream: b.target.text())
+    connection_named := tokens_of(rh.headers, "connection")
+    for hd in rh.headers
+        if HOP.contains(hd.name) or connection_named.contains(hd.name)
+            continue
+        r.headers.push(hd)
+    edit_headers(mut r.headers, g.opts, "header_down", v)
+    r.headers.push(msg.Header(name: "upgrade", value: "websocket"))
+    r.headers.push(msg.Header(name: "connection", value: "upgrade"))
+    r.tunnel = msg.Tunnel(
+        conn: conn,
+        early: rd.take(),
+        idle_ms: dur_opt(g.opts, "read_timeout", TUNNEL_IDLE_MS),
+        done: || end(pool, b),
+    )
     r
 
 ## The request target sent to the backend: the path after `strip_prefix`
@@ -287,6 +332,9 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
         out.push(msg.Header(name: "x-forwarded-host", value: host_header(req)))
     if req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
         out.push(msg.Header(name: "content-length", value: "{req.body.len()}"))
+    if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
+        out.push(msg.Header(name: "connection", value: "upgrade"))
+        out.push(msg.Header(name: "upgrade", value: "websocket"))
     edit_headers(mut out, g.opts, "header_up", v)
     out
 

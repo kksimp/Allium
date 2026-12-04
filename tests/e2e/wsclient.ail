@@ -1,0 +1,18 @@
+## A WebSocket client for the end-to-end tests (tests/e2e/run.sh):
+## `wsclient.ail URL N` sends N text messages, prints each reply on a line,
+## then closes.
+use std.net.websocket
+
+fn main() !
+    a := env.args()
+    if a.len() != 2
+        io.eprint("usage: wsclient.ail URL N")
+        io.exit(2)
+    n := a[1].to_int() else 1
+    mut ws := websocket.connect_within(a[0], 5000)?
+    ws.set_timeout(5000)
+    for i in 0..n
+        ws.send_text("m{i}")?
+        m := ws.recv()?
+        print(m.text())
+    ws.close(1000, "done")

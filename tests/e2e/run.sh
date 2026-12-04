@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests: builds Allium and a small AIL backend, starts them on
 # local ports, and checks real requests with curl (HTTP/1.1, HTTP/2, TLS
-# with SNI, static files, compression, the proxy, balancing, retries and
-# health checks). Run from the repository root:
+# with SNI, static files, compression, the proxy, balancing, retries,
+# health checks and WebSockets). Run from the repository root:
 #
 #   tests/e2e/run.sh
 #
@@ -22,6 +22,7 @@ curl_() { curl --noproxy '*' -s --max-time 10 "$@"; }
 mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
+"$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
 http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3))
@@ -57,6 +58,11 @@ global
         respond 418 "short and stout"
     /private/*
         deny all
+    /ws
+        proxy -> 127.0.0.1:$b1
+    /nows
+        proxy -> 127.0.0.1:$b1
+            websocket off
 
 localhost:$https, other.test:$https
     tls $work/cert.pem $work/key.pem
@@ -64,6 +70,8 @@ localhost:$https, other.test:$https
     files
     hsts 30d
     /api/*
+        proxy -> 127.0.0.1:$b1
+    /ws
         proxy -> 127.0.0.1:$b1
 CONF
 
@@ -96,7 +104,11 @@ expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/ol
 for enc in gzip br zstd; do
     got="$(curl_ --compressed -H "Accept-Encoding: $enc" -D - -o "$work/got.$enc" "$H/big.txt" | tr -d '\r' | grep -i '^content-encoding:' | cut -d' ' -f2)"
     expect "compress $enc" "$got" "$enc"
-    expect "compress $enc body" "$(cmp -s "$work/got.$enc" "$work/www/big.txt" && echo same)" "same"
+    # A curl built without this decoder (macOS's has no br or zstd) can't check the body.
+    feature=$enc; [ "$enc" = br ] && feature=brotli
+    if [ "$enc" = gzip ] || curl -V | grep -qi "^features:.*\b$feature\b"; then
+        expect "compress $enc body" "$(cmp -s "$work/got.$enc" "$work/www/big.txt" && echo same)" "same"
+    fi
 done
 
 # Strict parsing over the wire.
@@ -118,6 +130,11 @@ names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\
 expect "health check" "$names" "one "
 curl_ -o /dev/null "http://127.0.0.1:$b2/well"
 
+# WebSocket proxying.
+expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
+expect "websocket off" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$H/nows")" "200"
+expect "websocket then http" "$(code "$H/")" "200"
+
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
 expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "2 200"
@@ -127,6 +144,32 @@ expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
 expect "unknown host" "$(code -k --resolve "nope.test:$https:127.0.0.1" "https://nope.test:$https/")" "421"
 expect "hsts" "$(curl_ -k -I "$S/" | tr -d '\r' | grep -i '^strict-transport-security:' | cut -d' ' -f2)" "max-age=2592000"
+
+# A WebSocket over TLS (the tunnel that polls), with a raw client.
+if command -v python3 >/dev/null; then
+    got="$(python3 - "$https" <<'PY'
+import base64, os, socket, ssl, struct, sys
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5), server_hostname="localhost")
+key = base64.b64encode(os.urandom(16)).decode()
+s.sendall(("GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+           "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n" % key).encode())
+buf = b""
+while b"\r\n\r\n" not in buf:
+    buf += s.recv(4096)
+head, buf = buf.split(b"\r\n\r\n", 1)
+out = [head.split(b"\r\n")[0].decode()]
+for i in range(2):
+    msg = ("t%d" % i).encode(); mask = os.urandom(4)
+    s.sendall(bytes([0x81, 0x80 | len(msg)]) + mask + bytes(b ^ mask[j % 4] for j, b in enumerate(msg)))
+    while len(buf) < 2 or len(buf) < 2 + buf[1]:
+        buf += s.recv(4096)
+    n = buf[1]; out.append(buf[2:2 + n].decode()); buf = buf[2 + n:]
+print(" | ".join(out))
+PY
+)"
+    expect "websocket over tls" "$got" "HTTP/1.1 101 Switching Protocols | one: t0 | one: t1"
+fi
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"

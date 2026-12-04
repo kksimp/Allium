@@ -79,6 +79,7 @@ pub BUILT := {
     "header_up",
     "header_down",
     "keepalive",
+    "websocket",
     "pass_host",
     "fail_after",
     "fail_timeout",
@@ -430,14 +431,27 @@ fn serve_h1(conn net.Conn, index int, sh Shared)
         )
         sent := http1.write_reply(conn, reply, x) else err
             sh.inflight.add(-1)
+            if tun := reply.tunnel
+                drop_tunnel(tun)
             log_one(sh, live, t, req, reply.status, 0, reply.upstream)
             break
         sh.inflight.add(-1)
+        if tun := reply.tunnel
+            # A WebSocket: the connection is the tunnel's until it ends, and
+            # is logged then, with every byte sent to the client.
+            moved := run_tunnel(conn, rd.take(), tun)
+            log_one(sh, live, t, req, reply.status, sent + moved, reply.upstream)
+            break
         log_one(sh, live, t, req, reply.status, sent, reply.upstream)
         rd.read_ms = live.header_ms
         if not keep
             break
     conn.close()
+
+fn drop_tunnel(t msg.Tunnel)
+    t.conn.close()
+    done := t.done
+    done()
 
 ## A timeout setting of the route (or its site), else the global one, else
 ## `fallback` (milliseconds).

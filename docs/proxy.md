@@ -100,10 +100,25 @@ The backend's status and headers, without the hop-by-hop ones, then the
 of unknown length, is streamed to the client as it arrives (chunked over
 HTTP/1.1). Streamed replies are not compressed.
 
+## WebSocket
+
+A WebSocket handshake (an HTTP/1.1 `GET` with `Connection: upgrade` and
+`Upgrade: websocket`) is passed to the backend with those headers. When the
+backend answers `101 Switching Protocols`, the client connection and the
+backend connection become a tunnel: bytes go both ways unchanged until either
+side closes, or nothing moves either way for `read_timeout` (one hour by
+default for a tunnel). `websocket off` in a proxy block drops the upgrade
+headers, so the backend sees a plain request.
+
+Over plain HTTP each direction of a tunnel has a task of its own. When either
+side uses TLS, one task takes turns reading both sides, waiting from 1 to
+50 ms while nothing moves, which can add up to 50 ms to the first message
+after a quiet spell. A tunnel is logged once it closes, with every byte sent
+to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
+
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `websocket`,
-`stream`, `tls_verify`, `load_header`, `proxy_protocol`,
+`allium run` refuses these with the line that uses them: `stream`, `tls_verify`, `load_header`, `proxy_protocol`,
 `generation_timeout`, the `queue-depth` policy, and backends with a scheme
 other than `http` or `https` (`unix:`, `h2c://`, `grpc://`, `ws://` and the
 like). Request bodies are not yet streamed to the backend.

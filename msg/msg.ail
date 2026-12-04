@@ -61,6 +61,14 @@ pub fn Request.has_token(self, name str, token str) bool
 pub fn Request.remote_ip(self) str
     ip_of(self.peer)
 
+## Whether this is an HTTP/1.1 WebSocket opening handshake (RFC 6455
+## 4.1): a GET with `Connection: upgrade` and `Upgrade: websocket`.
+pub fn Request.wants_websocket(self) bool
+    self.method == "GET" and self.version == "HTTP/1.1" and self.has_token(
+        "connection",
+        "upgrade",
+    ) and self.has_token("upgrade", "websocket")
+
 ## The client's port.
 pub fn Request.remote_port(self) str
     i := self.peer.rfind(":") else return ""
@@ -117,6 +125,17 @@ pub struct Source
     pub next fn() bytes ! str
     pub done fn(bool)
 
+## A connection taken over by a `101 Switching Protocols` reply: once the
+## reply is sent, bytes go both ways between the client and `conn`
+## unchanged. `early` is what the backend sent after its reply head, and
+## `done` runs once when the tunnel ends.
+pub struct Tunnel
+    pub conn net.Conn
+    pub early bytes
+    ## Idle limit: the tunnel closes after this long with no byte either way.
+    pub idle_ms int
+    pub done fn()
+
 ## A reply: what a handler returns and a protocol writer sends.
 pub struct Reply
     pub status int
@@ -129,6 +148,8 @@ pub struct Reply
     pub handler str = ""
     ## The backend that answered, for logs.
     pub upstream str = ""
+    ## Set on a `101` reply that switches the connection to a tunnel.
+    pub tunnel Tunnel? = none
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

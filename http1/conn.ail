@@ -87,6 +87,12 @@ pub fn Reader.exact(mut self, n int) bytes ! Bad
 pub fn Reader.pending(self) int
     self.buf.len()
 
+## Takes what is buffered and not yet read, leaving the buffer empty.
+pub fn Reader.take(mut self) bytes
+    out := self.buf
+    self.buf = b""
+    out
+
 ## The size of the next chunk of a chunked body (RFC 9112 7.1); 0 is the
 ## last, after which the trailers have been read too.
 pub fn Reader.chunk_start(mut self) int ! Bad
@@ -216,6 +222,13 @@ pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
     if x.server != ""
         s.push_bytes("server: {x.server}\r\n".to_bytes())
     s.push_bytes("date: {x.date}\r\n".to_bytes())
+    if r.status == 101
+        # Switching protocols (RFC 9110 15.2.2): the reply's own `upgrade`
+        # and `connection` headers, and nothing about a body.
+        for h in r.headers
+            s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
+        s.push_bytes(b"\r\n")
+        return bytes.from_list(s)
     for h in r.headers
         if h.name == "content-length" or h.name == "transfer-encoding" or h.name == "connection"
             continue

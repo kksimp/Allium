@@ -4,7 +4,10 @@
 ##     /healthz     200 "ok", or 503 after /sick (until /well)
 ##     /chunked     a chunked body of three lines
 ##     /big         200,000 bytes of "x"
+##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
+
+use std.net.websocket
 
 fn main() !
     a := env.args()
@@ -39,18 +42,23 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
         mut host := ""
         mut xff := ""
         mut length := 0
+        mut hdrs := Map[str, str]()
         for l in lines[1..]
             kv := l.split(":", 2)
             if kv.len() != 2
                 continue
             k := kv[0].trim().to_lower()
             v := kv[1].trim()
+            hdrs[k] = v
             if k == "host"
                 host = v
             elif k == "x-forwarded-for"
                 xff = v
             elif k == "content-length"
                 length = v.to_int() else 0
+        if path == "/ws"
+            echo(c, name, method, path, hdrs)
+            return
         while buf.len() < length
             more := c.read_bytes(65536) else return
             if more.len() == 0
@@ -61,6 +69,18 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
         if not ok
             break
     c.close()
+
+## Answers the WebSocket handshake and echoes messages until the client
+## closes.
+fn echo(c net.Conn, name str, method str, path str, hdrs Map[str, str])
+    mut ws := websocket.upgrade(c, method, path, hdrs) else return
+    while true
+        m := ws.recv() else break
+        if m.kind == websocket.Kind.Close
+            break
+        if m.kind == websocket.Kind.Text
+            ws.send_text("{name}: {m.text()}") else break
+    ws.close(1000, "bye")
 
 fn answer(
     c net.Conn,
