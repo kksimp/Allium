@@ -111,6 +111,7 @@ chain tiny_limit
     /cached/*
         cache
             ttl 1m
+            disk $work/cache
         proxy -> 127.0.0.1:$b1
     /one/*
         proxy -> 127.0.0.1:$b1
@@ -268,6 +269,7 @@ status() { tr -d '\r' < "$1" | grep -i '^cache-status:' | cut -d' ' -f2-; }
 expect "cache miss" "$(status "$work/c1.h")" "allium; fwd=miss; stored"
 expect "cache hit" "$(status "$work/c2.h")" "allium; hit"
 expect "cache same body" "$([ "$first" = "$second" ] && [ -n "$first" ] && echo same)" "same"
+expect "cache on disk" "$(find "$work/cache" -type f | wc -l | tr -d ' ')" "1"
 expect "cache key by uri" "$(curl_ -D - -o /dev/null "$H/cached/b" | tr -d '\r' | grep -i '^cache-status:' | cut -d' ' -f2-)" "allium; fwd=miss; stored"
 
 # AI crawlers.

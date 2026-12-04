@@ -32,6 +32,8 @@ pub struct Cache
     used Atomic[int]
     tick Atomic[int]
     filling Mutex[Set[str]]
+    ## Bytes used in each `disk` directory seen (cache_disk.ail).
+    disks Mutex[Map[str, int]]
 
 struct Stored
     status int
@@ -52,6 +54,7 @@ pub fn new_cache() Cache
         used: Atomic(0),
         tick: Atomic(0),
         filling: Mutex(Set[str]()),
+        disks: Mutex(Map[str, int]()),
     )
 
 ## Removes the entry stored under `key`, or with `prefix` every entry whose
@@ -68,7 +71,7 @@ pub fn purge(cache Cache, key str, prefix bool) int
                     if e := m.remove(k)
                         cache.used.add(-e.size)
                         n += 1
-    n
+    n + disk_purge(cache, key, prefix)
 
 ## The shard that holds `key`.
 fn shard_of(cache Cache, key str) Mutex[Map[str, Stored]]
@@ -116,7 +119,13 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
                 got = u
                 hit = true
     if not hit
-        return Found.Miss(key)
+        d := disk_of(c) else return Found.Miss(key)
+        e := disk_get(cache, d, key) else return Found.Miss(key)
+        if not vary_matches(e.vary, req)
+            return Found.Miss(key)
+        if e.body.len() <= cache_size(c) / ENTRY_SHARE
+            keep(cache, c, key, e)
+        got = e
     r := reply_of(got, now)
     if got.fresh_until > now
         return Found.Fresh(key, with_status(r, "hit"))
@@ -158,7 +167,9 @@ pub fn coalesce(c config.Setting) bool
 @allow("expr.match.3")
 pub fn store(cache Cache, c config.Setting, key str, req msg.Request, r msg.Reply) msg.Reply
     mut out := r
-    limit := cache_size(c) / ENTRY_SHARE
+    disk := disk_of(c)
+    mem_limit := cache_size(c) / ENTRY_SHARE
+    limit := if d := disk then mem_limit.max(d.max / ENTRY_SHARE) else mem_limit
     if not KEEP.contains(r.status) or r.header("set-cookie") != none
         return with_status(out, "fwd=miss")
     cc := directives(r.header("cache-control") else "")
@@ -202,14 +213,21 @@ pub fn store(cache Cache, c config.Setting, key str, req msg.Request, r msg.Repl
         used: cache.tick.add(1),
         size: size,
     )
+    if body.len() <= mem_limit
+        keep(cache, c, key, e)
+    if d := disk
+        disk_put(cache, d, key, e)
+    with_status(out, "fwd=miss; stored")
+
+## Puts `e` in memory under `key`, making room if the cache is full.
+fn keep(cache Cache, c config.Setting, key str, e Stored)
     with shard_of(cache, key) as mut m
         if old := m.get(key)
             cache.used.add(-old.size)
         m[key] = e
-        cache.used.add(size)
+        cache.used.add(e.size)
     if cache.used.load() > cache_size(c)
         evict(cache, cache_size(c) * 9 / 10)
-    with_status(out, "fwd=miss; stored")
 
 ## Drops the least recently used entries, over every shard, until `target`
 ## bytes are used.

@@ -283,8 +283,17 @@ hits carry `Age`.
 
 The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
-client. The [admin API](admin-api.md) purges entries by key or prefix. The disk
-tier and `semantic` caching are not built yet.
+client. The [admin API](admin-api.md) purges entries by key or prefix.
+
+`disk PATH [max SIZE]` in a `cache` block also keeps replies in files under
+`PATH` (1 GiB at most by default), so they outlive a restart and the cache
+can hold more than its memory `size`. A memory miss looks on disk, and a
+disk hit goes back into memory. Replies up to an eighth of `max` are kept on
+disk, even when too large for memory. When the files pass `max`, the least
+recently used are removed. Each entry is one file, `PATH/XX/HASH`: a line of
+JSON (the key, status, headers and times) followed by the body. A purge
+reaches the directories used since Allium started. `semantic` caching is not
+built yet.
 
 ## Error pages
 
