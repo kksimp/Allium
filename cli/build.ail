@@ -1,0 +1,200 @@
+## `allium build --with DIR` (spec 3.11): builds an Allium with extensions
+## compiled in, as Caddy's xcaddy does. It copies the Allium source to a
+## temporary directory, adds each extension there as a module named after
+## its directory, writes `extensions/extensions.ail` to list them, and
+## builds the copy with the AIL compiler Allium pins.
+##
+## An extension is a directory of `.ail` files (or a git URL, cloned with
+## `git clone --depth 1`) whose module has `pub fn allium() ext.Extension`.
+
+## Modules of Allium itself, which an extension may not be named after.
+RESERVED := [
+    "acme",
+    "cli",
+    "config",
+    "dns01",
+    "ext",
+    "extensions",
+    "files",
+    "h3",
+    "http1",
+    "msg",
+    "mw",
+    "proxy",
+    "quic",
+    "route",
+    "server",
+    "version",
+]
+
+fn build(a args.Args) int
+    withs := a.all("with")
+    if withs.len() == 0
+        io.eprint("allium build: name at least one extension with --with DIR")
+        return BAD_USAGE
+    src := source_dir(a.get("src")) else
+        io.eprint("allium build: can't find the Allium source; give it with --src DIR")
+        return BAD_USAGE
+    out := absolute(a.get("output"))
+    ail := ail_command(a.get("ail"), src) else
+        io.eprint("allium build: can't find the AIL compiler; give it with --ail PATH")
+        return BAD_USAGE
+    work := fs.make_temp_dir("allium-build-") else err
+        io.eprint("allium build: {err}")
+        return BAD_CONFIG
+    code := build_in(work, src, withs, ail, out)
+    remove_tree(work)
+    code
+
+fn build_in(work str, src str, withs List[str], ail str, out str) int
+    copy_source(src, work) else err
+        io.eprint("allium build: can't copy the source from {src}: {err}")
+        return BAD_CONFIG
+    mut names := List[str]()
+    for w in withs
+        name := module_name(w) else
+            io.eprint("allium build: {w}: an extension's directory name must be a lower-case AIL name (a-z, 0-9, _ or -)")
+            return BAD_USAGE
+        if RESERVED.contains(name) or names.contains(name)
+            io.eprint("allium build: {w}: the module name \"{name}\" is already taken; rename the directory")
+            return BAD_USAGE
+        dest := "{work}/{name}"
+        if is_git(w)
+            got := proc.run("git", ["clone", "-q", "--depth", "1", w, dest], none, 300000) else err
+                io.eprint("allium build: can't run git: {err}")
+                return BAD_CONFIG
+            if got.status != 0
+                io.eprint("allium build: git clone {w} failed:\n{got.err}")
+                return BAD_CONFIG
+            remove_tree("{dest}/.git")
+        else
+            fs.copy(absolute(w), dest) else err
+                io.eprint("allium build: can't copy the extension {w}: {err}")
+                return BAD_CONFIG
+        names.push(name)
+    fs.write_text("{work}/extensions/extensions.ail", extensions_file(names)) else err
+        io.eprint("allium build: {err}")
+        return BAD_CONFIG
+    print("allium build: compiling Allium with {names.join(", ")}")
+    mut o := proc.options()
+    o.cwd = work
+    o.timeout_ms = 1800000
+    got := proc.run_with(ail, ["build", ".", "-o", out], o) else err
+        io.eprint("allium build: can't run {ail}: {err}")
+        return BAD_CONFIG
+    if got.status != 0
+        io.eprint("allium build: the build failed:\n{got.out}{got.err}")
+        return BAD_CONFIG
+    print("allium build: wrote {out}")
+    OK
+
+## Copies the source entries a build needs: everything but hidden files
+## and the build output.
+fn copy_source(src str, work str) ! fs.IoError
+    for e in fs.list_dir(src)?
+        if e.starts_with(".") or e == "bench" or e == "docs" or e == "tests"
+            continue
+        fs.copy("{src}/{e}", "{work}/{e}")?
+
+## Removes `p` and everything below it; what can't be removed stays.
+## A symbolic link is removed itself, never followed.
+fn remove_tree(p str)
+    linked := fs.read_link(p) else ""
+    if linked != ""
+        fs.remove(p) else return
+        return
+    meta := fs.metadata(p) else return
+    if meta.is_dir
+        for e in fs.list_dir(p) else List[str]()
+            remove_tree("{p}/{e}")
+    fs.remove(p) else return
+
+## The module name an extension's directory or git URL gives: its last
+## path part, without `.git`, with `-` as `_`.
+fn module_name(w str) str?
+    trimmed := w.strip_suffix("/") else w
+    base := trimmed.split("/").last() else return none
+    plain := base.strip_suffix(".git") else base
+    name := plain.replace("-", "_")
+    if name == ""
+        return none
+    first := name.chars()[0]
+    if not (first >= 'a' and first <= 'z')
+        return none
+    for c in name.chars()
+        if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_')
+            return none
+    name
+
+fn is_git(w str) bool
+    w.starts_with("https://")
+        or w.starts_with("git@")
+        or w.starts_with("ssh://")
+        or w.ends_with(".git")
+
+## `extensions/extensions.ail` for a build with `names`.
+fn extensions_file(names List[str]) str
+    mut lines := [
+        "## The extensions compiled into this build (written by `allium build`).",
+        "use ext",
+    ]
+    for n in names
+        lines.push("use {n}")
+    lines.push("")
+    lines.push("## Every extension of this build.")
+    lines.push("pub fn all() List[ext.Extension]")
+    mut calls := List[str]()
+    for n in names
+        calls.push("{n}.allium()")
+    lines.push("    [{calls.join(", ")}]")
+    "{lines.join("\n")}\n"
+
+## The Allium source: `--src`, else the nearest directory at or above the
+## running binary's whose `ail.pkg` declares `package allium`, else the
+## current directory's.
+fn source_dir(given str) str?
+    if given != ""
+        return if is_source(given) then absolute(given) else none
+    mut dir := path.dir(binary_path(""))
+    while dir != "" and dir != "/"
+        if is_source(dir)
+            return dir
+        dir = path.dir(dir)
+    cwd := env.cwd()
+    if is_source(cwd)
+        return cwd
+    none
+
+fn is_source(dir str) bool
+    text := fs.read_text("{dir}/ail.pkg") else return false
+    text.contains("package allium ")
+
+## The AIL compiler: `--ail`, else the one the source pins (through
+## `tools/ail.sh --path`), else `ail` on `PATH`.
+fn ail_command(given str, src str) str?
+    if given != ""
+        return absolute(given)
+    if fs.exists("{src}/tools/ail.sh")
+        got := proc.run(
+            "{src}/tools/ail.sh",
+            ["--path"],
+            none,
+            1800000,
+        ) else return proc.which("ail")
+        p := got.out.trim()
+        if got.status == 0 and p != ""
+            return p
+    proc.which("ail")
+
+@test fn names_extensions()
+    assert_eq(module_name("./greet") else "", "greet")
+    assert_eq(module_name("/x/rate-guard/") else "", "rate_guard")
+    assert_eq(module_name("https://github.com/acme/allium-vault.git") else "", "allium_vault")
+    assert(module_name("./Greet") == none)
+    assert(module_name("./9lives") == none)
+    assert(is_git("https://github.com/acme/x"))
+    assert(not is_git("./x"))
+    assert_eq(
+        extensions_file(["greet", "vault"]),
+        "## The extensions compiled into this build (written by `allium build`).\nuse ext\nuse greet\nuse vault\n\n## Every extension of this build.\npub fn all() List[ext.Extension]\n    [greet.allium(), vault.allium()]\n",
+    )

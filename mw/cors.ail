@@ -1,0 +1,116 @@
+## Cross-origin resource sharing (spec 3.5, the Fetch standard's CORS
+## protocol): `cors ORIGIN...` with `methods`, `headers`, `expose`,
+## `credentials` and `max_age`. A preflight from an allowed origin is answered here; other
+## requests from it get the CORS headers on their reply. A request from any
+## other origin is served as usual, with no CORS headers, so the browser
+## withholds the reply from the page.
+use config
+use msg
+
+## Methods allowed by a preflight when `methods` doesn't say.
+DEFAULT_METHODS := "GET, HEAD, PUT, PATCH, POST, DELETE"
+
+## The origin of `req` when the `cors` setting `c` lets it in.
+pub fn origin_allowed(c config.Setting, req msg.Request) str?
+    origin := req.header("origin") else return none
+    allowed := c.texts("origins")
+    if allowed.len() == 0 or allowed[0] == "off"
+        return none
+    if allowed.contains("*") or allowed.any(|a| a.to_lower() == origin.to_lower())
+        return origin
+    none
+
+## Whether `req` is a CORS preflight: `OPTIONS` with an `Origin` and an
+## `Access-Control-Request-Method`.
+pub fn is_preflight(req msg.Request) bool
+    req.method == "OPTIONS"
+        and req.header("origin") != none
+        and req.header("access-control-request-method") != none
+
+## The answer to a preflight from allowed `origin`.
+pub fn preflight(c config.Setting, req msg.Request, origin str) msg.Reply
+    mut r := msg.empty(204)
+    add_origin(c, origin, mut r)
+    methods := child_texts(c, "methods", "names")
+    r.set(
+        "access-control-allow-methods",
+        if methods.len() > 0 then methods.join(", ") else DEFAULT_METHODS,
+    )
+    headers := child_texts(c, "headers", "names")
+    if headers.len() > 0
+        r.set("access-control-allow-headers", headers.join(", "))
+    elif asked := req.header("access-control-request-headers")
+        r.set("access-control-allow-headers", asked)
+    if ma := config.find(c.children, "max_age")
+        r.set("access-control-max-age", "{ma.duration("duration", 0) / 1000}")
+    r.add("vary", "Access-Control-Request-Method, Access-Control-Request-Headers")
+    r
+
+## Adds the CORS headers to the reply of an ordinary request.
+pub fn decorate(c config.Setting, origin str, mut r msg.Reply)
+    add_origin(c, origin, mut r)
+    expose := child_texts(c, "expose", "names")
+    if expose.len() > 0
+        r.set("access-control-expose-headers", expose.join(", "))
+
+fn add_origin(c config.Setting, origin str, mut r msg.Reply)
+    creds := credentials(c)
+    star := c.texts("origins").contains("*")
+    # With credentials a browser refuses `*`, so the origin is echoed.
+    if star and not creds
+        r.set("access-control-allow-origin", "*")
+    else
+        r.set("access-control-allow-origin", origin)
+        r.add("vary", "Origin")
+    if creds
+        r.set("access-control-allow-credentials", "true")
+
+fn credentials(c config.Setting) bool
+    st := config.find(c.children, "credentials") else return false
+    st.on("bool", false)
+
+fn child_texts(c config.Setting, name str, slot str) List[str]
+    st := config.find(c.children, name) else return []
+    st.texts(slot)
+
+fn cors_rule(text str) config.Setting
+    c := config.parse(":80\n    {text}\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    c.sites[0].settings[0]
+
+fn req_with(method str, hs List[msg.Header]) msg.Request
+    msg.Request(method: method, target: "/", path: "/", query: "", version: "HTTP/1.1", headers: hs)
+
+@test fn preflight_answer()
+    c := cors_rule("cors https://a.test\n        methods GET, POST\n        credentials on\n        max_age 10m")
+    r := req_with("OPTIONS", [
+        msg.Header(name: "origin", value: "https://a.test"),
+        msg.Header(name: "access-control-request-method", value: "POST"),
+        msg.Header(name: "access-control-request-headers", value: "content-type"),
+    ])
+    assert(is_preflight(r))
+    o := origin_allowed(c, r) else ""
+    assert_eq(o, "https://a.test")
+    p := preflight(c, r, o)
+    assert_eq(p.status, 204)
+    assert_eq(p.header("access-control-allow-origin") else "", "https://a.test")
+    assert_eq(p.header("access-control-allow-methods") else "", "GET, POST")
+    assert_eq(p.header("access-control-allow-headers") else "", "content-type")
+    assert_eq(p.header("access-control-allow-credentials") else "", "true")
+    assert_eq(p.header("access-control-max-age") else "", "600")
+
+@test fn exposes_headers()
+    c := cors_rule("cors *\n        expose grpc-status, grpc-message")
+    r := req_with("POST", [msg.Header(name: "origin", value: "https://a.test")])
+    mut reply := msg.empty(200)
+    decorate(c, origin_allowed(c, r) else "", mut reply)
+    assert_eq(reply.header("access-control-expose-headers") else "", "grpc-status, grpc-message")
+
+@test fn other_origins_and_star()
+    c := cors_rule("cors https://a.test")
+    r := req_with("GET", [msg.Header(name: "origin", value: "https://evil.test")])
+    assert(origin_allowed(c, r) == none)
+    star := cors_rule("cors *")
+    mut reply := msg.empty(200)
+    decorate(star, origin_allowed(star, r) else "", mut reply)
+    assert_eq(reply.header("access-control-allow-origin") else "", "*")

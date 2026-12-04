@@ -1,0 +1,47 @@
+## Streamed request bodies (`stream_requests on`, spec 3.1): on such a
+## route an HTTP/1.1 client's body is not read before the request is
+## handled; the proxy reads it piece by piece as it sends it on
+## (proxy/upload.ail). Middleware on the route sees an empty body.
+use config
+use http1
+use msg
+use proxy
+
+## A body being read from the client's connection.
+struct Uploading
+    bs http1.BodyStream
+
+## Whether the route's `proxy` (or its upstream) has `stream_requests on`.
+fn streams_requests(t Target, live Live) bool
+    p := config.find(t.chosen.settings, "proxy") else return false
+    st := config.find(proxy.group_of(live.pool, p).opts, "stream_requests") else return false
+    st.on("bool", false)
+
+## Starts reading a body framed as `f`; a length over `max` is refused
+## at once.
+fn start_upload(rd http1.Reader, f http1.Framing, max int) ref Uploading ! http1.Bad
+    if n := length_of(f)
+        if n > max
+            return http1.Bad(status: 413, message: "request body over the limit")
+    ref Uploading(bs: http1.body_stream(rd, f, max))
+
+fn length_of(f http1.Framing) int?
+    match f
+        http1.Framing.Length(n) => n
+        http1.Framing.NoBody => 0
+        http1.Framing.Chunked => none
+
+## The body as the proxy reads it.
+fn upload_of(st ref Uploading, f http1.Framing) msg.Upload
+    msg.Upload(
+        src: msg.Source(next: || upload_next(st), done: |ok| upload_done(st, ok)),
+        length: length_of(f) else -1,
+    )
+
+fn upload_next(st ref Uploading) bytes ! str
+    p := st.bs.next() else err
+        return "{err.message}"
+    p
+
+fn upload_done(st ref Uploading, ok bool)
+    return

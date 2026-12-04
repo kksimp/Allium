@@ -1,0 +1,91 @@
+## h2c by `Upgrade` (spec 3.1, RFC 7540 3.2): on a port that serves
+## cleartext HTTP/2, an HTTP/1.1 request with `Upgrade: h2c` and
+## `HTTP2-Settings` is answered `101`, and the connection goes on as
+## HTTP/2 with that request as stream 1. Requests streamed with
+## `stream_requests` are answered over HTTP/1.1 instead (RFC 7540 allows a
+## server to ignore the upgrade).
+use msg
+use std.net.http2
+
+## The client's decoded HTTP2-Settings when `req` asks for h2c, else none.
+fn h2c_settings(req msg.Request) bytes?
+    if req.version != "HTTP/1.1" or req.tls
+        return none
+    if not req.has_token("upgrade", "h2c") or not req.has_token("connection", "upgrade")
+        return none
+    if not req.has_token("connection", "http2-settings")
+        return none
+    values := [h.value for h in req.headers if h.name == "http2-settings"]
+    if values.len() != 1
+        return none
+    plain := values[0].trim().replace("-", "+").replace("_", "/")
+    r := plain.len() % 4
+    padded := if r == 2 then "{plain}==" elif r == 3 then "{plain}=" else plain
+    data := bytes.from_base64(padded) else return none
+    if data.len() % 6 != 0
+        return none
+    data
+
+## The HTTP/2 header fields of the upgraded request: the pseudo-headers,
+## then its headers without the HTTP/1.1 connection ones.
+fn h2_fields(req msg.Request) List[http2.Field]
+    host := req.header("host") else req.host
+    mut out := [
+        http2.Field(name: ":method", value: req.method),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":authority", value: host),
+        http2.Field(name: ":path", value: req.target),
+    ]
+    hop := [
+        "host",
+        "connection",
+        "upgrade",
+        "http2-settings",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "te",
+    ]
+    for h in req.headers
+        if not hop.contains(h.name)
+            out.push(http2.Field(name: h.name, value: h.value))
+    out
+
+## Answers `101` and serves the connection as HTTP/2 until it ends.
+fn serve_upgraded(conn net.Conn, early bytes, index int, sh Shared, req msg.Request, settings bytes)
+    conn.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") else
+        conn.close()
+        return
+    peer := conn.peer()
+    http2.serve_streams_upgraded(
+        conn,
+        early,
+        h2_fields(req),
+        req.body,
+        settings,
+        |s| h2_stream(s, index, sh, peer, "", ""),
+    ) else err
+        return
+
+@test fn reads_h2c_upgrades()
+    mut r := msg.Request(method: "GET", target: "/a?b", path: "/a", query: "b", version: "HTTP/1.1")
+    r.headers = [
+        msg.Header(name: "host", value: "ex.com"),
+        msg.Header(name: "connection", value: "Upgrade, HTTP2-Settings"),
+        msg.Header(name: "upgrade", value: "h2c"),
+        msg.Header(name: "http2-settings", value: "AAMAAABkAAQCAAAAAAIAAAAA"),
+        msg.Header(name: "accept", value: "*/*"),
+    ]
+    got := h2c_settings(r) else unreachable("no settings")
+    assert_eq(got.len(), 18)
+    fields := h2_fields(r)
+    assert_eq(fields.len(), 5)
+    assert_eq(fields[2].value, "ex.com")
+    assert_eq(fields[3].value, "/a?b")
+    assert_eq(fields[4].name, "accept")
+    mut no := r
+    no.headers = r.headers.filter(|h| h.name != "http2-settings")
+    assert(h2c_settings(no) == none)
+    mut tls := r
+    tls.tls = true
+    assert(h2c_settings(tls) == none)

@@ -1,0 +1,111 @@
+## The client side of HTTP/1.1, for talking to backends: writing a request
+## head and reading a response head, with the same strictness as requests.
+use msg
+
+## A response head from a backend.
+pub struct RespHead
+    pub status int
+    pub headers List[msg.Header]
+    ## How the body is framed: `NoBody`, `Length`, `Chunked`, or (with
+    ## `until_close`) everything until the backend closes.
+    pub framing Framing
+    pub until_close bool = false
+    ## Whether the connection may be reused afterwards.
+    pub keep_alive bool = true
+
+## The bytes of a request head.
+pub fn request_head(method str, target str, headers List[msg.Header]) bytes
+    mut s := List[u8]()
+    s.push_bytes("{method} {target} HTTP/1.1\r\n".to_bytes())
+    for h in headers
+        s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
+    s.push_bytes(b"\r\n")
+    bytes.from_list(s)
+
+## Reads a response head. `method` is the request's, since a response to
+## HEAD has no body whatever its headers say (RFC 9112 6.3).
+pub fn parse_response(head bytes, method str) RespHead ! Bad
+    ls := lines_of(head)?
+    if ls.len() == 0
+        return bad(502, "empty response from the backend")
+    line := ls[0].to_str() else return bad(502, "malformed status line from the backend")
+    if not line.starts_with("HTTP/1.")
+        return bad(502, "the backend did not answer HTTP/1.x")
+    parts := line.split(" ", 3)
+    if parts.len() < 2 or parts[1].len() != 3
+        return bad(502, "malformed status line from the backend")
+    status := parts[1].to_int() else return bad(502, "malformed status code from the backend")
+    if status < 100 or status > 999
+        return bad(502, "malformed status code from the backend")
+    mut headers := List[msg.Header]()
+    for k in 1..ls.len()
+        l := ls[k]
+        if l.len() == 0
+            continue
+        if l[0] == 32 or l[0] == 9
+            return bad(502, "obsolete line folding from the backend")
+        colon := l.find(b":") else return bad(502, "malformed header from the backend")
+        nb := l[0..colon]
+        if not is_token(nb)
+            return bad(502, "malformed header name from the backend")
+        for c in l[colon + 1..]
+            if (c < 32 and c != 9) or c == 127
+                return bad(502, "control character in a header from the backend")
+        headers.push(msg.Header(name: nb.text().to_lower(), value: l[colon + 1..].text().trim()))
+    mut r := RespHead(status: status, headers: headers, framing: Framing.NoBody)
+    r.keep_alive = not line.starts_with("HTTP/1.0") and not has_close(headers)
+    if method == "HEAD" or status < 200 or status == 204 or status == 304
+        return r
+    tes := [h.value for h in headers if h.name == "transfer-encoding"]
+    cls := [h.value for h in headers if h.name == "content-length"]
+    if tes.len() > 0
+        last := tes.join(",").split(",").last() else ""
+        if last.trim().to_lower() != "chunked"
+            r.until_close = true
+            r.keep_alive = false
+            return r
+        r.framing = Framing.Chunked
+        return r
+    if cls.len() > 0
+        mut n := -1
+        for v in cls
+            for part in v.split(",")
+                k := content_length(part.trim()) else return bad(
+                    502,
+                    "malformed Content-Length from the backend",
+                )
+                if n >= 0 and k != n
+                    return bad(502, "conflicting Content-Length from the backend")
+                n = k
+        r.framing = if n > 0 then Framing.Length(n) else Framing.NoBody
+        return r
+    r.until_close = true
+    r.keep_alive = false
+    r
+
+fn has_close(headers List[msg.Header]) bool
+    headers.any(|h| h.name == "connection" and msg.token_in(h.value, "close"))
+
+@test fn response_heads()
+    r := parse_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\n".to_bytes(), "GET")?
+    assert_eq(r.status, 200)
+    assert_eq(r.framing, Framing.Length(5))
+    assert(r.keep_alive)
+    c := parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes(), "GET")?
+    assert_eq(c.framing, Framing.Chunked)
+    h := parse_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_bytes(), "HEAD")?
+    assert_eq(h.framing, Framing.NoBody)
+    e := parse_response("HTTP/1.0 200 OK\r\n\r\n".to_bytes(), "GET")?
+    assert(e.until_close)
+    assert(not e.keep_alive)
+    assert_eq(resp_status("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), 502)
+    assert_eq(resp_status("HTTP/1.1 2000 OK\r\n\r\n"), 502)
+    assert_eq(
+        request_head("GET", "/x", [msg.Header(name: "host", value: "a")]),
+        "GET /x HTTP/1.1\r\nhost: a\r\n\r\n".to_bytes(),
+    )
+
+fn resp_status(t str) int
+    r := parse_response(t.to_bytes(), "GET") else err
+        return err.status
+    r.status

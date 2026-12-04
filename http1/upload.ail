@@ -1,0 +1,48 @@
+## A request body read as it arrives (`stream_requests on`, spec 3.1), so
+## the proxy can send it on without holding it all: the bytes of a
+## `Content-Length` body, or the data of a chunked one, piece by piece.
+use msg
+
+## The state of a body being read.
+pub struct BodyStream
+    pub rd Reader
+    chunked bool
+    ## Bytes left in the body (length) or in the current chunk (chunked).
+    left int
+    ## Whether the whole body has been read.
+    pub done bool
+    max int
+    total int = 0
+
+## Starts reading the body framed as `f` from `rd`, refusing one over `max`
+## bytes with 413 as it arrives.
+pub fn body_stream(rd Reader, f Framing, max int) BodyStream
+    match f
+        Framing.NoBody => BodyStream(rd: rd, chunked: false, left: 0, done: true, max: max)
+        Framing.Length(n) => BodyStream(rd: rd, chunked: false, left: n, done: n == 0, max: max)
+        Framing.Chunked => BodyStream(rd: rd, chunked: true, left: 0, done: false, max: max)
+
+## The next piece of the body; empty once it has all been read.
+pub fn BodyStream.next(mut self) bytes ! Bad
+    if self.done
+        return b""
+    self.rd.conn.set_timeout(self.rd.read_ms)
+    if self.chunked and self.left == 0
+        size := self.rd.chunk_start()?
+        if size == 0
+            self.done = true
+            return b""
+        self.left = size
+    p := self.rd.piece(if self.left < 65536 then self.left else 65536)?
+    if p.len() == 0
+        return bad(0, "the client closed the connection inside a body")
+    self.left -= p.len()
+    self.total += p.len()
+    if self.total > self.max
+        return bad(413, "request body over the limit")
+    if self.left == 0
+        if self.chunked
+            self.rd.chunk_end()?
+        else
+            self.done = true
+    p

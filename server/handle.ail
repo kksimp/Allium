@@ -1,0 +1,313 @@
+## From a request to a reply: pick the site and route, run the middleware
+## in order (access rules, redirects, the handler, headers, compression),
+## and fall back to error pages. Protocol-independent: HTTP/1.1 and HTTP/2
+## both call `answer`.
+use config
+use files
+use msg
+use mw
+use proxy
+use route
+
+## Everything a request may need besides itself.
+pub struct Ctx
+    pub plan route.Plan
+    pub port route.Port
+    pub ups proxy.Pool
+    pub lim mw.Limiter
+    pub auth mw.Auth
+    pub cache mw.Cache
+    pub tokens mw.Tokens
+
+## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
+## none) and, for a site, the route chosen.
+pub struct Target
+    pub site int
+    pub chosen route.Chosen
+
+## Picks the site and route for `req` (its head is enough).
+pub fn target_of(ctx Ctx, req msg.Request) Target
+    si := ctx.port.site_for(req.host)
+    if si < 0
+        return Target(site: si, chosen: route.Chosen(settings: []))
+    Target(site: si, chosen: ctx.plan.sites[si].root.choose(req))
+
+## The largest body the route accepts (`max_body`; 1 MiB by default, as
+## nginx).
+pub fn max_body(t Target) int
+    st := config.find(t.chosen.settings, "max_body") else return DEFAULT_MAX_BODY
+    st.size("size", DEFAULT_MAX_BODY)
+
+pub DEFAULT_MAX_BODY := 1048576
+
+## More rewrites than this for one request is a loop: `500`.
+MAX_REWRITES := 10
+
+## The reply to `req` (body read), which arrived on `ctx.port`.
+pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
+    mut req := first
+    mut t := first_t
+    # Rewrites change the path, then the route is chosen again for it.
+    mut rounds := 0
+    while t.site >= 0
+        next := mw.rewrite(t.chosen.settings, req) else break
+        if next.target == req.target
+            break
+        rounds += 1
+        if rounds > MAX_REWRITES
+            return msg.error_page(500)
+        req = next
+        t = target_of(ctx, req)
+    if t.site == route.REDIRECT
+        return to_https(req)
+    if t.site < 0
+        return msg.error_page(if ctx.port.tls then 421 else 404)
+    v := route.Vars(
+        req: req,
+        captures: t.chosen.captures,
+        root: text_setting(t.chosen.settings, "root", "path", ""),
+    )
+    s := t.chosen.settings
+    mut r := run_chain(ctx, req, t.chosen, v)
+    if _ := r.tunnel
+        return r
+    user := r.user
+    r = mw.error_pages(s, req, v, r)
+    r.user = user
+    if c := config.find(s, "cors")
+        if origin := mw.origin_allowed(c, req)
+            mw.decorate(c, origin, mut r)
+    replace_body(req, s, mut r)
+    finish(req, s, mut r)
+    r
+
+## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
+fn to_https(req msg.Request) msg.Reply
+    if req.method == "GET" or req.method == "HEAD"
+        return msg.redirect(301, "https://{req.host}{req.target}")
+    msg.redirect(308, "https://{req.host}{req.target}")
+
+## Access rules, CORS preflights, authentication, rate limits, host
+## redirects, then the handler.
+fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.Reply
+    s := ch.settings
+    if not allowed(s, first)
+        return msg.error_page(403)
+    if r := mw.country_refusal(s, first)
+        return r
+    if r := method_refusal(s, first)
+        return r
+    if r := maintenance_reply(s)
+        return r
+    if c := config.find(s, "crawlers")
+        if r := mw.screen(c, first)
+            return r
+    if c := config.find(s, "cors")
+        if mw.is_preflight(first)
+            if origin := mw.origin_allowed(c, first)
+                return mw.preflight(c, first, origin)
+    mut req := first
+    match mw.authenticate(ctx.auth, s, first)
+        mw.Outcome.Refuse(r) => return r
+        mw.Outcome.Pass(user) => req.user = user
+    mut v := vars
+    v.req = req
+    mut r := after_auth(ctx, req, s, v)
+    r.user = req.user
+    r
+
+## Rate limits, host redirects and the handler, for a request let in.
+fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars) msg.Reply
+    mut req := first
+    mut v := v0
+    verdict := mw.check_all(ctx.lim, s, req)
+    if not verdict.ok
+        mut r := msg.error_page(429)
+        r.set("retry-after", "{verdict.retry_s}")
+        return r
+    if verdict.delay_ms > 0
+        time.sleep_ms(verdict.delay_ms)
+    ch := mw.admit(ctx.tokens, s, req)
+    if ch.retry_s > 0
+        mut r := msg.text(429, "The token limit for this key is used up; retry later.\n")
+        r.set("retry-after", "{ch.retry_s}")
+        return r
+    # Extension middleware (`plugin`), in file order.
+    if r := run_plugins(s, mut req)
+        return r
+    v.req = req
+    # A redirect from a host (or path) is middleware: it applies first.
+    for rd in config.find_all(s, "redirect")
+        if rd.has("from")
+            from := rd.text("from", "")
+            hit := if from.starts_with("/") then req.path == from else req.host == from.to_lower()
+            if hit
+                return redirect_to(rd, req, v, from.starts_with("/"))
+    handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    if c := config.find(s, "cache")
+        return cached(ctx, req, s, v, c, handler, ch)
+    dispatch(ctx, req, s, v, handler, ch)
+
+## The handler's reply, from the cache when it has it (spec 3.6). Only one
+## request fetches a missing key; the others wait for it (`coalesce`). A
+## stale entry is refreshed by one request while the others are given it,
+## and is given to that one too when the refresh fails with a 5xx.
+fn cached(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    c config.Setting,
+    handler config.Setting,
+    ch mw.Charges,
+) msg.Reply
+    match mw.lookup(ctx.cache, c, req, v)
+        mw.Found.Skip => dispatch(ctx, req, s, v, handler, ch)
+        mw.Found.Fresh(_, r) => r
+        mw.Found.Stale(key, old) =>
+            if not mw.begin_fill(ctx.cache, key)
+                return old
+            got := dispatch(ctx, req, s, v, handler, ch)
+            out := if got.status >= 500 then old else mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+        mw.Found.Miss(key) =>
+            if not mw.begin_fill(ctx.cache, key)
+                if mw.coalesce(c)
+                    if r := mw.wait_fill(ctx.cache, key, req)
+                        return r
+                return dispatch(ctx, req, s, v, handler, ch)
+            got := dispatch(ctx, req, s, v, handler, ch)
+            out := mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+
+## The reply of `handler`, with the tokens it reports charged to `ch`.
+fn dispatch(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+    ch mw.Charges,
+) msg.Reply
+    mw.metered(ctx.tokens, ch, run_handler(ctx, req, s, v, handler))
+
+fn run_handler(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+) msg.Reply
+    match handler.name
+        "respond" => respond(handler, v)
+        "redirect" => redirect_to(handler, req, v, true)
+        "files" => files.serve(req, files_options(s, handler), v)
+        "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
+        "mcp" => proxy.gateway(ctx.ups, req, handler, s, v)
+        "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
+        _ => msg.error_page(501)
+
+## `fastcgi`: a script runs on the FastCGI server; with `split`, any other
+## file under `root` is served as a static file.
+@allow("expr.match.3")
+fn fastcgi(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+) msg.Reply
+    sc := proxy.script_of(req, handler, s, v)
+    match sc
+        proxy.Script.Static(p) =>
+            mut r := req
+            r.path = p
+            mut o := files_options(s, handler)
+            o.try = []
+            files.serve(r, o, v)
+        _ => proxy.fastcgi(ctx.ups, req, handler, s, v, sc)
+
+## Whether the client may in: `deny` ranges refuse; once any `allow` is
+## set, only its ranges get in.
+fn allowed(s List[config.Setting], req msg.Request) bool
+    denies := config.find_all(s, "deny")
+    allows := config.find_all(s, "allow")
+    if denies.len() == 0 and allows.len() == 0
+        return true
+    ip := route.parse_ip(req.remote_ip()) else return false
+    for d in denies
+        if in_ranges(d, ip)
+            return false
+    if allows.len() == 0
+        return true
+    allows.any(|a| in_ranges(a, ip))
+
+fn in_ranges(st config.Setting, ip List[u8]) bool
+    words := [config.text_of(v) for v in config.many_of(st.get("from"))]
+    route.in_any(route.ranges_of(words), ip)
+
+## `respond STATUS [BODY]`.
+fn respond(st config.Setting, v route.Vars) msg.Reply
+    code := st.status("status", 200)
+    if st.has("body")
+        return msg.text(code, route.expand(st.text("body", ""), v))
+    if code >= 400
+        return msg.error_page(code)
+    msg.empty(code)
+
+## A redirect setting's reply. A target without a scheme or leading `/` is
+## a host: the request's path and query are kept (`redirect www.a -> a`).
+fn redirect_to(st config.Setting, req msg.Request, v route.Vars, keep bool) msg.Reply
+    code := st.status("status", 301)
+    to := route.expand(st.text("to", "/"), v)
+    if to.starts_with("/") or to.contains("://")
+        return msg.redirect(code, to)
+    msg.redirect(code, "{req.scheme()}://{to}{req.target}")
+
+## The options of a `files` handler from the settings in force.
+fn files_options(s List[config.Setting], h config.Setting) files.Options
+    mut root := text_setting(s, "root", "path", ".")
+    if h.has("path")
+        root = h.text("path", root)
+    mut o := files.Options(root: root)
+    if idx := config.find(s, "index")
+        o.index = idx.texts("names")
+    if t := config.find(s, "try")
+        o.try = t.texts("paths")
+    for c in h.children
+        match c.name
+            "browse" => o.browse = c.on("bool", false)
+            "precompressed" => o.precompressed = c.on("bool", false)
+            "etag" => o.etag = c.on("bool", true)
+            "hide" => o.hide = c.texts("patterns")
+            "index" => o.index = c.texts("names")
+            _ => continue
+    o
+
+## Headers, `expires`, HSTS and compression on the way out.
+fn finish(req msg.Request, s List[config.Setting], mut r msg.Reply)
+    if exp := config.find(s, "expires")
+        ms := exp.duration("max_age", -1)
+        if ms >= 0 and (r.status == 200 or r.status == 206 or r.status == 304)
+            r.set("cache-control", "max-age={ms / 1000}")
+            r.set("expires", msg.http_date(time.now_ms() + ms))
+    if req.tls
+        if h := config.find(s, "hsts")
+            ms := h.duration("max_age", -1)
+            if ms >= 0
+                r.set("strict-transport-security", "max-age={ms / 1000}")
+    for h in config.find_all(s, "header")
+        name := h.text("name", "")
+        if n := name.strip_prefix("-")
+            r.remove(n.to_lower())
+        else
+            r.set(name.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
+    if c := config.find(s, "compress")
+        compress_reply(req, c, mut r)
+
+## The text of `slot` of the setting `name`, or `fallback`.
+pub fn text_setting(s List[config.Setting], name str, slot str, fallback str) str
+    st := config.find(s, name) else return fallback
+    st.text(slot, fallback)

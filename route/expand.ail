@@ -1,0 +1,105 @@
+## Placeholders in setting values: `{host}`, `{uri}`, `{header.NAME}` and
+## the rest of the table in docs/config.md. `{{` and `}}` are literal braces.
+use msg
+
+## What placeholders are filled from.
+pub struct Vars
+    pub req msg.Request
+    pub captures List[str] = []
+    pub root str = ""
+    pub request_id str = ""
+
+## `t` with each placeholder replaced. An unknown placeholder is left as
+## written, so a typo shows in the output rather than vanishing (the
+## configuration check reports unknown names before this runs).
+pub fn expand(t str, v Vars) str
+    if not t.contains("\{")
+        return t.replace("}}", "}")
+    cs := t.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == '{'
+            if i + 1 < cs.len() and cs[i + 1] == '{'
+                out.push("\{")
+                i += 2
+                continue
+            mut j := i + 1
+            while j < cs.len() and cs[j] != '}'
+                j += 1
+            if j >= cs.len()
+                out.push(t.slice(i, cs.len()))
+                break
+            name := t.slice(i + 1, j)
+            out.push(value_of(name, v) else "\{{name}}")
+            i = j + 1
+            continue
+        if c == '}' and i + 1 < cs.len() and cs[i + 1] == '}'
+            out.push("}")
+            i += 2
+            continue
+        out.push(c.to_str())
+        i += 1
+    out.join("")
+
+## The value of one placeholder, or none when the name is unknown.
+pub fn value_of(name str, v Vars) str?
+    r := v.req
+    match name
+        "host" => r.host
+        "uri" => r.target
+        "path" => r.path
+        "query" => r.query
+        "query_suffix" => if r.query == "" then "" else "?{r.query}"
+        "scheme" => r.scheme()
+        "method" => r.method
+        "protocol" => r.version
+        "remote_ip" => r.remote_ip()
+        "remote_port" => r.remote_port()
+        "remote_user" => r.user
+        "country" => r.country
+        "server_port" => "{r.port}"
+        "forwarded_for" =>
+            if prior := r.header("x-forwarded-for")
+                return "{prior}, {r.remote_ip()}"
+            r.remote_ip()
+        "request_id" => v.request_id
+        "root" => v.root
+        "tls_version" => r.tls_version
+        "tls_client_name" => r.client_name
+        _ =>
+            if n := name.to_int()
+                if n >= 1 and n <= 9
+                    return if n < v.captures.len() then v.captures[n] else ""
+                return none
+            if h := name.strip_prefix("header.")
+                return r.header(h.to_lower()) else ""
+            if k := name.strip_prefix("cookie.")
+                return cookie_value(r, k) else ""
+            if k := name.strip_prefix("arg.")
+                return query_value(r.query, k) else ""
+            none
+
+@test fn placeholders_expand()
+    req := msg.Request(
+        method: "GET",
+        target: "/a?x=1",
+        path: "/a",
+        query: "x=1",
+        version: "HTTP/1.1",
+        headers: [
+            msg.Header(name: "user-agent", value: "t"),
+            msg.Header(name: "cookie", value: "s=9; k=v"),
+        ],
+        host: "ex.com",
+        peer: "10.0.0.1:5000",
+    )
+    v := Vars(req: req, captures: ["/a", "a"])
+    assert_eq(expand("https://\{host}\{uri}", v), "https://ex.com/a?x=1")
+    assert_eq(
+        expand("\{path}\{query_suffix} \{remote_ip}:\{remote_port}", v),
+        "/a?x=1 10.0.0.1:5000",
+    )
+    assert_eq(expand("\{header.User-Agent}/\{cookie.k}/\{arg.x}/\{1}", v), "t/v/1/a")
+    assert_eq(expand("\{\{literal}} \{nope}", v), "\{literal} \{nope}")

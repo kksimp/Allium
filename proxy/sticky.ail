@@ -1,0 +1,88 @@
+## Sticky sessions (spec 3.3): `sticky cookie NAME [ttl DURATION]` on a
+## proxy or upstream sends each client back to the backend that answered
+## it first, while that backend is up. The cookie holds a short hash of the
+## backend, not its address; when that backend is down or gone, the client
+## gets another one and a new cookie.
+use config
+use msg
+
+## The value that names backend `b` in a sticky cookie.
+fn sticky_value(b Backend) str
+    hash.sha256(b.key).slice(0, 16)
+
+## The cookie name of a `sticky` option, or "".
+fn sticky_name(opts List[config.Setting]) str
+    st := config.find(opts, "sticky") else return ""
+    st.text("name", "")
+
+## The value of cookie `name` in `req`, or "".
+fn cookie_of(req msg.Request, name str) str
+    for line in req.header_all("cookie")
+        for part in line.split(";")
+            p := part.trim()
+            eq := p.find("=") else continue
+            if p.slice(0, eq) == name
+                return p.slice(eq + 1, p.len())
+    ""
+
+## The index (into the group's backends) of the live backend the client's
+## cookie names, if any.
+fn sticky_pick(g Group, live List[int], req msg.Request) int?
+    name := sticky_name(g.opts)
+    if name == ""
+        return none
+    want := cookie_of(req, name)
+    if want == ""
+        return none
+    for i in live
+        if sticky_value(g.backends[i]) == want
+            return i
+    none
+
+## `r` with the cookie that sends the client back to `b`, unless it already
+## has it.
+fn sticky_reply(opts List[config.Setting], b Backend, req msg.Request, r msg.Reply) msg.Reply
+    name := sticky_name(opts)
+    if name == ""
+        return r
+    v := sticky_value(b)
+    if cookie_of(req, name) == v
+        return r
+    st := config.find(opts, "sticky") else return r
+    mut line := "{name}={v}; Path=/; HttpOnly; SameSite=Lax"
+    ttl := st.duration("ttl", 0)
+    if ttl > 0
+        line = "{line}; Max-Age={ttl / 1000}"
+    if req.tls
+        line = "{line}; Secure"
+    mut out := r
+    out.add("set-cookie", line)
+    out
+
+@test fn sticks_to_a_backend()
+    t := config.Target(scheme: "http", host: "a", port: 80)
+    g := Group(
+        name: "g",
+        backends: [Backend(target: t, key: "a:80"), Backend(target: t, key: "b:80")],
+        opts: [sticky_rule()],
+    )
+    mut req := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    assert(sticky_pick(g, [0, 1], req) == none)
+    r := sticky_reply(g.opts, g.backends[1], req, msg.text(200, "x"))
+    line := r.header("set-cookie") else ""
+    assert(line.starts_with("srv={sticky_value(g.backends[1])}; Path=/"))
+    assert(line.contains("Max-Age=3600"))
+    req.headers = [msg.Header(name: "cookie", value: "a=1; srv={sticky_value(g.backends[1])}")]
+    assert_eq(sticky_pick(g, [0, 1], req) else -1, 1)
+    assert_eq(sticky_pick(g, [0], req) else -1, -1)
+    assert(
+        sticky_reply(g.opts, g.backends[1], req, msg.text(200, "x")).header("set-cookie") == none,
+    )
+
+fn sticky_rule() config.Setting
+    c := config.parse(
+        ":80\n    proxy -> a:80\n        sticky cookie srv ttl 1h\n",
+        "t.conf",
+    ) else err
+        unreachable("{err}")
+    c.sites[0].settings[0].children[0]

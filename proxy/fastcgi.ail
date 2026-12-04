@@ -1,0 +1,488 @@
+## FastCGI (spec 3.3): `fastcgi [match] -> TARGET` sends requests to a
+## FastCGI server such as PHP-FPM, in the responder role of FastCGI 1.0.
+## Connections are kept open and reused (`FCGI_KEEP_CONN`), backends are
+## balanced and marked down like a proxy's, and the reply streams back as
+## it arrives.
+##
+## With `split SUFFIX` (`.php`), the request path names a script file under
+## `root`: the path is cut after the suffix into `SCRIPT_NAME` and
+## `PATH_INFO`, a directory gets its `index` file (`index.php` when none is
+## set), and `try` picks the first path that exists. A file that does not end
+## in the suffix is served as a static file, and a script that does not
+## exist is answered `404` here, so the FastCGI server is never asked to run
+## a file it should not. Without `split` the request goes to the server as
+## is, for FastCGI applications that are not scripts on disk.
+use config
+use http1
+use msg
+use route
+
+## Record types (FastCGI 1.0, section 8).
+FCGI_BEGIN := 1
+FCGI_END := 3
+FCGI_PARAMS := 4
+FCGI_STDIN := 5
+FCGI_STDOUT := 6
+FCGI_STDERR := 7
+## The largest content one record holds.
+FCGI_MAX := 65535
+## The reply's CGI headers may be this long.
+FCGI_HEAD_MAX := 65536
+## A reply up to this size is read whole, so it can be compressed.
+FCGI_WHOLE := 65536
+
+## What a request path names under a `fastcgi` handler with `split`.
+pub enum Script
+    ## Run this file: its path on disk, `SCRIPT_NAME` and `PATH_INFO`.
+    Run(file str, name str, info str)
+    ## A file that is not a script: serve it as is.
+    Static(path str)
+    ## Nothing to run or serve.
+    Missing
+
+## What `req` names under fastcgi setting `h` with `s` in force.
+pub fn script_of(req msg.Request, h config.Setting, s List[config.Setting], v route.Vars) Script
+    root := fcgi_root(h, s)
+    split := fcgi_split(h, s)
+    if split == ""
+        return Script.Run(file: "{root}{req.path}", name: req.path, info: "")
+    index := fcgi_index(h, s)
+    mut tries := [req.path]
+    if t := config.find(s, "try")
+        tries = [route.expand(p, v) for p in t.texts("paths")]
+    for p in tries
+        if p.starts_with("=")
+            return Script.Missing
+        got := resolve_script(root, p, split, index) else continue
+        return got
+    Script.Missing
+
+## One `try` entry (or the request path) resolved to a file, if it names one.
+fn resolve_script(root str, p0 str, split str, index List[str]) Script?
+    q := p0.find("?") else -1
+    p := if q >= 0 then p0.slice(0, q) else p0
+    if not p.starts_with("/") or not safe_path(p)
+        return none
+    mut name := p
+    mut info := ""
+    if at := p.find("{split}/")
+        name = p.slice(0, at + split.len())
+        info = p.slice(at + split.len(), p.len())
+    m := fs.metadata("{root}{name}") else return none
+    if m.is_dir
+        if info != ""
+            return none
+        dir := if name.ends_with("/") then name else "{name}/"
+        mut found := ""
+        for i in index
+            f := fs.metadata("{root}{dir}{i}") else continue
+            if not f.is_dir
+                found = "{dir}{i}"
+                break
+        if found == ""
+            return none
+        name = found
+    if not name.ends_with(split)
+        if info != ""
+            return none
+        return Script.Static(name)
+    Script.Run(file: "{root}{name}", name: name, info: info)
+
+## Refuses hidden segments (`.git`, `.env`; `.well-known` is fine),
+## backslashes and drive letters.
+fn safe_path(p str) bool
+    for seg in p.split("/")
+        if seg == ".." or seg.contains("\\") or seg.contains(":")
+            return false
+        if seg.starts_with(".") and seg != ".well-known"
+            return false
+    true
+
+fn fcgi_root(h config.Setting, s List[config.Setting]) str
+    st := config.find(h.children, "root") else config.find(s, "root") else return "."
+    mut r := st.text("path", ".")
+    while r.len() > 1 and r.ends_with("/")
+        r = r.slice(0, r.len() - 1)
+    r
+
+fn fcgi_split(h config.Setting, s List[config.Setting]) str
+    st := config.find(h.children, "split") else config.find(s, "split") else return ""
+    st.text("suffix", "")
+
+fn fcgi_index(h config.Setting, s List[config.Setting]) List[str]
+    st := config.find(h.children, "index") else config.find(s, "index") else return ["index.php"]
+    st.texts("names")
+
+## Sends `req` to the FastCGI, SCGI or uwsgi servers of setting `h` (by
+## its name) to run `sc`.
+@allow("expr.match.3")
+pub fn fastcgi(
+    pool Pool,
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+    sc Script,
+) msg.Reply
+    file, name, info := match sc
+        Script.Run(f, n, i) => (f, n, i)
+        _ => return msg.error_page(404)
+    g := group_of(pool, h)
+    if g.backends.len() == 0
+        return msg.error_page(502)
+    left := circuit_open(pool, g)
+    if left > 0
+        return circuit_reply(left)
+    params := cgi_params(req, h, s, v, file, name, info)
+    retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
+    mut tried := List[str]()
+    mut last := 502
+    for attempt in 0..retries + 1
+        if attempt > 0 and not retry_allowed(pool, g)
+            break
+        b := choose(pool, g, req, tried) else break
+        tried.push(b.key)
+        r := attempt_cgi(pool, g, b, req, params, h.name) else err
+            note_failure(pool, g, b)
+            last = if err.status == 504 then 504 else 502
+            if not err.retry
+                break
+            continue
+        note_success(pool, b)
+        note_outcome(pool, g, r.status >= 500)
+        return r
+    note_outcome(pool, g, true)
+    msg.error_page(last)
+
+fn attempt_cgi(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    params List[(str, str)],
+    proto str,
+) msg.Reply ! Failed
+    if proto == "fastcgi"
+        return fcgi_attempt(pool, g, b, req, params)
+    wire_attempt(pool, g, b, req, params, proto)
+
+## The CGI/1.1 variables (RFC 3875 4.1) for `req`, then the `param` lines.
+fn cgi_params(
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+    file str,
+    name str,
+    info str,
+) List[(str, str)]
+    root := fcgi_root(h, s)
+    mut p := [
+        ("GATEWAY_INTERFACE", "CGI/1.1"),
+        ("SERVER_SOFTWARE", "Allium"),
+        ("SERVER_PROTOCOL", req.version),
+        ("SERVER_NAME", req.host),
+        ("SERVER_PORT", "{req.port}"),
+        ("REQUEST_SCHEME", req.scheme()),
+        ("REQUEST_METHOD", req.method),
+        ("REQUEST_URI", req.target),
+        ("DOCUMENT_URI", req.path),
+        ("DOCUMENT_ROOT", root),
+        ("SCRIPT_FILENAME", file),
+        ("SCRIPT_NAME", name),
+        ("PATH_INFO", info),
+        ("QUERY_STRING", req.query),
+        ("REMOTE_ADDR", req.remote_ip()),
+        ("REMOTE_PORT", req.remote_port()),
+        ("REMOTE_USER", req.user),
+        ("CONTENT_TYPE", req.header("content-type") else ""),
+        ("CONTENT_LENGTH", if req.body.len() > 0 then "{req.body.len()}" else ""),
+        # PHP built with force-cgi-redirect refuses to run without it.
+        ("REDIRECT_STATUS", "200"),
+    ]
+    if info != ""
+        p.push(("PATH_TRANSLATED", "{root}{info}"))
+    if req.scheme() == "https"
+        p.push(("HTTPS", "on"))
+    for hd in req.headers
+        if hd.name == "content-type" or hd.name == "content-length" or hd.name == "proxy"
+            continue
+        # `Proxy` is dropped (httpoxy, CVE-2016-5385); `_` in a name would
+        # let a header pose as another.
+        if hd.name.contains("_")
+            continue
+        var := "HTTP_{hd.name.to_upper().replace("-", "_")}"
+        # A header sent more than once becomes one variable (RFC 3875
+        # 4.1.18), its values joined as HTTP/2 joins cookies.
+        mut joined := false
+        for i in 0..p.len()
+            if p[i].0 == var
+                sep := if hd.name == "cookie" then "; " else ", "
+                p[i] = (var, "{p[i].1}{sep}{hd.value}")
+                joined = true
+                break
+        if not joined
+            p.push((var, hd.value))
+    if req.host != "" and not req.headers.any(|x| x.name == "host")
+        p.push(("HTTP_HOST", req.host))
+    for st in config.find_all(h.children, "param")
+        key := st.text("name", "")
+        val := route.expand(st.text("value", ""), v)
+        p = [x for x in p if x.0 != key]
+        p.push((key, val))
+    p
+
+## A record of `type` for request 1, with `content` (at most FCGI_MAX).
+fn record(mut out List[u8], kind int, content bytes)
+    out.push(1)
+    out.push(kind.to_u8())
+    out.push_u16_be(1)
+    out.push_u16_be(content.len())
+    out.push(0)
+    out.push(0)
+    out.push_bytes(content)
+
+## A name-value pair's length (FastCGI 1.0, section 3.4).
+fn nv_len(mut out List[u8], n int)
+    if n < 128
+        out.push(n.to_u8())
+    else
+        out.push(((n >> 24) | 128).to_u8())
+        out.push(((n >> 16) & 255).to_u8())
+        out.push(((n >> 8) & 255).to_u8())
+        out.push((n & 255).to_u8())
+
+## The records of one request: begin, params, stdin.
+fn request_records(params List[(str, str)], body bytes) bytes
+    mut out := List[u8]()
+    # Responder role, keep the connection.
+    record(mut out, FCGI_BEGIN, bytes.from_list([0, 1, 1, 0, 0, 0, 0, 0]))
+    mut pv := List[u8]()
+    for kv in params
+        k := kv.0.to_bytes()
+        x := kv.1.to_bytes()
+        nv_len(mut pv, k.len())
+        nv_len(mut pv, x.len())
+        pv.push_bytes(k)
+        pv.push_bytes(x)
+    all := bytes.from_list(pv)
+    mut i := 0
+    while i < all.len()
+        j := if all.len() - i > FCGI_MAX then i + FCGI_MAX else all.len()
+        record(mut out, FCGI_PARAMS, all[i..j])
+        i = j
+    record(mut out, FCGI_PARAMS, b"")
+    i = 0
+    while i < body.len()
+        j := if body.len() - i > FCGI_MAX then i + FCGI_MAX else body.len()
+        record(mut out, FCGI_STDIN, body[i..j])
+        i = j
+    record(mut out, FCGI_STDIN, b"")
+    bytes.from_list(out)
+
+## One record read: its type and content; type 0 when the server closed.
+struct Rec
+    kind int
+    content bytes
+
+fn read_record(mut rd http1.Reader) Rec ! str
+    head := rd.exact(8) else err
+        return "{err}"
+    n := (head[4].to_int() << 8) | head[5].to_int()
+    pad := head[6].to_int()
+    mut content := b""
+    if n > 0
+        content = rd.exact(n) else err
+            return "{err}"
+    if pad > 0
+        _ := rd.exact(pad) else err
+            return "{err}"
+    Rec(kind: head[1].to_int(), content: content)
+
+## The reply stream: STDOUT records until END_REQUEST.
+struct FcgiUp
+    rd http1.Reader
+    ended bool = false
+    ## Bytes read past the headers, not yet sent.
+    early bytes = b""
+    key str
+
+## One attempt against backend `b`.
+fn fcgi_attempt(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    params List[(str, str)],
+) msg.Reply ! Failed
+    conn := connect(pool, b, g.opts)?
+    begin(pool, b)
+    mut rd := http1.reader(conn)
+    rd.read_ms = dur_opt(g.opts, "read_timeout", READ_MS)
+    conn.set_timeout(rd.read_ms)
+    conn.write_bytes(request_records(params, req.body)) else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "write to {b.key}: {err}", true)
+    # The CGI headers, then as much of the body as is small.
+    mut out := List[u8]()
+    mut ended := false
+    mut head_end := -1
+    while true
+        r := read_record(mut rd) else err
+            end(pool, b)
+            conn.close()
+            return failed(502, "{b.key}: {err}", out.len() == 0)
+        if r.kind == FCGI_STDOUT
+            out.push_bytes(r.content)
+        elif r.kind == FCGI_STDERR
+            io.eprint("fastcgi {b.key}: {r.content.text().trim()}")
+        elif r.kind == FCGI_END
+            ended = true
+            break
+        if head_end < 0
+            head_end = blank_line(out)
+            if head_end < 0 and out.len() > FCGI_HEAD_MAX
+                end(pool, b)
+                conn.close()
+                return failed(502, "{b.key}: the reply headers are too long", false)
+        if head_end >= 0 and out.len() - head_end > FCGI_WHOLE
+            break
+    all := bytes.from_list(out)
+    if head_end < 0
+        end(pool, b)
+        conn.close()
+        return failed(502, "{b.key}: the reply has no header end", false)
+    mut r := cgi_reply(all[0..head_end])
+    r.handler = "fastcgi"
+    r.upstream = b.target.text()
+    body := all[head_end..]
+    if ended
+        r.body = if body.len() > 0 then msg.Body.Data(body) else msg.Body.Empty
+        r.length = body.len()
+        finish_conn(pool, b, conn, rd.pending() == 0)
+        end(pool, b)
+        return r
+    st := ref FcgiUp(rd: rd, early: body, key: b.key)
+    r.length = -1
+    r.body = msg.Body.Stream(msg.Source(
+        next: || fcgi_next(st),
+        done: |ok| fcgi_done(pool, b, st, ok),
+    ))
+    r
+
+## Where the header block of `out` ends (after its blank line), or -1.
+pub fn blank_line(out List[u8]) int
+    n := out.len()
+    for i in 0..n
+        if out[i] != 10
+            continue
+        if i + 1 < n and out[i + 1] == 10
+            return i + 2
+        if i + 2 < n and out[i + 1] == 13 and out[i + 2] == 10
+            return i + 3
+    -1
+
+## The reply the CGI headers describe (RFC 3875 6.3): `Status`, or `302`
+## for a `Location` alone, else `200`.
+pub fn cgi_reply(head bytes) msg.Reply
+    mut r := msg.Reply(status: 200)
+    mut status := 0
+    for line in head.text().lines()
+        t := line.trim_end()
+        if t == ""
+            continue
+        i := t.find(":") else continue
+        name := t.slice(0, i).trim().to_lower()
+        value := t.slice(i + 1, t.len()).trim()
+        if name == "status"
+            code := value.split(" ")[0]
+            status = code.to_int() else 0
+            continue
+        if HOP.contains(name) or name == "content-length"
+            continue
+        r.headers.push(msg.Header(name: name, value: value))
+    if status >= 100 and status <= 999
+        r.status = status
+    elif r.headers.any(|x| x.name == "location")
+        r.status = 302
+    r
+
+fn fcgi_next(st ref FcgiUp) bytes ! str
+    if st.early.len() > 0
+        e := st.early
+        st.early = b""
+        return e
+    while not st.ended
+        r := read_record(mut st.rd)?
+        if r.kind == FCGI_STDOUT and r.content.len() > 0
+            return r.content
+        if r.kind == FCGI_STDERR
+            io.eprint("fastcgi {st.key}: {r.content.text().trim()}")
+        if r.kind == FCGI_END
+            st.ended = true
+    b""
+
+fn fcgi_done(pool Pool, b Backend, st ref FcgiUp, ok bool)
+    finish_conn(pool, b, st.rd.conn, ok and st.ended and st.rd.pending() == 0)
+    end(pool, b)
+
+fn fcgi_req(path str) msg.Request
+    msg.Request(
+        method: "GET",
+        target: path,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        host: "a.test",
+    )
+
+@test fn cgi_headers()
+    r := cgi_reply("Status: 404 Not Found\r\nContent-Type: text/html\r\nX-A: 1\r\n\r\n".to_bytes())
+    assert_eq(r.status, 404)
+    assert_eq(r.header("content-type") else "", "text/html")
+    loc := cgi_reply("Location: /x\n\n".to_bytes())
+    assert_eq(loc.status, 302)
+    assert_eq(blank_line("A: 1\r\n\r\nbody".to_bytes().to_list()), 8)
+    assert_eq(blank_line("A: 1\n\nbody".to_bytes().to_list()), 6)
+    assert_eq(blank_line("A: 1\r\n".to_bytes().to_list()), -1)
+
+@test fn records_round_trip()
+    big := "v".repeat(300)
+    raw := request_records([("A", "1"), ("LONG", big)], b"hi")
+    # BEGIN_REQUEST: version 1, type 1, id 1, 8 bytes, responder, keep.
+    assert_eq(raw[0..8].hex(), "0101000100080000")
+    assert_eq(raw[8..16].hex(), "0001010000000000")
+    # PARAMS: 1 + 1 + 1 + 1, then 1 + 4 + 4 + 300 bytes.
+    assert_eq(raw[16..24].hex(), "0104000101390000")
+
+fn show_script(sc Script) str
+    match sc
+        Script.Run(_, n, i) => "run {n} {i}"
+        Script.Static(p) => "static {p}"
+        Script.Missing => "missing"
+
+fn php_site(dir str) !
+    fs.make_dir("{dir}/blog")?
+    for f in ["index.php", "blog/index.php", "style.css", ".env"]
+        fs.write_text("{dir}/{f}", "x")?
+
+@needs(fs) @test fn scripts_resolve()
+    dir := "{fs.temp_dir()}/allium-fcgi-{crypto.random_bytes(4).hex()}"
+    php_site(dir) else err
+        unreachable("{err}")
+    c := config.parse(
+        ":80\n    root {dir}\n    fastcgi -> 127.0.0.1:9000\n        split .php\n",
+        "t.conf",
+    ) else err
+        unreachable("{err}")
+    s := c.sites[0].settings
+    h := config.find(s, "fastcgi") else unreachable("fastcgi")
+    show := |p str| show_script(script_of(fcgi_req(p), h, s, route.Vars(req: fcgi_req(p))))
+    assert_eq(show("/"), "run /index.php ")
+    assert_eq(show("/index.php/a/b"), "run /index.php /a/b")
+    assert_eq(show("/blog/"), "run /blog/index.php ")
+    assert_eq(show("/style.css"), "static /style.css")
+    assert_eq(show("/nope.php"), "missing")
+    assert_eq(show("/.env"), "missing")
+    assert_eq(show("/style.css/x.php"), "missing")

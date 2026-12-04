@@ -74,8 +74,11 @@ pub fn ensure(
 ) Result ! AutoError
     s := st.load_state(iss.directory, names) else err
         return AutoError.Storage(err: err)
-    have := st.load_cert(iss.directory, names) else err
+    stored := st.load_cert(iss.directory, names) else err
         return AutoError.Storage(err: err)
+    # A stored certificate that lacks a name (a reload added one to the
+    # set) is replaced by a new order, not renewed.
+    have := if covers(stored, names) then stored else none
     d := due(s, have != none, now)
     if d == Decision.Wait or d == Decision.BackingOff
         chain, key := have else ("", "")
@@ -87,6 +90,12 @@ pub fn ensure(
         return err
     st.unlock(l)
     out
+
+## Whether the stored certificate names every name in `names`.
+fn covers(stored (str, str)?, names List[str]) bool
+    chain, _ := stored else return false
+    info := stdacme.cert_info(chain) else return false
+    names.all(|n| info.names.contains(n.to_lower()))
 
 fn renew(
     st Store,

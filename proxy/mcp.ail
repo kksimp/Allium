@@ -1,0 +1,189 @@
+## The MCP gateway (spec 3.12): `mcp -> TARGET...` proxies Model Context
+## Protocol servers over Streamable HTTP (JSON-RPC in `POST` bodies, replies
+## as JSON or Server-Sent Events) with everything a `proxy` has, and limits
+## which tools may be used: `allow_tools` and `deny_tools`. A call to a tool
+## that is not allowed never reaches the server; it is answered with a
+## JSON-RPC error. A `tools/list` reply has the tools that are not allowed
+## taken out, so agents are not offered them.
+use config
+use msg
+use route
+
+## The JSON-RPC error code for a refused tool call (invalid params, as MCP
+## answers an unknown tool).
+REFUSED := -32602
+
+## Sends `req` to the MCP servers of setting `h`, minding the tool lists.
+pub fn gateway(
+    pool Pool,
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply
+    tools := Tools(allow: child_list(h, "allow_tools"), deny: child_list(h, "deny_tools"))
+    if not tools.limited()
+        return forward(pool, req, h, s, v)
+    lists := req.method == "POST" and calls_list(req.body)
+    if req.method == "POST"
+        if r := refusal(tools, req.body)
+            return r
+    r := forward(pool, req, h, s, v)
+    if not lists
+        return r
+    filtered(tools, r)
+
+struct Tools
+    allow List[str]
+    deny List[str]
+
+fn Tools.limited(self) bool
+    self.allow.len() > 0 or self.deny.len() > 0
+
+fn Tools.allows(self, name str) bool
+    if self.deny.contains(name)
+        return false
+    self.allow.len() == 0 or self.allow.contains(name)
+
+fn child_list(h config.Setting, name str) List[str]
+    mut out := List[str]()
+    for st in config.find_all(h.children, name)
+        out.extend(st.texts("names"))
+    out
+
+## The messages of a JSON-RPC body: one object, or a batch.
+@allow("expr.match.3") fn messages(body bytes) List[Json]
+    doc := parse_json(body.text()) else return []
+    match doc
+        Json.Arr(items) => items
+        Json.Obj(_) => [doc]
+        _ => []
+
+fn calls_list(body bytes) bool
+    messages(body).any(|m| (m.str("method") else "") == "tools/list")
+
+## The JSON-RPC error answer when the body calls a tool that is not
+## allowed. In a batch, one refused call refuses the batch.
+fn refusal(tools Tools, body bytes) msg.Reply?
+    for m in messages(body)
+        if (m.str("method") else "") != "tools/call"
+            continue
+        params := m.get("params") else continue
+        name := params.str("name") else continue
+        if tools.allows(name)
+            continue
+        mut err := Json.Obj([])
+        err.set("code", Json.Num(REFUSED.to_float()))
+        err.set("message", Json.Str("the tool {name} is not allowed through this gateway"))
+        mut out := Json.Obj([])
+        out.set("jsonrpc", Json.Str("2.0"))
+        out.set("id", m.get("id") else Json.Null)
+        out.set("error", err)
+        return msg.data(200, "application/json", out.to_text().to_bytes())
+    none
+
+## `r` with the tools that are not allowed taken out of every `tools/list`
+## result, in a JSON body or in each event of a stream.
+@allow("expr.match.3") fn filtered(tools Tools, r msg.Reply) msg.Reply
+    mut out := r
+    match r.body
+        msg.Body.Data(b) =>
+            text := b.text()
+            fixed := if is_stream(r) then filter_events(tools, text) else filter_doc(tools, text)
+            out.body = msg.Body.Data(fixed.to_bytes())
+            out.length = fixed.byte_len()
+        msg.Body.Stream(src) =>
+            out.body = msg.Body.Stream(event_filter(tools, src))
+            out.length = -1
+        _ => return r
+    out
+
+fn is_stream(r msg.Reply) bool
+    (r.header("content-type") else "").to_lower().starts_with("text/event-stream")
+
+## One JSON-RPC reply (or batch) with its tool lists filtered.
+@allow("expr.match.3") fn filter_doc(tools Tools, text str) str
+    doc := parse_json(text) else return text
+    match doc
+        Json.Arr(items) => Json.Arr([filter_reply(tools, x) for x in items]).to_text()
+        _ => filter_reply(tools, doc).to_text()
+
+@allow("expr.match.3") fn filter_reply(tools Tools, m Json) Json
+    result := m.get("result") else return m
+    list := result.get("tools") else return m
+    kept := match list
+        Json.Arr(items) => [t for t in items if tools.allows(t.str("name") else "")]
+        _ => return m
+    mut res := result
+    res.set("tools", Json.Arr(kept))
+    mut out := m
+    out.set("result", res)
+    out
+
+## Every `data:` line of an event stream with its tool lists filtered.
+fn filter_events(tools Tools, text str) str
+    mut out := List[str]()
+    for line in text.split("\n")
+        if data := line.strip_prefix("data:")
+            out.push("data: {filter_doc(tools, data.trim())}")
+        else
+            out.push(line)
+    out.join("\n")
+
+struct Lines
+    pending str = ""
+    ended bool = false
+
+## A stream filtered line by line: whole lines pass at once, a part line
+## waits for its end.
+fn event_filter(tools Tools, src msg.Source) msg.Source
+    st := ref Lines()
+    msg.Source(next: || filter_next(tools, st, src), done: src.done)
+
+fn filter_next(tools Tools, st ref Lines, src msg.Source) bytes ! str
+    if st.ended
+        return b""
+    f := src.next
+    while true
+        p := f()?
+        if p.len() == 0
+            st.ended = true
+            rest := st.pending
+            st.pending = ""
+            return filter_events(tools, rest).to_bytes()
+        text := "{st.pending}{p.text()}"
+        cut := text.rfind("\n") else -1
+        if cut < 0
+            st.pending = text
+            continue
+        st.pending = text.slice(cut + 1, text.len())
+        return "{filter_events(tools, text.slice(0, cut))}\n".to_bytes()
+    b""
+
+fn tools_of(allow List[str], deny List[str]) Tools
+    Tools(allow: allow, deny: deny)
+
+@test fn refuses_tools()
+    t := tools_of(["search", "read"], ["delete"])
+    call := "\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":\{\"name\":\"delete\",\"arguments\":\{}}}"
+    r := refusal(t, call.to_bytes()) else msg.empty(0)
+    assert_eq(r.status, 200)
+    body := text_of(r)
+    assert(body.contains("\"id\":7"))
+    assert(body.contains("-32602"))
+    ok := "\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":\{\"name\":\"search\"}}"
+    assert_eq((refusal(t, ok.to_bytes()) else msg.empty(0)).status, 0)
+
+@test fn filters_lists()
+    t := tools_of([], ["delete"])
+    reply := "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\{\"tools\":[\{\"name\":\"search\"},\{\"name\":\"delete\"}]}}"
+    got := filter_doc(t, reply)
+    assert(got.contains("search"))
+    assert(not got.contains("delete"))
+    sse := "event: message\ndata: {reply}\n\n"
+    assert(not filter_events(t, sse).contains("delete"))
+
+@allow("expr.match.3") fn text_of(r msg.Reply) str
+    match r.body
+        msg.Body.Data(b) => b.text()
+        _ => ""

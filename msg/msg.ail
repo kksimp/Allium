@@ -1,0 +1,365 @@
+## HTTP messages as the server sees them: the request after parsing, the
+## reply a handler builds, and the helpers every protocol shares (status
+## texts, HTTP dates, media types). HTTP/1.1 (`http1`) and HTTP/2 both turn
+## their wire format into a `Request` and write a `Reply` back, so handlers
+## never see the protocol.
+
+## One header field. Names are lower case; values are as received, without
+## the whitespace around them.
+pub struct Header
+    pub name str
+    pub value str
+
+## A request, after its head has been read and checked.
+pub struct Request
+    pub method str
+    ## The request target exactly as the client sent it: `/a%20b?x=1`.
+    pub target str
+    ## The path, percent-decoded and with `.` and `..` segments resolved;
+    ## always starts with `/`.
+    pub path str
+    ## The query without its `?`, undecoded; "" when there is none.
+    pub query str
+    ## `HTTP/1.0`, `HTTP/1.1` or `HTTP/2`.
+    pub version str
+    pub headers List[Header] = []
+    ## The host the request is for, lower case and without its port.
+    pub host str = ""
+    ## The request body, read in full (bounded by `max_body`).
+    pub body bytes = b""
+    ## On a route with `stream_requests on`, the body as it arrives instead
+    ## (and `body` is empty): read by the proxy while it sends.
+    pub upload Upload? = none
+    ## The client's address and port, `ip:port`.
+    pub peer str = ""
+    ## The client's country (ISO code) from the `geoip` database, or "".
+    pub country str = ""
+    ## The connection's own address when `peer` came from a trusted proxy's
+    ## forwarding header (server/realip.ail), else "".
+    pub direct str = ""
+    ## Allium's own address on the connection, `ip:port`.
+    pub local str = ""
+    ## Whether the connection is TLS.
+    pub tls bool = false
+    ## The port the request arrived on.
+    pub port int = 0
+    ## The TLS version (`1.3`, `1.2`) or "".
+    pub tls_version str = ""
+    ## The common name of the client certificate, when the port asks for
+    ## one (`client_ca`) and the client sent one.
+    pub client_name str = ""
+    ## When the request's head was complete, from `time.mono_ns()`.
+    pub start_ns int = 0
+    ## The user `auth` let in, or "".
+    pub user str = ""
+    ## Tracing (`tracing`): Allium's span as `TRACE-SPAN-FLAGS`, and the
+    ## caller's span id; "" when not traced.
+    pub trace str = ""
+    pub trace_parent str = ""
+
+## The first value of header `name` (lower case), if present.
+pub fn Request.header(self, name str) str?
+    for h in self.headers
+        if h.name == name
+            return h.value
+    none
+
+## Every value of header `name`, in order.
+pub fn Request.header_all(self, name str) List[str]
+    [h.value for h in self.headers if h.name == name]
+
+## Whether header `name` holds `token` in its comma-separated list,
+## ignoring case: `Connection: keep-alive, Upgrade` holds `upgrade`.
+pub fn Request.has_token(self, name str, token str) bool
+    for h in self.headers
+        if h.name == name and token_in(h.value, token)
+            return true
+    false
+
+## The client's IP address, without the port.
+pub fn Request.remote_ip(self) str
+    ip_of(self.peer)
+
+## Whether this is an HTTP/1.1 WebSocket opening handshake (RFC 6455
+## 4.1): a GET with `Connection: upgrade` and `Upgrade: websocket`.
+pub fn Request.wants_websocket(self) bool
+    self.method == "GET" and self.version == "HTTP/1.1" and self.has_token(
+        "connection",
+        "upgrade",
+    ) and self.has_token("upgrade", "websocket")
+
+## The client's port.
+pub fn Request.remote_port(self) str
+    i := self.peer.rfind(":") else return ""
+    self.peer.slice(i + 1, self.peer.len())
+
+## `http` or `https`.
+pub fn Request.scheme(self) str
+    if self.tls then "https" else "http"
+
+## The path and query as the client sent them.
+pub fn Request.uri(self) str
+    self.target
+
+## The IP address of `peer` (`ip:port` or `[v6]:port`).
+pub fn ip_of(peer str) str
+    i := peer.rfind(":") else return peer
+    ip := peer.slice(0, i)
+    if ip.starts_with("[") and ip.ends_with("]")
+        return ip.slice(1, ip.len() - 1)
+    ip
+
+## Whether a comma-separated header value holds `token`, ignoring case.
+pub fn token_in(value str, token str) bool
+    for part in value.split(",")
+        if part.trim().to_lower() == token
+            return true
+    false
+
+## What a reply's body is.
+pub enum Body
+    Empty
+    ## Bytes in memory.
+    Data(b bytes)
+    ## `length` bytes of the open file `fd` from `offset`. The writer sends
+    ## them (with `sendfile` where it can) and then closes `fd`.
+    File(fd int, path str, offset int, length int)
+    ## Several byte ranges of one file, as `multipart/byteranges` (RFC 9110
+    ## 14.6): the parts are written between `bounds`.
+    Ranges(fd int, path str, parts List[Part], tail str)
+    ## A body read from a backend as it arrives.
+    Stream(src Source)
+
+## One part of a `multipart/byteranges` body: its header text, then
+## `length` bytes of the file from `offset`.
+pub struct Part
+    pub head str
+    pub offset int
+    pub length int
+
+## A body that is produced while it is sent: each call of `next` gives the
+## next piece, and an empty piece ends it. `done` runs once afterwards with
+## whether the whole body was read.
+pub struct Source
+    pub next fn() bytes ! str
+    pub done fn(bool)
+
+## A request body read while it is sent on (`stream_requests on`).
+pub struct Upload
+    pub src Source
+    ## The body's length, or -1 when the client sent it chunked.
+    pub length int
+
+## A connection taken over by a `101 Switching Protocols` reply: once the
+## reply is sent, bytes go both ways between the client and `conn`
+## unchanged. `early` is what the backend sent after its reply head, and
+## `done` runs once when the tunnel ends.
+pub struct Tunnel
+    pub conn net.Conn
+    pub early bytes
+    ## Idle limit: the tunnel closes after this long with no byte either way.
+    pub idle_ms int
+    pub done fn()
+
+## Trailers that are known only once a body has been read.
+pub struct Trailers
+    pub cell Mutex[List[Header]]
+
+## A reply: what a handler returns and a protocol writer sends.
+pub struct Reply
+    pub status int
+    pub headers List[Header] = []
+    pub body Body = Body.Empty
+    ## The body's length in bytes, or -1 when it is not known in advance
+    ## (a stream: HTTP/1.1 then sends it chunked).
+    pub length int = 0
+    ## Set by the handler that made it, for logs: `files`, `proxy` and so on.
+    pub handler str = ""
+    ## The backend that answered, for logs.
+    pub upstream str = ""
+    ## Set on a `101` reply that switches the connection to a tunnel.
+    pub tunnel Tunnel? = none
+    ## The user `auth` let in, for logs.
+    pub user str = ""
+    ## Trailers to send after the body (to HTTP/2 clients), which the
+    ## body's source fills in when it ends: an HTTP/2 backend's, for gRPC.
+    pub trailers Trailers? = none
+
+## A reply with a text body.
+pub fn text(status int, body str) Reply
+    b := body.to_bytes()
+    Reply(
+        status: status,
+        headers: [Header(name: "content-type", value: "text/plain; charset=utf-8")],
+        body: Body.Data(b),
+        length: b.len(),
+    )
+
+## A reply with no body.
+pub fn empty(status int) Reply
+    Reply(status: status)
+
+## A reply with `data` as its body and `ctype` as its type.
+pub fn data(status int, ctype str, b bytes) Reply
+    Reply(
+        status: status,
+        headers: [Header(name: "content-type", value: ctype)],
+        body: Body.Data(b),
+        length: b.len(),
+    )
+
+## The standard error page for `status`: a short HTML document.
+pub fn error_page(status int) Reply
+    t := status_text(status)
+    page := "<!doctype html>\n<html><head><title>{status} {t}</title></head>\n<body><h1>{status} {t}</h1><hr><p>allium</p></body></html>\n"
+    data(status, "text/html; charset=utf-8", page.to_bytes())
+
+## A redirect to `location`.
+pub fn redirect(status int, location str) Reply
+    mut r := error_page(status)
+    r.headers.push(Header(name: "location", value: location))
+    r
+
+## The value of header `name` (lower case) in the reply.
+pub fn Reply.header(self, name str) str?
+    for h in self.headers
+        if h.name == name
+            return h.value
+    none
+
+## Sets header `name` (lower case) to `value`, replacing every earlier value.
+pub fn Reply.set(mut self, name str, value str)
+    self.headers = self.headers.filter(|h| h.name != name)
+    self.headers.push(Header(name: name, value: value))
+
+## Adds a value of header `name`, keeping the others.
+pub fn Reply.add(mut self, name str, value str)
+    self.headers.push(Header(name: name, value: value))
+
+## Removes header `name`.
+pub fn Reply.remove(mut self, name str)
+    self.headers = self.headers.filter(|h| h.name != name)
+
+## Whether a reply to `method` with `status` carries no body on the wire
+## (RFC 9110 6.4.1): HEAD, 1xx, 204 and 304.
+pub fn bodiless(method str, status int) bool
+    method == "HEAD" or status < 200 or status == 204 or status == 304
+
+## The reason phrase for a status code.
+pub fn status_text(code int) str
+    match code
+        100 => "Continue"
+        101 => "Switching Protocols"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a Teapot"
+        421 => "Misdirected Request"
+        426 => "Upgrade Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        _ => "Status {code}"
+
+DAYS := ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+## An HTTP date (RFC 9110 5.6.7, IMF-fixdate) for `ms` milliseconds since
+## 1970: `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(ms int) str
+    secs := ms / 1000
+    days := secs / 86400
+    rem := secs % 86400
+    y, m, d := civil(days)
+    hh := rem / 3600
+    mm := (rem % 3600) / 60
+    ss := rem % 60
+    "{DAYS[days % 7]}, {d:02} {MONTHS[m - 1]} {y} {hh:02}:{mm:02}:{ss:02} GMT"
+
+## The year, month and day of `days` since 1970-01-01 (H. Hinnant's
+## civil_from_days).
+fn civil(days int)(int, int, int)
+    z := days + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := if mp < 10 then mp + 3 else mp - 9
+    y := yoe + era * 400 + (if m <= 2 then 1 else 0)
+    (y, m, d)
+
+## Days since 1970-01-01 of a date (H. Hinnant's days_from_civil).
+fn days_of(y0 int, m int, d int) int
+    y := if m <= 2 then y0 - 1 else y0
+    era := y / 400
+    yoe := y - era * 400
+    mp := if m > 2 then m - 3 else m + 9
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+
+## Milliseconds since 1970 of an IMF-fixdate, or none when `s` is not one.
+## Only the fixed form is read; RFC 9110 lets a server ignore the obsolete
+## forms in conditional headers.
+pub fn parse_http_date(s str) int?
+    w := s.trim().split(" ")
+    if w.len() != 6 or w[5] != "GMT" or not w[0].ends_with(",")
+        return none
+    d := w[1].to_int()?
+    mi := MONTHS.index_of(w[2])?
+    y := w[3].to_int()?
+    t := w[4].split(":")
+    if t.len() != 3
+        return none
+    hh := t[0].to_int()?
+    mm := t[1].to_int()?
+    ss := t[2].to_int()?
+    if d < 1 or d > 31 or hh > 23 or mm > 59 or ss > 60
+        return none
+    (days_of(y, mi + 1, d) * 86400 + hh * 3600 + mm * 60 + ss) * 1000
+
+@test fn dates_round_trip()
+    assert_eq(http_date(784111777000), "Sun, 06 Nov 1994 08:49:37 GMT")
+    assert_eq(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT")
+    assert_eq(http_date(951782400000), "Tue, 29 Feb 2000 00:00:00 GMT")
+    assert_eq(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), 784111777000)
+    assert_eq(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), none)
+    assert_eq(parse_http_date(http_date(1733300000000)), 1733300000000)
+
+@test fn tokens_ignore_case_and_spaces()
+    assert(token_in("keep-alive, Upgrade", "upgrade"))
+    assert(not token_in("keep-alive", "close"))
+    assert_eq(ip_of("[::1]:8080"), "::1")
+    assert_eq(ip_of("10.0.0.1:5"), "10.0.0.1")

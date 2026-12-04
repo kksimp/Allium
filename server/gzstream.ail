@@ -1,0 +1,107 @@
+## Gzip for bodies whose length is not known in advance (spec 3.5): each
+## piece of the body is compressed as it passes, as one DEFLATE stream with
+## a sync flush after every piece (`std.compress.17`), so nothing waits for
+## the end of the body. The gzip wrapper is RFC 1952.
+use msg
+
+## The gzip header: magic, DEFLATE, no flags, no time, unknown OS.
+HEADER := b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+
+## Matches reach back this far into the bytes already compressed.
+WINDOW := 32768
+
+struct Gz
+    inner msg.Source
+    history bytes = b""
+    crc int = 0
+    size int = 0
+    started bool = false
+    ended bool = false
+    table List[int]
+
+## `inner`, gzip-compressed piece by piece.
+pub fn gzip_source(inner msg.Source) msg.Source
+    st := ref Gz(inner: inner, table: crc_table())
+    msg.Source(next: || gz_next(st), done: |ok| gz_done(st, ok))
+
+fn gz_next(st ref Gz) bytes ! str
+    if st.ended
+        return b""
+    f := st.inner.next
+    piece := f()?
+    mut out := List[u8]()
+    if not st.started
+        out.push_bytes(HEADER)
+        st.started = true
+    if piece.len() == 0
+        # The final empty block, then CRC-32 and size (RFC 1952 2.3.1).
+        out.push_bytes(b"\x03\x00")
+        out.push_u32_le(st.crc)
+        out.push_u32_le(st.size & 0xffffffff)
+        st.ended = true
+        return bytes.from_list(out)
+    out.push_bytes(compress.deflate_flush(piece, st.history))
+    st.crc = crc_update(st.table, st.crc, piece)
+    st.size += piece.len()
+    joined := st.history + piece
+    st.history = if joined.len() > WINDOW then joined[joined.len() - WINDOW..] else joined
+    bytes.from_list(out)
+
+fn gz_done(st ref Gz, ok bool)
+    f := st.inner.done
+    f(ok)
+
+## The CRC-32 table of RFC 1952 (polynomial 0xedb88320).
+fn crc_table() List[int]
+    mut t := List[int]()
+    for n in 0..256
+        mut c := n
+        for _ in 0..8
+            c = if (c & 1) == 1 then 0xedb88320 ^ (c >> 1) else c >> 1
+        t.push(c)
+    t
+
+## The CRC-32 of the bytes so far, `crc`, extended by `data`.
+fn crc_update(t List[int], crc int, data bytes) int
+    mut c := crc ^ 0xffffffff
+    for b in data
+        c = t[(c ^ b.to_int()) & 0xff] ^ (c >> 8)
+    c ^ 0xffffffff
+
+@test fn crc_matches_std()
+    t := crc_table()
+    assert_eq(crc_update(t, 0, b"123456789"), 3421780262)
+    assert_eq(crc_update(t, crc_update(t, 0, b"1234"), b"56789"), 3421780262)
+
+@test fn stream_is_valid_gzip()
+    parts := [b"hello hello ", b"", b"world world world"]
+    i := ref Ix(n: 0)
+    src := msg.Source(next: || next_of(parts, i), done: |ok| ignore(ok))
+    gz := gzip_source(src)
+    mut all := b""
+    f := gz.next
+    while true
+        p := f() else err
+            unreachable("{err}")
+        if p.len() == 0
+            break
+        all = all + p
+    got := compress.gunzip(all) else err
+        unreachable("{err}")
+    assert_eq(got, b"hello hello world world world")
+
+struct Ix
+    n int
+
+fn next_of(parts List[bytes], i ref Ix) bytes ! str
+    # Skips the empty part, which would end the body early.
+    while i.n < parts.len() and parts[i.n].len() == 0
+        i.n += 1
+    if i.n >= parts.len()
+        return b""
+    p := parts[i.n]
+    i.n += 1
+    p
+
+fn ignore(ok bool)
+    _ := ok

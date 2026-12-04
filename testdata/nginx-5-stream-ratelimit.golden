@@ -12,3 +12,8 @@ stream :6432
     proxy -> db
         connect_timeout 3s
     idle_timeout 10m
+
+stream :53
+    protocol udp
+    proxy -> 10.0.1.53:53
+    idle_timeout 30s

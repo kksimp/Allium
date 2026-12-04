@@ -1,0 +1,7 @@
+# `run` refuses a configuration that uses a setting this build can't serve yet, so nothing is ignored silently (exit 1).
+args: run tests/cli/data/unbuilt.conf
+exit: 1
+---
+tests/cli/data/unbuilt.conf:4:9: "grpcs" backends are not built yet; use http, https, h2c or grpc
+tests/cli/data/unbuilt.conf:6:13: "tls_verify" is not built yet; remove it to run this configuration
+allium: tests/cli/data/unbuilt.conf uses settings this build of Allium can't serve yet

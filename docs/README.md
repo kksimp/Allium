@@ -7,8 +7,12 @@ Start with the [README](../README.md) for what Allium is and where it stands.
 | [v1-spec.md](v1-spec.md) | learn what v1 contains, how it is configured and built, and the performance bar it must clear |
 | [cli.md](cli.md) | use the `allium` command: its commands, options and exit codes |
 | [config.md](config.md) | write `allium.conf`: sites, routes, automatic HTTPS, values, and every setting |
+| [serving.md](serving.md) | run Allium: how requests find their site, static files, HTTPS and HTTP/2, compression, logs, reloads and limits |
+| [proxy.md](proxy.md) | proxy to backends: balancing, retries, health checks, connection reuse and the headers sent |
 | [nginx-import.md](nginx-import.md) | move from nginx with `allium import`, and see what maps to what |
 | [development.md](development.md) | build Allium, run its tests, find your way around the code, and contribute |
+| [extensions.md](extensions.md) | add your own middleware or configuration provider in AIL, and build an Allium that includes it |
+| [admin-api.md](admin-api.md) | read, check, apply and roll back the configuration of a running server, and see its status |
 | [automatic-https.md](automatic-https.md) | learn how Allium gets and renews certificates, where it stores them, and what happens when renewal fails |
 | [benchmarks.md](benchmarks.md) | see how Allium is compared with nginx and the other servers, run the comparison, and read the results |
 

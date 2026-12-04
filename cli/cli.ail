@@ -1,4 +1,4 @@
-## The `allium` command line: `run`, `check` and `version`.
+## The `allium` command line.
 ##
 ## Exit codes are part of the interface, so scripts and agents can rely on
 ## them:
@@ -12,6 +12,8 @@
 ## | 4 | `import` finished, but some directives could not be converted |
 ## | 5 | `fmt --check` found a file that is not formatted |
 use config
+use mw
+use server
 use version
 
 pub OK := 0
@@ -35,7 +37,12 @@ pub fn run(words List[str]) int
         "check" => check(config_path(p.opts), p.opts.flag("quiet"))
         "fmt" => fmt(p.opts)
         "import" => import(p.opts)
+        "reload" => server.ask_running(config_path(p.opts), "reload")
+        "stop" => server.ask_running(config_path(p.opts), "stop")
         "version" => show_version()
+        "service" => service(p.opts)
+        "hash-password" => hash_password(p.opts)
+        "build" => build(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
 
 ## The subcommands and their options, which `--help` prints.
@@ -60,8 +67,57 @@ pub fn commands() List[args.Command]
             args.flag("all", "a", "also list the directives Allium needs no setting for"),
             args.rest("file", "the nginx configuration (such as /etc/nginx/nginx.conf)"),
         ]),
+        args.command("reload", "ask the running server to load its configuration again", [
+            file,
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
+        args.command("stop", "ask the running server to finish its requests and stop", [
+            file,
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
         args.command("version", "print the Allium version and its AIL commit", []),
+        args.command(
+            "service",
+            "print a systemd unit or launchd property list that runs this Allium",
+            [
+                args.opt("bin", "", "the Allium binary to run (default: this one)", ""),
+                args.rest("kind", "systemd or launchd, then the configuration file"),
+            ],
+        ),
+        args.command(
+            "hash-password",
+            "read a password on standard input and print its hash for an auth basic file",
+            [args.opt("rounds", "r", "PBKDF2 rounds", "{DEFAULT_ROUNDS}")],
+        ),
+        args.command("build", "build an Allium with extensions compiled in", [
+            args.many("with", "w", "an extension: a directory of AIL files or a git URL"),
+            args.opt("output", "o", "the binary to write", "allium"),
+            args.opt("src", "", "the Allium source (default: found from this binary)", ""),
+            args.opt("ail", "", "the AIL compiler (default: the one the source pins)", ""),
+        ]),
     ]
+
+## PBKDF2-SHA256 rounds for new password hashes. OWASP advises 600,000,
+## but AIL's PBKDF2 is not yet fast enough for that to be bearable on each
+## new login (kksimp/ail#2265); raise it with --rounds.
+DEFAULT_ROUNDS := 20000
+
+## Reads one line (the password) and prints the stored form for a line
+## `USER:HASH` of an `auth basic` file.
+fn hash_password(a args.Args) int
+    rounds := a.get("rounds").to_int() else 0
+    if rounds < 1
+        io.eprint("allium hash-password: --rounds must be a positive number")
+        return BAD_USAGE
+    line := io.read_line()
+    pass := line else
+        io.eprint("allium hash-password: no password on standard input")
+        return BAD_USAGE
+    if pass == ""
+        io.eprint("allium hash-password: the password is empty")
+        return BAD_USAGE
+    print(mw.hash_password(pass, rounds))
+    OK
 
 ## The configuration file: a positional word wins over `--config`.
 pub fn config_path(a args.Args) str
@@ -72,6 +128,10 @@ pub fn config_path(a args.Args) str
 fn check(path str, quiet bool) int
     c := config.load(path) else err
         io.eprint("{err}")
+        return BAD_CONFIG
+    missing := server.unknown_plugins(c)
+    if missing.len() > 0
+        io.eprint(missing.join("\n"))
         return BAD_CONFIG
     if not quiet
         print("ok {c.path}: {c.summary()}")
@@ -130,11 +190,7 @@ fn import(a args.Args) int
     OK
 
 fn serve(path str) int
-    c := config.load(path) else err
-        io.eprint("{err}")
-        return BAD_CONFIG
-    io.eprint("allium: {c.path} is readable, but serving is not built yet (milestone M2 of docs/v1-spec.md)")
-    NOT_YET
+    server.run(path)
 
 fn show_version() int
     print(version.line())

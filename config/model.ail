@@ -289,3 +289,51 @@ pub fn Cond.text(self) str
         Cond(field: "method", values: ["GET", "HEAD"]),
     ])
     assert_eq(w.text(), "when header X-Beta = 1 and method GET, HEAD")
+
+## The milliseconds of duration slot `key`, or `fallback`.
+@allow("expr.match.3") pub fn Setting.duration(self, key str, fallback int) int
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Duration(ms) => ms
+        _ => fallback
+
+## The bytes of size slot `key`, or `fallback`.
+@allow("expr.match.3") pub fn Setting.size(self, key str, fallback int) int
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Size(n) => n
+        _ => fallback
+
+## The number in slot `key`, or `fallback`.
+@allow("expr.match.3") pub fn Setting.int(self, key str, fallback int) int
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Int(n) => n
+        _ => fallback
+
+## The status code in slot `key`, or `fallback`.
+@allow("expr.match.3") pub fn Setting.status(self, key str, fallback int) int
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Status(n) => n
+        _ => fallback
+
+## The switch in slot `key` (`on` or `off`), or `fallback`.
+@allow("expr.match.3") pub fn Setting.on(self, key str, fallback bool) bool
+    v := self.values.get(key) else return fallback
+    match v
+        Value.Bool(b) => b
+        _ => fallback
+
+## The texts of a list slot (or a single value), in order.
+pub fn Setting.texts(self, key str) List[str]
+    [text_of(x) for x in many_of(self.values.get(key))]
+
+## The statuses of a list slot (or a single value), in order.
+@allow("expr.match.3") pub fn Setting.statuses(self, key str) List[int]
+    mut out := List[int]()
+    for x in many_of(self.values.get(key))
+        match x
+            Value.Status(n) => out.push(n)
+            _ => continue
+    out

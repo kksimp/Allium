@@ -1,0 +1,145 @@
+## QUIC packet headers (RFC 9000 17, RFC 8999), as far as they can be read
+## before header protection is removed: the form, version, connection ids,
+## an Initial's token, and a long header's length, so coalesced packets in
+## one datagram can be split. Version negotiation packets are built here.
+
+## QUIC version 1 (RFC 9000).
+pub VERSION_1 := 1
+
+## Long header packet types (RFC 9000 17.2).
+pub enum Kind
+    Initial
+    ZeroRtt
+    Handshake
+    Retry
+    ## A short header (1-RTT) packet.
+    OneRtt
+    ## Version 0: a version negotiation packet.
+    VersionNegotiation
+
+## The unprotected parts of one packet's header.
+pub struct Header
+    pub kind Kind
+    pub version int
+    pub dcid bytes
+    pub scid bytes = b""
+    pub token bytes = b""
+    ## Where the packet number starts (still protected), and where the
+    ## packet ends in the datagram.
+    pub pn_at int
+    pub end int
+
+## Reads the header of the packet at `start` in `d`. A short header's
+## destination id is `short_cid` bytes long, as this server chose them.
+pub fn parse_header(d bytes, start int, short_cid int) Header ! QuicError
+    mut c := cursor(d)
+    c.at = start
+    first := c.byte()?
+    if (first & 128) == 0
+        if (first & 64) == 0
+            return bad_packet("the fixed bit is not set")
+        dcid := c.take(short_cid)?
+        return Header(kind: Kind.OneRtt, version: VERSION_1, dcid: dcid, pn_at: c.at, end: d.len())
+    v := (c.byte()? << 24) | (c.byte()? << 16) | (c.byte()? << 8) | c.byte()?
+    dl := c.byte()?
+    if dl > 20 and v == VERSION_1
+        return bad_packet("a connection id over 20 bytes")
+    dcid := c.take(dl)?
+    sl := c.byte()?
+    if sl > 20 and v == VERSION_1
+        return bad_packet("a connection id over 20 bytes")
+    scid := c.take(sl)?
+    if v == 0
+        return Header(
+            kind: Kind.VersionNegotiation,
+            version: 0,
+            dcid: dcid,
+            scid: scid,
+            pn_at: c.at,
+            end: d.len(),
+        )
+    if v != VERSION_1
+        # Another version: only the invariant fields mean anything.
+        return Header(
+            kind: Kind.Initial,
+            version: v,
+            dcid: dcid,
+            scid: scid,
+            pn_at: c.at,
+            end: d.len(),
+        )
+    if (first & 64) == 0
+        return bad_packet("the fixed bit is not set")
+    t := (first >> 4) & 3
+    if t == 3
+        return Header(
+            kind: Kind.Retry,
+            version: v,
+            dcid: dcid,
+            scid: scid,
+            pn_at: c.at,
+            end: d.len(),
+        )
+    mut token := b""
+    if t == 0
+        n := c.varint()?
+        token = c.take(n)?
+    n := c.varint()?
+    if n > c.left() or n < 1
+        return bad_packet("a length past the datagram")
+    kind := if t == 0 then Kind.Initial elif t == 1 then Kind.ZeroRtt else Kind.Handshake
+    Header(kind: kind, version: v, dcid: dcid, scid: scid, token: token, pn_at: c.at, end: c.at + n)
+
+fn bad_packet(reason str) QuicError
+    QuicError(code: PROTOCOL_VIOLATION, reason: reason)
+
+## The headers of every packet coalesced in datagram `d` (RFC 9000 12.2):
+## long header packets carry their length; a short header packet runs to
+## the end.
+pub fn split_datagram(d bytes, short_cid int) List[Header] ! QuicError
+    mut out := List[Header]()
+    mut at := 0
+    while at < d.len()
+        h := parse_header(d, at, short_cid)?
+        out.push(h)
+        if h.end <= at
+            break
+        at = h.end
+    out
+
+## A version negotiation packet (RFC 9000 17.2.1) answering a client that
+## used an unknown version: its ids swapped, and the versions offered.
+pub fn version_negotiation(client_dcid bytes, client_scid bytes) bytes
+    mut out := List[u8]()
+    out.push((128 | random.int(0, 127)).to_u8())
+    for _ in 0..4
+        out.push(0.to_u8())
+    out.push(client_scid.len().to_u8())
+    out.push_bytes(client_scid)
+    out.push(client_dcid.len().to_u8())
+    out.push_bytes(client_dcid)
+    for b in [0, 0, 0, 1]
+        out.push(b.to_u8())
+    bytes.from_list(out)
+
+@test fn initial_headers()
+    # An Initial with an 8-byte destination id, empty source id, a 2-byte
+    # token and a 5-byte payload, then a short header packet.
+    d := b"\xc3\x00\x00\x00\x01\x08abcdefgh\x00\x02tk\x05PPPPPZ12345678rest"
+    hs := split_datagram(d, 8) else err
+        unreachable("{err}")
+    assert_eq(hs.len(), 2)
+    assert(hs[0].kind == Kind.Initial)
+    assert_eq(hs[0].dcid, b"abcdefgh")
+    assert_eq(hs[0].token, b"tk")
+    assert_eq(hs[0].end - hs[0].pn_at, 5)
+    assert(hs[1].kind == Kind.OneRtt)
+    assert_eq(hs[1].dcid, b"12345678")
+
+@test fn version_negotiation_swaps_ids()
+    vn := version_negotiation(b"dd", b"sss")
+    h := parse_header(vn, 0, 0) else err
+        unreachable("{err}")
+    assert(h.kind == Kind.VersionNegotiation)
+    assert_eq(h.dcid, b"sss")
+    assert_eq(h.scid, b"dd")

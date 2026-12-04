@@ -1,0 +1,284 @@
+## A small HTTP/1.1 backend for the end-to-end tests (tests/e2e/run.sh):
+## `backend.ail NAME ADDR [TRACES]` answers on ADDR, each answer naming NAME.
+##
+##     /healthz     200 "ok", or 503 after /sick (until /well)
+##     /chunked     a chunked body of three lines
+##     /big         200,000 bytes of "x"
+##     /auth        forward auth: 200 with Remote-User for "Bearer letmein",
+##                  else a 302 to /login
+##     /llm         a model reply in JSON reporting 60 tokens of usage
+##     /sse         a model reply as Server-Sent Events reporting 25 tokens
+##     /mcp         an MCP server with the tools search and delete
+##     /proxied     the PROXY protocol line the connection began with
+##     /conn        the address the connection came from (to see reuse)
+##     /tp          the traceparent header it got
+##     /v1/traces   an OTLP/HTTP collector: appends each body to TRACES
+##     /.well-known/openid-configuration, /authorize, /token
+##                  an OpenID provider: the code is the nonce, and the ID
+##                  token names alice@test
+##     /v3/kv/range an etcd v3 gateway whose keys are file paths: the value
+##                  is that file
+##     /ws          a WebSocket that echoes each message with NAME in front
+##     anything     JSON: name, method, path, host, x-forwarded-for, body length
+
+use std.net.websocket
+use std.url
+
+fn main() !
+    a := env.args()
+    if a.len() != 2 and a.len() != 3
+        io.eprint("usage: backend.ail NAME ADDR [TRACES]")
+        io.exit(2)
+    name := a[0]
+    traces := if a.len() == 3 then a[2] else ""
+    l := net.listen(a[1])?
+    sick := Atomic(false)
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn serve(c, name, sick, traces))
+    g.wait_all()?
+
+fn serve(c net.Conn, name str, sick Atomic[bool], traces str)
+    mut buf := b""
+    mut proxy_line := ""
+    while true
+        end := buf.find(b"\r\n\r\n") else -1
+        if end < 0
+            got := c.read_bytes(65536) else break
+            if got.len() == 0
+                break
+            buf = buf + got
+            continue
+        head := buf[0..end].text()
+        buf = buf[end + 4..]
+        mut lines := head.split("\r\n")
+        # A PROXY protocol v1 line comes before the first request.
+        if lines[0].starts_with("PROXY ")
+            proxy_line = lines[0]
+            lines = lines[1..]
+        parts := lines[0].split(" ")
+        method := parts[0]
+        path := if parts.len() > 1 then parts[1] else "/"
+        mut host := ""
+        mut xff := ""
+        mut length := 0
+        mut hdrs := Map[str, str]()
+        for l in lines[1..]
+            kv := l.split(":", 2)
+            if kv.len() != 2
+                continue
+            k := kv[0].trim().to_lower()
+            v := kv[1].trim()
+            hdrs[k] = v
+            if k == "host"
+                host = v
+            elif k == "x-forwarded-for"
+                xff = v
+            elif k == "content-length"
+                length = v.to_int() else 0
+        if path == "/ws"
+            echo(c, name, method, path, hdrs)
+            return
+        if path == "/tp"
+            tp := hdrs.get("traceparent") else "none"
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: {tp.byte_len()}\r\n\r\n{tp}") else break
+            continue
+        if path == "/conn"
+            who := c.peer()
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: {who.byte_len()}\r\n\r\n{who}") else break
+            continue
+        if path == "/proxied"
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: {proxy_line.byte_len()}\r\n\r\n{proxy_line}") else break
+            continue
+        if path == "/auth"
+            good := (hdrs.get("authorization") else "") == "Bearer letmein"
+            reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"
+            c.write(reply) else break
+            continue
+        mut raw := b""
+        if (hdrs.get("transfer-encoding") else "").to_lower() == "chunked"
+            got := dechunk(c, buf) else return
+            raw = got.0
+            buf = got.1
+            length = raw.len()
+        else
+            while buf.len() < length
+                more := c.read_bytes(65536) else return
+                if more.len() == 0
+                    return
+                buf = buf + more
+            raw = buf[0..length]
+            buf = buf[length..]
+        body := raw.text()
+        handled := idp(c, path, host, body) else break
+        if handled
+            continue
+        if path == "/mcp"
+            mcp(c, body) else break
+            continue
+        if path == "/v1/traces" and traces != ""
+            fs.append_text(traces, "{body}\n") else break
+            c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n\{}") else break
+            continue
+        ok := answer(
+            c,
+            name,
+            method,
+            path,
+            host,
+            xff,
+            hdrs.get("forwarded") else "",
+            length,
+            sick,
+        ) else break
+        if not ok
+            break
+    c.close()
+
+## Answers the WebSocket handshake and echoes messages until the client
+## closes.
+fn echo(c net.Conn, name str, method str, path str, hdrs Map[str, str])
+    mut ws := websocket.upgrade(c, method, path, hdrs) else return
+    while true
+        m := ws.recv() else break
+        if m.kind == websocket.Kind.Close
+            break
+        if m.kind == websocket.Kind.Text
+            ws.send_text("{name}: {m.text()}") else break
+    ws.close(1000, "bye")
+
+## A tiny MCP server: `tools/list` names two tools, `tools/call` echoes
+## the tool's name. The reply is an event stream when the client accepts
+## one first.
+## Reads a chunked body (RFC 9112 7.1) from `buf0` and `c`: the body and
+## the bytes after it, or none when the connection ends first.
+fn dechunk(c net.Conn, buf0 bytes)(bytes, bytes)?
+    mut buf := buf0
+    mut out := List[u8]()
+    while true
+        while buf.find(b"\r\n") == none
+            more := c.read_bytes(65536) else return none
+            if more.len() == 0
+                return none
+            buf = buf + more
+        i := buf.find(b"\r\n") else return none
+        mut size := 0
+        for ch in buf[0..i].text().chars()
+            d := "0123456789abcdef".find(ch.to_lower().to_str()) else break
+            size = size * 16 + d
+        buf = buf[i + 2..]
+        while buf.len() < size + 2
+            more := c.read_bytes(65536) else return none
+            if more.len() == 0
+                return none
+            buf = buf + more
+        out.push_bytes(buf[0..size])
+        buf = buf[size + 2..]
+        if size == 0
+            break
+    (bytes.from_list(out), buf)
+
+fn mcp(c net.Conn, body str) ! net.NetError
+    req := parse_json(body) else Json.Null
+    id := (req.get("id") else Json.Null).to_text()
+    method := req.str("method") else ""
+    result := if method
+        == "tools/list" then "\{\"tools\":[\{\"name\":\"search\"},\{\"name\":\"delete\"}]}" else "\{\"called\":\"{(req.get("params") else Json.Null).str("name") else ""}\"}"
+    out := "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}"
+    if method == "tools/list"
+        ev := "event: message\ndata: {out}\n\n"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {ev.byte_len()}\r\n\r\n{ev}")?
+        return
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {out.byte_len()}\r\n\r\n{out}")?
+
+fn answer(
+    c net.Conn,
+    name str,
+    method str,
+    path str,
+    host str,
+    xff str,
+    fwd str,
+    length int,
+    sick Atomic[bool],
+) bool ! net.NetError
+    if path == "/sick"
+        sick.store(true)
+    if path == "/well"
+        sick.store(false)
+    if path == "/healthz"
+        if sick.load()
+            c.write("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nsick")?
+        else
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+        return true
+    if path == "/chunked"
+        c.write("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: text/plain\r\n\r\n")?
+        for i in 0..3
+            line := "{name} line {i}\n"
+            c.write("{line.byte_len().to_hex()}\r\n{line}\r\n")?
+        c.write("0\r\n\r\n")?
+        return true
+    if path == "/big"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 200000\r\n\r\n")?
+        c.write("x".repeat(200000))?
+        return true
+    if path.starts_with("/llm")
+        body := "\{\"id\":\"r1\",\"usage\":\{\"prompt_tokens\":20,\"completion_tokens\":40,\"total_tokens\":60}}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    if path.starts_with("/sse")
+        events := [
+            "event: message_start\ndata: \{\"type\":\"message_start\",\"message\":\{\"usage\":\{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: \{\"type\":\"content_block_delta\",\"delta\":\{\"text\":\"hello\"}}\n\n",
+            "data: \{\"type\":\"message_delta\",\"usage\":\{\"output_tokens\":15}}\n\n",
+        ]
+        body := events.join("")
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    load := if name == "one" then 9 else 0
+    mut o := Json.Obj([])
+    o.set("name", Json.Str(name))
+    o.set("method", Json.Str(method))
+    o.set("path", Json.Str(path))
+    o.set("host", Json.Str(host))
+    o.set("xff", Json.Str(xff))
+    o.set("fwd", Json.Str(fwd))
+    o.set("got", Json.Num(length.to_float()))
+    body := o.to_text()
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-load: {load}\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+    true
+
+## The OpenID provider's three endpoints; false for any other path.
+fn idp(c net.Conn, path str, host str, body str) bool ! net.NetError
+    issuer := "http://{host}"
+    if path == "/.well-known/openid-configuration"
+        doc := "\{\"issuer\":\"{issuer}\",\"authorization_endpoint\":\"{issuer}/authorize\",\"token_endpoint\":\"{issuer}/token\"}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {doc.byte_len()}\r\n\r\n{doc}")?
+        return true
+    if path.starts_with("/authorize?")
+        q := url.query_map(path.slice(11))
+        back := q.get("redirect_uri") else ""
+        code := url.encode_form(q.get("nonce") else "")
+        state := url.encode_form(q.get("state") else "")
+        c.write("HTTP/1.1 302 Found\r\nlocation: {back}?code={code}&state={state}\r\ncontent-length: 0\r\n\r\n")?
+        return true
+    if path == "/v3/kv/range"
+        doc := parse_json(body) else return false
+        key := bytes.from_base64(doc.str("key") else "") else b""
+        text := fs.read_text(key.text()) else ""
+        reply := "\{\"kvs\":[\{\"value\":\"{text.to_bytes().base64()}\"}]}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {reply.byte_len()}\r\n\r\n{reply}")?
+        return true
+    if path == "/token"
+        q := url.query_map(body)
+        if (q.get("code_verifier") else "") == ""
+            c.write("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")?
+            return true
+        claims := "\{\"iss\":\"{issuer}\",\"aud\":\"allium\",\"exp\":{time.now_ms() / 1000 + 300},\"nonce\":\"{q.get("code") else ""}\",\"email\":\"alice@test\"}"
+        id := claims.to_bytes().base64().replace("+", "-").replace("/", "_").replace("=", "")
+        tok := "\{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":300,\"id_token\":\"e30.{id}.x\"}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {tok.byte_len()}\r\n\r\n{tok}")?
+        return true
+    false

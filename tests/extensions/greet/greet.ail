@@ -1,0 +1,36 @@
+## A sample extension for tests and the docs: `plugin greet WORDS...`
+## answers `/hello` with "hello, WORDS" and sends `/greet/...` on as
+## `/greeted`; `provider plugin greet NAME` serves a one-site configuration;
+## and `proxy -> greet://host:port` is a backend protocol that answers with
+## what it was asked.
+use ext
+use msg
+
+pub fn allium() ext.Extension
+    ext.Extension(
+        name: "greet",
+        middleware: [ext.Middleware(name: "greet", run: greet)],
+        providers: [ext.Provider(name: "greet", fetch: site)],
+        protocols: [ext.Protocol(scheme: "greet", call: backend)],
+    )
+
+fn greet(c ext.Call) ext.Step
+    if c.req.path == "/hello"
+        return ext.Step.Answer(msg.text(200, "hello, {c.args.join(" ")}\n"))
+    if c.req.path.starts_with("/greet/")
+        mut req := c.req
+        req.path = "/greeted"
+        req.target = "/greeted"
+        return ext.Step.Next(req)
+    ext.Step.Next(c.req)
+
+fn site(endpoint str) str ! Fail
+    "{endpoint}\n    respond 200 \"from the greet provider\"\n"
+
+fn backend(u ext.Upstream) msg.Reply ! Fail
+    if u.req.path == "/fail"
+        return Fail(msg: "the greet backend refuses /fail")
+    msg.text(
+        200,
+        "greet backend {u.host}:{u.port}{u.path} got {u.req.method} {u.req.path} with {u.req.body.len()} bytes\n",
+    )

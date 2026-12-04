@@ -1,0 +1,79 @@
+## A gRPC server and client for the end-to-end tests (tests/e2e/run.sh).
+##
+##     grpc.ail serve ADDR            answers over h2c:
+##         /echo.Echo/Say     one message back: "echo: " and the request,
+##                            with trailer x-note: said
+##         /echo.Echo/Count   three messages: "1", "2", "3"
+##         /echo.Echo/Fail    status NotFound, "no such thing"
+##         /grpc.health.v1.Health/Check   SERVING for "" and echo.Echo
+##     grpc.ail call ADDR PATH TEXT   calls PATH with TEXT over h2c and
+##                                    prints each message, then the status
+
+use std.net.grpc
+
+fn main() !
+    a := env.args()
+    if a.len() == 2 and a[0] == "serve"
+        serve(a[1])?
+        return
+    if a.len() == 4 and a[0] == "call"
+        call(a[1], a[2], a[3])
+        return
+    io.eprint("usage: grpc.ail serve ADDR | call ADDR PATH TEXT")
+    io.exit(2)
+
+fn serve(addr str) !
+    mut s := grpc.server()
+    s.handle("/echo.Echo/Say", say)
+    s.handle("/echo.Echo/Count", count)
+    s.handle("/echo.Echo/Fail", fail_call)
+    s.handle("/grpc.health.v1.Health/Check", health)
+    s.serve(addr)?
+
+fn say(c grpc.Call) ! grpc.GrpcError
+    m := c.recv()? else return grpc.status_error(grpc.Code.InvalidArgument, "no message")
+    c.set_trailer("x-note", "said")
+    c.send("echo: {m.text()}".to_bytes())?
+
+fn count(c grpc.Call) ! grpc.GrpcError
+    _ := c.recv()?
+    for i in 1..4
+        c.send("{i}".to_bytes())?
+
+## The standard health service: SERVING for the server ("") and for
+## echo.Echo, NOT_SERVING for anything else.
+fn health(c grpc.Call) ! grpc.GrpcError
+    m := c.recv()? else return grpc.status_error(grpc.Code.InvalidArgument, "no message")
+    name := if m.len() > 2 then m[2..m.len()].text() else ""
+    c.send(if name == "" or name == "echo.Echo" then b"\x08\x01" else b"\x08\x02")?
+
+fn fail_call(c grpc.Call) ! grpc.GrpcError
+    _ := c.recv()?
+    return grpc.status_error(grpc.Code.NotFound, "no such thing")
+
+fn call(addr str, path str, text str)
+    mut c := grpc.connect(addr) else err
+        print("connect: {err}")
+        return
+    c.start(path, grpc.call_options()) else err
+        print("start: {err}")
+        return
+    c.send(text.to_bytes()) else err
+        print("send: {err}")
+        return
+    c.close_send() else err
+        print("close: {err}")
+        return
+    mut got := List[str]()
+    while true
+        m := c.recv() else err
+            got.push("status {err.status.code.name()}: {err.status.message}")
+            break
+        if msg := m
+            got.push(msg.text())
+        else
+            got.push("status OK")
+            if note := c.trailer("x-note")
+                got.push("x-note {note}")
+            break
+    print(got.join(" | "))

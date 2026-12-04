@@ -1,0 +1,67 @@
+## PROXY protocol version 2 (HAProxy's spec, section 2.2): the binary
+## header sent to backends with `proxy_protocol v2`.
+use config
+use msg
+use route
+
+## The PROXY protocol version a proxy block sends: 0 for none, 1 for the
+## text line (`proxy_protocol on` or `v1`), 2 for the binary header.
+pub fn pp_version(opts List[config.Setting]) int
+    st := config.find(opts, "proxy_protocol") else return 0
+    match st.text("version", "")
+        "v1" => 1
+        "v2" => 2
+        _ => if st.on("bool", false) then 1 else 0
+
+## The header of `version` for `req`'s connection.
+pub fn pp_bytes(req msg.Request, version int) bytes
+    if version == 2
+        return proxy_header_v2(req)
+    proxy_header(req).to_bytes()
+
+## The v2 header for `req`'s connection: TCP over IPv4 or IPv6 with the
+## client's and Allium's addresses and ports, or an unspecified address
+## when they are unknown or of different families.
+pub fn proxy_header_v2(req msg.Request) bytes
+    sig := b"\r\n\r\n\0\r\nQUIT\n"
+    src := split_addr(req.peer)
+    dst := split_addr(req.local)
+    unspec := sig + b"\x21\x00\x00\x00"
+    if src.0 == "" or dst.0 == "" or src.0.contains(":") != dst.0.contains(":")
+        return unspec
+    a := route.parse_ip(src.0) else return unspec
+    b := route.parse_ip(dst.0) else return unspec
+    sp := src.1.to_int() else return unspec
+    dp := dst.1.to_int() else return unspec
+    mut out := List[u8]()
+    if src.0.contains(":")
+        out.extend([0x21.to_u8(), 0x21.to_u8(), 0.to_u8(), 36.to_u8()])
+        out.extend(a)
+        out.extend(b)
+    else
+        out.extend([0x21.to_u8(), 0x11.to_u8(), 0.to_u8(), 12.to_u8()])
+        out.extend(a[12..16])
+        out.extend(b[12..16])
+    out.extend([(sp / 256).to_u8(), (sp % 256).to_u8(), (dp / 256).to_u8(), (dp % 256).to_u8()])
+    sig + bytes.from_list(out)
+
+@test fn proxy_v2_headers()
+    mut r := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    r.peer = "203.0.113.9:51000"
+    r.local = "10.0.0.1:443"
+    v4 := proxy_header_v2(r)
+    assert_eq(v4.len(), 28)
+    assert_eq(v4[12..28].hex(), "2111000ccb0071090a000001c73801bb")
+    got := read_proxy_header(v4 + b"HELLO") else err
+        unreachable(err)
+    assert_eq(got.0, "203.0.113.9:51000")
+    assert_eq(got.1.text(), "HELLO")
+    r.peer = "[2001:db8::1]:51000"
+    r.local = "[2001:db8::2]:443"
+    v6 := proxy_header_v2(r)
+    assert_eq(v6.len(), 52)
+    got6 := read_proxy_header(v6) else err
+        unreachable(err)
+    assert_eq(got6.0, "[2001:db8:0:0:0:0:0:1]:51000")
+    r.local = "10.0.0.1:443"
+    assert_eq(proxy_header_v2(r)[12..16].hex(), "21000000")

@@ -1,0 +1,155 @@
+## The Kubernetes provider (spec 3.8): `provider kubernetes URL` reads the
+## cluster's Ingress resources (networking.k8s.io/v1) and serves them, as
+## an ingress controller does.
+##
+## URL is the API server over HTTP: `kubectl proxy` beside Allium
+## (`http://127.0.0.1:8001`), which carries the pod's service account. The
+## API server's own HTTPS port waits on TLS client options in AIL
+## (kksimp/ail#2274).
+##
+## An Ingress is served when its `ingressClassName` is `allium` or unset.
+## Each rule's host becomes a site (with automatic HTTPS, as any name
+## without a port), each path a route, and each backend service the
+## target `SERVICE.NAMESPACE.svc:PORT`, which cluster DNS resolves. A path
+## of type `Prefix` matches the path and everything under it; `Exact`
+## matches it alone. Ports must be numbers; TLS secrets are not read yet.
+use config
+use std.regex
+
+## One path of one rule.
+struct KubePath
+    host str
+    path str
+    target str
+
+## The configuration the cluster at `base` describes, as text.
+fn kube_value(base str) str ! Fail
+    mut o := net.options()
+    o.timeout_ms = 10000
+    url := "{base.strip_suffix("/") else base}/apis/networking.k8s.io/v1/ingresses"
+    got := net.request("GET", url, o) else err
+        return Fail(msg: "can't reach kubernetes at {base}: {err}")
+    if got.status != 200
+        return Fail(msg: "kubernetes at {base} answered {got.status}")
+    doc := parse_json(got.body) else return Fail(msg: "kubernetes at {base} did not answer JSON")
+    items := doc.arr("items") else return Fail(msg: "kubernetes at {base} did not answer an IngressList")
+    gw := gateway_routes(base)?
+    kube_text(ingress_list(items).concat(gw.paths), gw.upstreams)
+
+## The configuration text for Ingress `items`.
+fn kube_config(items List[Json]) str
+    kube_text(ingress_list(items), [])
+
+## The paths of every Ingress in `items` that Allium serves.
+fn ingress_list(items List[Json]) List[KubePath]
+    mut paths := List[KubePath]()
+    for ing in items
+        paths.extend(ingress_paths(ing))
+    paths
+
+## The configuration text for `paths`, after the `upstreams` blocks.
+fn kube_text(paths List[KubePath], upstreams List[str]) str
+    mut hosts := List[str]()
+    mut routes := Map[str, Map[str, List[str]]]()
+    for p in paths
+        if not routes.contains(p.host)
+            hosts.push(p.host)
+            routes[p.host] = Map[str, List[str]]()
+        mut by := routes[p.host]
+        mut ts := by.get(p.path) else List[str]()
+        if not ts.contains(p.target)
+            ts.push(p.target)
+        by[p.path] = ts
+        routes[p.host] = by
+    mut out := upstreams
+    for h in hosts
+        out.push(h)
+        by := routes[h]
+        mut keys := by.keys()
+        keys.sort()
+        for path in keys
+            targets := by[path].join(", ")
+            if path == ""
+                out.push("    proxy -> {targets}")
+            else
+                out.push("    {path}")
+                out.push("        proxy -> {targets}")
+        out.push("")
+    out.join("\n")
+
+## The paths of one Ingress that Allium serves.
+fn ingress_paths(ing Json) List[KubePath]
+    mut out := List[KubePath]()
+    mut meta := Json.Null
+    if m := ing.get("metadata")
+        meta = m
+    ns := meta.str("namespace") else "default"
+    name := meta.str("name") else "?"
+    mut spec := Json.Null
+    if s := ing.get("spec")
+        spec = s
+    class := spec.str("ingressClassName") else "allium"
+    if class != "allium"
+        return out
+    name_re := regex.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$") else return out
+    host_re := regex.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return out
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()+,;=:@%/-]*$") else return out
+    if not name_re.is_match(ns)
+        return out
+    for rule in spec.arr("rules") else List[Json]()
+        host := rule.str("host") else ""
+        if host == "" or not host_re.is_match(host)
+            io.eprint("allium: ingress {ns}/{name}: a rule with no host, or a host Allium can't serve, is passed over")
+            continue
+        mut http := Json.Null
+        if h := rule.get("http")
+            http = h
+        for p in http.arr("paths") else List[Json]()
+            mut svc := Json.Null
+            if b := p.get("backend")
+                if s := b.get("service")
+                    svc = s
+            svc_name := svc.str("name") else ""
+            mut port := 0
+            if pt := svc.get("port")
+                port = pt.int("number") else 0
+            if not name_re.is_match(svc_name) or port < 1 or port > 65535
+                io.eprint("allium: ingress {ns}/{name}: a path whose backend is not a service with a port number is passed over")
+                continue
+            raw := p.str("path") else "/"
+            if not path_re.is_match(raw)
+                io.eprint("allium: ingress {ns}/{name}: path {raw} is passed over")
+                continue
+            exact := (p.str("pathType") else "Prefix") == "Exact"
+            pattern := if exact then raw elif raw
+                == "/" then "" else "{raw.strip_suffix("/") else raw}/*"
+            out.push(KubePath(host: host, path: pattern, target: "{svc_name}.{ns}.svc:{port}"))
+            if not exact and raw != "/"
+                out.push(KubePath(
+                    host: host,
+                    path: raw.strip_suffix("/") else raw,
+                    target: "{svc_name}.{ns}.svc:{port}",
+                ))
+    out
+
+@test fn ingresses_become_sites()
+    answer := r"""
+    {"items":[
+      {"metadata":{"name":"web","namespace":"shop"},
+       "spec":{"ingressClassName":"allium","rules":[{"host":"shop.example.com","http":{"paths":[
+         {"path":"/","pathType":"Prefix","backend":{"service":{"name":"front","port":{"number":80}}}},
+         {"path":"/api","pathType":"Prefix","backend":{"service":{"name":"api","port":{"number":8080}}}},
+         {"path":"/health","pathType":"Exact","backend":{"service":{"name":"api","port":{"number":8080}}}}]}}]}},
+      {"metadata":{"name":"other","namespace":"x"},
+       "spec":{"ingressClassName":"nginx","rules":[{"host":"nginx.example.com"}]}}
+    ]}
+    """
+    items := (parse_json(answer) else Json.Null).arr("items") else List[Json]()
+    text := kube_config(items)
+    assert_eq(
+        text,
+        "shop.example.com\n    proxy -> front.shop.svc:80\n    /api\n        proxy -> api.shop.svc:8080\n    /api/*\n        proxy -> api.shop.svc:8080\n    /health\n        proxy -> api.shop.svc:8080\n",
+    )
+    c := config.parse(text, "kubernetes") else err
+        unreachable("{err}")
+    assert_eq(c.sites.len(), 1)

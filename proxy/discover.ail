@@ -1,0 +1,220 @@
+## Service discovery (spec 3.3): an upstream's `discover` lines find its
+## backends in DNS, and look again on a schedule.
+##
+## - `discover srv _api._tcp.example.com` reads SRV records (RFC 2782):
+##   each record is a backend `TARGET:PORT` with the record's weight; only
+##   the records of the lowest priority take traffic, the rest are backups.
+## - `discover dns api.internal 8080` reads A and AAAA records: each address
+##   is a backend on that port, so the balancer spreads load over all of
+##   them, not only the one the system resolver hands out first.
+##
+## The backends found are kept in the pool, so a reload keeps them until
+## the next answer. An answer that fails or is empty keeps the last list:
+## a DNS outage doesn't take the upstream down.
+use config
+use std.net.dns
+
+## One `discover` line of an upstream.
+pub struct Discover
+    pub upstream str
+    ## `srv` or `dns`.
+    pub kind str
+    pub name str
+    pub port int
+    pub scheme str
+    pub every_ms int
+    pub resolver str
+
+## The `discover` lines of every upstream in `pool`.
+fn discoveries(pool Pool) List[Discover]
+    mut out := List[Discover]()
+    for name, u in pool.upstreams
+        for d in config.find_all(u.settings, "discover")
+            out.push(Discover(
+                upstream: name,
+                kind: d.text("kind", "dns"),
+                name: d.text("name", "").strip_suffix(".") else d.text("name", ""),
+                port: d.int("port", 0),
+                scheme: d.text("scheme", "http"),
+                every_ms: d.duration("every", 30000),
+                resolver: d.text("resolver", ""),
+            ))
+    out
+
+## The backends the `discover` lines of `u` found last.
+fn discovered(pool Pool, u config.Upstream) List[config.Server]
+    mut out := List[config.Server]()
+    with pool.found as mut m
+        for d in config.find_all(u.settings, "discover")
+            name := d.text("name", "").strip_suffix(".") else d.text("name", "")
+            if got := m.get("{u.name}|{d.text("kind", "dns")}|{name}")
+                out.extend(got)
+    out
+
+## Looks up `d` now and then every `every_ms` until the pool is stopped.
+fn run_discovery(pool Pool, d Discover)
+    mut have := false
+    while not pool.stop.load()
+        found := discover_now(d) else err
+            io.eprint("allium: upstream {d.upstream}: discover {d.kind} {d.name}: {err}; keeping the last backends")
+            List[config.Server]()
+        if found.len() > 0
+            have = true
+            with pool.found as mut m
+                m["{d.upstream}|{d.kind}|{d.name}"] = found
+        # Until a first answer, ask again after a second.
+        every := if have or d.every_ms < 1000 then d.every_ms else 1000
+        mut waited := 0
+        while waited < every and not pool.stop.load()
+            step := if every - waited < 200 then every - waited else 200
+            time.sleep_ms(step)
+            waited += step
+
+## The backends DNS gives for `d` now.
+fn discover_now(d Discover) List[config.Server] ! str
+    server := if d.resolver != "" then d.resolver else system_resolver()
+    if server == ""
+        return "no DNS server: /etc/resolv.conf names none, so give one with `resolver ADDR`"
+    at := config.Pos(file: "", line: 0, col: 0)
+    if d.kind == "srv"
+        a := dns.query(server, d.name, SRV, 5000) else err
+            return "{err}"
+        return srv_servers(a.answers, d.scheme, at)
+    mut out := List[config.Server]()
+    for kind in [dns.A, dns.AAAA]
+        a := dns.query(server, d.name, kind, 5000) else err
+            return "{err}"
+        for r in a.answers
+            ip := record_ip(r)
+            if ip != ""
+                out.push(config.Server(
+                    target: config.Target(scheme: d.scheme, host: ip, port: d.port),
+                    at: at,
+                ))
+    out
+
+## The SRV record type (RFC 2782).
+SRV := 33
+
+## The backends of SRV records: the lowest priority's take traffic, with
+## their weights (at least 1, at most 1000); the rest are backups. A target
+## of "." means the service is not offered there.
+fn srv_servers(rs List[dns.Record], scheme str, at config.Pos) List[config.Server]
+    mut recs := List[SrvRecord]()
+    for r in rs
+        if r.kind == SRV
+            if s := read_srv(r.data)
+                if s.target != "" and s.port > 0
+                    recs.push(s)
+    if recs.len() == 0
+        return []
+    mut best := recs[0].priority
+    for s in recs
+        if s.priority < best
+            best = s.priority
+    mut out := List[config.Server]()
+    for s in recs
+        w := if s.weight < 1 then 1 elif s.weight > 1000 then 1000 else s.weight
+        out.push(config.Server(
+            target: config.Target(scheme: scheme, host: s.target, port: s.port),
+            weight: w,
+            backup: s.priority != best,
+            at: at,
+        ))
+    out
+
+struct SrvRecord
+    priority int
+    weight int
+    port int
+    target str
+
+## An SRV record's data: priority, weight, port and target. A target
+## written with a compression pointer (RFC 2782 forbids it) is refused.
+fn read_srv(data bytes) SrvRecord?
+    if data.len() < 7
+        return none
+    num := |i int| data[i].to_int() * 256 + data[i + 1].to_int()
+    mut labels := List[str]()
+    mut i := 6
+    while i < data.len()
+        n := data[i].to_int()
+        if n == 0
+            return SrvRecord(
+                priority: num(0),
+                weight: num(2),
+                port: num(4),
+                target: labels.join(".").to_lower(),
+            )
+        if n >= 64 or i + 1 + n > data.len()
+            return none
+        labels.push(data[i + 1..i + 1 + n].text())
+        i += 1 + n
+    none
+
+## An A or AAAA record's address as text, "" for any other record.
+fn record_ip(r dns.Record) str
+    if r.kind == dns.A
+        return r.ip()
+    if r.kind != dns.AAAA or r.data.len() != 16
+        return ""
+    mut parts := List[str]()
+    for i in 0..8
+        v := r.data[2 * i].to_int() * 256 + r.data[2 * i + 1].to_int()
+        parts.push(v.to_hex())
+    parts.join(":")
+
+## The first `nameserver` of /etc/resolv.conf, or "".
+fn system_resolver() str
+    text := fs.read_text("/etc/resolv.conf") else return ""
+    for line in text.lines()
+        words := line.replace("\t", " ").split(" ").filter(|w| w != "")
+        if words.len() >= 2 and words[0] == "nameserver"
+            ip := words[1]
+            return if ip.contains(":") then "[{ip}]:53" else "{ip}:53"
+    ""
+
+@test fn reads_srv_records()
+    rec := |prio int, weight int, port int, target str| dns.Record(
+        name: "_api._tcp.example.com",
+        kind: SRV,
+        data: srv_data(prio, weight, port, target),
+    )
+    at := config.Pos(file: "", line: 0, col: 0)
+    got := srv_servers(
+        [
+            rec(10, 60, 8080, "a.example.com"),
+            rec(10, 0, 8081, "B.example.com"),
+            rec(20, 5, 9000, "c.example.com"),
+            rec(10, 9, 0, "."),
+            dns.Record(name: "x", kind: dns.A, data: b"\x01\x02\x03\x04"),
+        ],
+        "http",
+        at,
+    )
+    assert_eq(got.len(), 3)
+    assert_eq(got[0].target.text(), "http://a.example.com:8080")
+    assert_eq(got[0].weight, 60)
+    assert_eq(got[1].target.host, "b.example.com")
+    assert_eq(got[1].weight, 1)
+    assert(not got[1].backup)
+    assert(got[2].backup)
+    assert(read_srv(b"\x00\x01\x00\x02\x00\x03\xc0\x0c") == none)
+    v6 := dns.Record(
+        name: "x",
+        kind: dns.AAAA,
+        data: b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
+    )
+    assert_eq(record_ip(v6), "2001:db8:0:0:0:0:0:1")
+
+fn srv_data(prio int, weight int, port int, target str) bytes
+    mut out := List[u8]()
+    for v in [prio, weight, port]
+        out.push((v / 256).to_u8())
+        out.push((v % 256).to_u8())
+    if target != "."
+        for label in target.split(".")
+            out.push(label.len().to_u8())
+            out.extend(label.to_bytes().to_list())
+    out.push(0)
+    bytes.from_list(out)

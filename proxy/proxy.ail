@@ -1,0 +1,716 @@
+## The reverse proxy (spec 3.3): sends a request to a backend chosen by the
+## balancing policy, keeps idle connections to backends for reuse, and
+## streams the response back as it arrives.
+use config
+use http1
+use msg
+use route
+
+## Hop-by-hop headers (RFC 9110 7.6.1), never forwarded in either direction.
+HOP := {
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-authenticate",
+    "proxy-authorization",
+}
+
+## Responses with a known length up to this size are read whole before
+## they are sent on, so they can be compressed; larger ones are streamed.
+WHOLE_MAX := 65536
+
+## Default timeouts (milliseconds).
+CONNECT_MS := 10000
+READ_MS := 60000
+
+## A backend that failed this many times in a row is skipped for
+## `FAIL_TIMEOUT_MS`, unless the configuration says otherwise.
+FAIL_AFTER := 3
+FAIL_TIMEOUT_MS := 10000
+## A WebSocket tunnel with no traffic either way for this long is closed,
+## unless `read_timeout` says otherwise.
+TUNNEL_IDLE_MS := 3600000
+
+## One backend's place in the balancing.
+pub struct Backend
+    pub target config.Target
+    pub weight int = 1
+    pub backup bool = false
+    pub key str
+    ## Idle connections kept open to it (`keepalive`).
+    pub keep int = 32
+    ## Failures in a row that mark it down (`server ... max_fails`), or 0
+    ## for the group's `fail_after`.
+    pub max_fails int = 0
+
+## The live state of one backend, shared by every connection.
+pub struct Stat
+    pub active int = 0
+    pub fails int = 0
+    pub down_until int = 0
+    ## Set by active health checks; true until a check fails.
+    pub healthy bool = true
+    ## The queue depth or load the backend last reported (`load_header`).
+    pub load int = 0
+    ## Smooth weighted round-robin's running weight.
+    pub current int = 0
+    ## When the backend came back up (Unix ms; 0 if never down), for
+    ## `slow_start`.
+    pub up_since int = 0
+    ## The moving average of its time to a reply head, in microseconds
+    ## (0 before its first answer), for `least-time`.
+    pub time_us int = 0
+
+## What every connection shares: idle backend connections, backend state
+## and the upstream blocks.
+pub struct Pool
+    ## Idle connections by backend key, in `IDLE_SHARDS` maps so a request
+    ## locks (and copies) only the shard of its backend.
+    pub idle List[Mutex[Map[str, List[net.Conn]]]]
+    pub stats Mutex[Map[str, Stat]]
+    pub upstreams Map[str, config.Upstream] = {}
+    pub stop Atomic[bool]
+    ## Copies of requests for `mirror` targets (proxy/mirror.ail).
+    pub mirror Channel[MirrorJob]
+    ## Recent requests of the groups with `breaker` or `retry_budget`
+    ## (proxy/breaker.ail).
+    pub groups Mutex[Map[str, GroupStat]]
+    ## Backends found by upstreams' `discover` lines (proxy/discover.ail),
+    ## by `UPSTREAM|KIND|NAME`.
+    pub found Mutex[Map[str, List[config.Server]]]
+
+## How many locks the idle connections are spread over.
+IDLE_SHARDS := 16
+
+## An empty set of idle-connection shards.
+pub fn new_idle() List[Mutex[Map[str, List[net.Conn]]]]
+    [Mutex(Map[str, List[net.Conn]]()) for _ in 0..IDLE_SHARDS]
+
+## The shard that holds the idle connections of backend `key`.
+fn idle_shard(pool Pool, key str) Mutex[Map[str, List[net.Conn]]]
+    pool.idle[hash.hash64(key).abs() % pool.idle.len()]
+
+## A pool for the upstreams of `plan`.
+pub fn new_pool(plan route.Plan) Pool
+    mut ups := Map[str, config.Upstream]()
+    for u in plan.upstreams
+        ups[u.name] = u
+    Pool(
+        idle: new_idle(),
+        stats: Mutex(Map[str, Stat]()),
+        upstreams: ups,
+        stop: Atomic(false),
+        mirror: new_mirror(),
+        groups: Mutex(Map[str, GroupStat]()),
+        found: Mutex(Map[str, List[config.Server]]()),
+    )
+
+## The backends and options a proxy setting names.
+pub struct Group
+    pub name str
+    pub backends List[Backend]
+    ## The proxy block's settings, then the upstream block's.
+    pub opts List[config.Setting]
+
+## The group for a `proxy` setting.
+@allow("expr.match.3") pub fn group_of(pool Pool, h config.Setting) Group
+    mut backends := List[Backend]()
+    mut opts := h.children
+    mut name := ""
+    for v in config.many_of(h.get("to"))
+        match v
+            config.Value.Dest(t) =>
+                if t.upstream != ""
+                    u := pool.upstreams.get(t.upstream) else continue
+                    name = u.name
+                    for sv in u.servers
+                        if not sv.down
+                            backends.push(Backend(
+                                target: sv.target,
+                                weight: sv.weight,
+                                backup: sv.backup,
+                                max_fails: sv.max_fails,
+                                key: "{u.name}|{sv.target.text()}",
+                            ))
+                    if _ := config.find(u.settings, "discover")
+                        for sv in discovered(pool, u)
+                            backends.push(Backend(
+                                target: sv.target,
+                                weight: sv.weight,
+                                backup: sv.backup,
+                                key: "{u.name}|{sv.target.text()}",
+                            ))
+                    opts = route.merge(u.settings, opts)
+                else
+                    backends.push(Backend(target: t, key: t.text()))
+            _ => continue
+    if name == ""
+        name = [b.target.text() for b in backends].join(",")
+    keep := int_opt(opts, "keepalive", "int", 32)
+    for mut b in backends
+        b.keep = keep
+    Group(name: name, backends: backends, opts: opts)
+
+## Sends `req` to the backends of proxy setting `h`, with `s` the settings
+## in force, and returns the backend's reply (or 502/504).
+pub fn forward(
+    pool Pool,
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply
+    g := group_of(pool, h)
+    if g.backends.len() == 0
+        return proxy_error(req, 502)
+    left := circuit_open(pool, g)
+    if left > 0
+        mut r := proxy_error(req, 503)
+        r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
+        return r
+    mirror_out(pool, g.opts, req)
+    # HTTP/2 and extension backends take a streamed body whole: read it once, here, so
+    # any backend of the group may be tried with it.
+    mut sent := req
+    if has_upload(req)
+        and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc" or is_ext_scheme(x.target))
+        sent = whole_body(req) else err
+            return proxy_error(req, err.status)
+    retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
+    mut tried := List[str]()
+    mut last := 502
+    for attempt in 0..retries + 1
+        if attempt > 0 and not retry_allowed(pool, g)
+            break
+        b := choose(pool, g, sent, tried) else break
+        tried.push(b.key)
+        began := time.mono_ns()
+        r := attempt_one(pool, g, b, sent, s, v) else err
+            # A streamed body the client broke off, or sent over the limit,
+            # is the client's failure, not the backend's.
+            if err.status < 500
+                last = err.status
+                break
+            note_failure(pool, g, b)
+            last = if err.status == 504 then 504 else 502
+            if not err.retry
+                break
+            continue
+        note_success(pool, b)
+        note_time(pool, b, (time.mono_ns() - began) / 1000)
+        note_outcome(pool, g, r.status >= 500)
+        return sticky_reply(g.opts, b, sent, r)
+    note_outcome(pool, g, true)
+    proxy_error(req, last)
+
+## Why a backend attempt failed, and whether another backend may be tried
+## (only when nothing of the request reached this one).
+pub error struct Failed "{self.message}"
+    pub status int
+    pub message str
+    pub retry bool
+
+fn failed(status int, message str, retry bool) Failed
+    Failed(status: status, message: message, retry: retry)
+
+## One attempt against backend `b`.
+fn attempt_one(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply ! Failed
+    if b.target.scheme == "h2c" or b.target.scheme == "grpc"
+        return h2_attempt(pool, g, b, req, v)
+    if is_ext_scheme(b.target)
+        return ext_attempt(pool, g, b, req)
+    # With `proxy_protocol on` every connection starts with the client's
+    # addresses (PROXY protocol v1), so it serves that client only.
+    pp := pp_version(g.opts)
+    conn := if pp > 0 then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
+    begin(pool, b)
+    mut rd := http1.reader(conn)
+    gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
+    # A model may think for minutes before its reply head: on a route with
+    # `generation_timeout`, that is how long the head may take, and the
+    # whole reply too; `read_timeout` still bounds each gap in a stream.
+    gen_ms := dur_opt(g.opts, "generation_timeout", 0)
+    deadline := if gen_ms > 0 then now_ms() + gen_ms else 0
+    rd.read_ms = if gen_ms > 0 then gen_ms else gap_ms
+    conn.set_timeout(rd.read_ms)
+    head := http1.request_head(
+        req.method,
+        upstream_target(req, g.opts, b),
+        up_headers(req, g, b, v),
+    )
+    mut out := if req.body.len() > 0 then head + req.body else head
+    if pp > 0
+        out = pp_bytes(req, pp) + out
+    conn.write_bytes(out) else err
+        end(pool, b)
+        conn.close()
+        return failed(502, "write to {b.key}: {err}", not has_upload(req))
+    if up := req.upload
+        send_upload(conn, up) else err
+            end(pool, b)
+            conn.close()
+            return failed(err.status, "{b.key}: {err.message}", false)
+    rh := reply_head(mut rd, req, b) else err
+        end(pool, b)
+        conn.close()
+        # A streamed body has been read, so it can't go to another backend.
+        return failed(err.status, err.message, err.retry and not has_upload(req))
+    rd.read_ms = gap_ms
+    conn.set_timeout(gap_ms)
+    note_load(pool, g, b, rh.headers)
+    if rh.status == 101
+        return tunnel_of(pool, g, b, conn, mut rd, rh, v)
+    # Server-Sent Events and `stream on` routes are passed on as they come,
+    # never read whole first.
+    streamed := bool_opt(g.opts, "stream", false) or is_event_stream(rh.headers)
+    mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
+    connection_named := tokens_of(rh.headers, "connection")
+    for hd in rh.headers
+        if HOP.contains(hd.name)
+            or connection_named.contains(hd.name)
+            or hd.name == "content-length"
+            continue
+        r.headers.push(hd)
+    edit_headers(mut r.headers, g.opts, "header_down", v)
+    reuse := rh.keep_alive and pp == 0
+    match rh.framing
+        http1.Framing.NoBody =>
+            r.length = 0
+            finish_conn(pool, b, conn, reuse and rd.pending() == 0)
+            end(pool, b)
+        http1.Framing.Length(n) =>
+            if n <= WHOLE_MAX and not streamed
+                body := rd.exact(n) else err
+                    end(pool, b)
+                    conn.close()
+                    return failed(502, "{b.key}: {err}", false)
+                r.body = msg.Body.Data(body)
+                r.length = n
+                finish_conn(pool, b, conn, reuse and rd.pending() == 0)
+                end(pool, b)
+            else
+                r.length = n
+                r.body = msg.Body.Stream(stream_of(pool, b, rd, 0, n, reuse, deadline))
+        http1.Framing.Chunked =>
+            r.length = -1
+            r.body = msg.Body.Stream(stream_of(pool, b, rd, 1, 0, reuse, deadline))
+    if rh.until_close
+        r.length = -1
+        r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false, deadline))
+    r
+
+## The PROXY protocol v1 line for `req`'s connection (v2 is in ppv2.ail): the client's
+## address and Allium's, as HAProxy's spec (section 2.1) writes them.
+pub fn proxy_header(req msg.Request) str
+    src := split_addr(req.peer)
+    dst := split_addr(req.local)
+    if src.0 == "" or dst.0 == ""
+        return "PROXY UNKNOWN\r\n"
+    fam := if src.0.contains(":") then "TCP6" else "TCP4"
+    if (dst.0.contains(":")) != (fam == "TCP6")
+        return "PROXY UNKNOWN\r\n"
+    "PROXY {fam} {src.0} {dst.0} {src.1} {dst.1}\r\n"
+
+## `host:port` or `[v6]:port` as (host, port); ("", "") when it is neither.
+fn split_addr(a str)(str, str)
+    i := a.rfind(":") else return ("", "")
+    host := a.slice(0, i).replace("[", "").replace("]", "")
+    port := a.slice(i + 1, a.len())
+    if host == "" or port.to_int() == none
+        return ("", "")
+    (host, port)
+
+## Reads the backend's reply head, passing over interim `1xx` replies
+## other than `101` (RFC 9110 15.2). A `101` is an error unless the client
+## asked for a WebSocket.
+fn reply_head(mut rd http1.Reader, req msg.Request, b Backend) http1.RespHead ! Failed
+    while true
+        hb := rd.head_bytes(65536, false) else err
+            return failed(
+                if err.message.contains("timed") then 504 else 502,
+                "read from {b.key}: {err}",
+                false,
+            )
+        hbytes := hb else
+            return failed(502, "{b.key} closed the connection", true)
+        rh := http1.parse_response(hbytes, req.method) else err
+            return failed(502, "{b.key}: {err}", false)
+        if rh.status == 101
+            if not req.wants_websocket()
+                return failed(502, "{b.key} switched protocols unasked", false)
+            return rh
+        if rh.status >= 200
+            return rh
+    failed(502, "{b.key}: no reply", false)
+
+## A `101` reply for a WebSocket: the client and the backend connection
+## become a tunnel, which the server runs once the reply is sent. The
+## backend stays counted as active until the tunnel ends.
+fn tunnel_of(
+    pool Pool,
+    g Group,
+    b Backend,
+    conn net.Conn,
+    mut rd http1.Reader,
+    rh http1.RespHead,
+    v route.Vars,
+) msg.Reply
+    mut r := msg.Reply(status: 101, handler: "proxy", upstream: b.target.text())
+    connection_named := tokens_of(rh.headers, "connection")
+    for hd in rh.headers
+        if HOP.contains(hd.name) or connection_named.contains(hd.name)
+            continue
+        r.headers.push(hd)
+    edit_headers(mut r.headers, g.opts, "header_down", v)
+    r.headers.push(msg.Header(name: "upgrade", value: "websocket"))
+    r.headers.push(msg.Header(name: "connection", value: "upgrade"))
+    r.tunnel = msg.Tunnel(
+        conn: conn,
+        early: rd.take(),
+        idle_ms: dur_opt(g.opts, "read_timeout", TUNNEL_IDLE_MS),
+        done: || end(pool, b),
+    )
+    r
+
+## The request target sent to the backend: the path after `strip_prefix`
+## and `add_prefix`, under the target's own path, with the query.
+fn upstream_target(req msg.Request, opts List[config.Setting], b Backend) str
+    mut path := raw_path(req.target)
+    if sp := config.find(opts, "strip_prefix")
+        pre := sp.text("path", "")
+        if rest := path.strip_prefix(pre)
+            path = if rest.starts_with("/") then rest else "/{rest}"
+    if ap := config.find(opts, "add_prefix")
+        path = "{no_slash_end(ap.text("path", ""))}{path}"
+    base := b.target.path
+    if base != "" and base != "/"
+        path = "{no_slash_end(base)}{path}"
+    q := if req.query == "" then "" else "?{req.query}"
+    "{path}{q}"
+
+## The path of a raw target, as sent (not decoded), without its query.
+fn raw_path(target str) str
+    mut t := target
+    if t.starts_with("http://") or t.starts_with("https://")
+        after := t.slice(t.find("://") else 0, t.len()).slice(3, t.len())
+        slash := after.find("/") else return "/"
+        t = after.slice(slash, after.len())
+    if q := t.find("?")
+        return t.slice(0, q)
+    if t == "*"
+        return "/"
+    t
+
+fn no_slash_end(x str) str
+    if x.ends_with("/") then x.slice(0, x.len() - 1) else x
+
+## The headers sent to the backend: the client's, without hop-by-hop
+## ones, with `Host` (unless `pass_host off`), the `X-Forwarded-*` set,
+## and the `header_up` edits.
+fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header]
+    named := [h for h in req.header_all("connection")]
+        .join(",")
+        .split(",")
+        .map(|t| t.trim().to_lower())
+    mut out := List[msg.Header]()
+    pass_host := bool_opt(g.opts, "pass_host", true)
+    host := if pass_host and req.host != "" then host_header(req) else backend_host(b.target)
+    out.push(msg.Header(name: "host", value: host))
+    for h in req.headers
+        if h.name == "host" or HOP.contains(h.name) or named.contains(h.name)
+            continue
+        if h.name == "x-forwarded-for"
+            or h.name == "x-forwarded-proto"
+            or h.name == "x-forwarded-host"
+            or h.name == "content-length"
+            or h.name == "forwarded"
+            continue
+        out.push(h)
+    prior := req.header_all("x-forwarded-for").join(", ")
+    # The address this connection came from: the trusted proxy's, when the
+    # client's came from its header (server/realip.ail).
+    hop := if req.direct != "" then msg.ip_of(req.direct) else req.remote_ip()
+    xff := if prior == "" then hop else "{prior}, {hop}"
+    out.push(msg.Header(name: "x-forwarded-for", value: xff))
+    out.push(msg.Header(name: "x-forwarded-proto", value: req.scheme()))
+    if req.host != ""
+        out.push(msg.Header(name: "x-forwarded-host", value: host_header(req)))
+    prior_fwd := req.header_all("forwarded").join(", ")
+    if bool_opt(g.opts, "forwarded", false)
+        hop_fwd := forwarded_element(
+            hop,
+            req.scheme(),
+            if req.host != "" then host_header(req) else "",
+        )
+        fwd := if prior_fwd == "" then hop_fwd else "{prior_fwd}, {hop_fwd}"
+        out.push(msg.Header(name: "forwarded", value: fwd))
+    elif prior_fwd != ""
+        out.push(msg.Header(name: "forwarded", value: prior_fwd))
+    if up := req.upload
+        if up.length >= 0
+            out.push(msg.Header(name: "content-length", value: "{up.length}"))
+        else
+            out.push(msg.Header(name: "transfer-encoding", value: "chunked"))
+    elif req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
+        out.push(msg.Header(name: "content-length", value: "{req.body.len()}"))
+    if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
+        out.push(msg.Header(name: "connection", value: "upgrade"))
+        out.push(msg.Header(name: "upgrade", value: "websocket"))
+    edit_headers(mut out, g.opts, "header_up", v)
+    out
+
+## One `Forwarded` element (RFC 7239 4): `for`, `proto` and `host`. An
+## IPv6 address is bracketed and quoted (section 6); a host with a port is
+## quoted, since `:` is not a token character.
+pub fn forwarded_element(ip str, proto str, host str) str
+    who := if ip.contains(":") then "\"[{ip}]\"" else ip
+    mut out := "for={who};proto={proto}"
+    if host != ""
+        clean := host.replace("\\", "").replace("\"", "")
+        out = "{out};host=\"{clean}\""
+    out
+
+## The client's Host header as sent (with its port), or the parsed host.
+fn host_header(req msg.Request) str
+    req.header("host") else req.host
+
+fn backend_host(t config.Target) str
+    default_port := if t.scheme == "https" then 443 else 80
+    if t.port == default_port or t.port == 0
+        return t.host
+    "{t.host}:{t.port}"
+
+## Applies `header_up` or `header_down` settings: `-Name` removes, a value
+## sets (placeholders expanded).
+fn edit_headers(mut hs List[msg.Header], opts List[config.Setting], name str, v route.Vars)
+    for st in config.find_all(opts, name)
+        n := st.text("name", "")
+        if del := n.strip_prefix("-")
+            low := del.to_lower()
+            hs = hs.filter(|h| h.name != low)
+        else
+            low := n.to_lower()
+            hs = hs.filter(|h| h.name != low)
+            hs.push(msg.Header(name: low, value: route.expand(st.text("value", ""), v)))
+
+## The tokens of every value of header `name`, lower case.
+fn tokens_of(hs List[msg.Header], name str) List[str]
+    mut out := List[str]()
+    for h in hs
+        if h.name == name
+            for t in h.value.split(",")
+                out.push(t.trim().to_lower())
+    out
+
+## A connection to `b`: an idle one from the pool, or a new one.
+fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
+    mut got := List[net.Conn]()
+    with idle_shard(pool, b.key) as mut idle
+        if list := idle.get(b.key)
+            if list.len() > 0
+                mut l := list
+                c := l.pop() else unreachable("checked")
+                idle[b.key] = l
+                got.push(c)
+    if got.len() > 0
+        return got[0]
+    dial_backend(b, opts)
+
+## A new connection to `b`, never one from the pool.
+fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
+    t := b.target
+    if t.scheme == "unix"
+        return failed(502, "unix sockets are not supported yet", true)
+    ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
+    port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
+    if t.scheme == "https"
+        c := net.connect_tls_within(t.host, port, ms) else err
+            return failed(502, "connect to {b.key}: {err}", true)
+        return c
+    c := net.connect_within(t.host, port, ms) else err
+        return failed(502, "connect to {b.key}: {err}", true)
+    c
+
+## Puts a finished connection back in the pool, or closes it.
+fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
+    if not reuse
+        conn.close()
+        return
+    mut kept := false
+    with idle_shard(pool, b.key) as mut idle
+        mut l := idle.get(b.key) else List[net.Conn]()
+        if l.len() < b.keep
+            l.push(conn)
+            idle[b.key] = l
+            kept = true
+    if not kept
+        conn.close()
+
+## What a streamed body reads from: the backend's reader and how far it is.
+struct Up
+    rd http1.Reader
+    ## When the whole reply must be done (`generation_timeout`), or 0.
+    deadline int = 0
+    ## 0: `left` bytes remain; 1: chunked (`left` of the current chunk); 2:
+    ## until the backend closes.
+    mode int
+    left int
+    ended bool = false
+
+## A body source that reads from the backend as the client is written to.
+fn stream_of(
+    pool Pool,
+    b Backend,
+    rd http1.Reader,
+    mode int,
+    n int,
+    reuse bool,
+    deadline int,
+) msg.Source
+    st := ref Up(rd: rd, mode: mode, left: n, deadline: deadline)
+    msg.Source(next: || next_piece(st), done: |ok| body_done(pool, b, st, ok and reuse))
+
+fn next_piece(st ref Up) bytes ! str
+    if st.ended
+        return b""
+    if st.deadline > 0 and now_ms() > st.deadline
+        return "the reply took longer than generation_timeout"
+    match st.mode
+        0 =>
+            if st.left == 0
+                st.ended = true
+                return b""
+            p := st.rd.piece(if st.left < 65536 then st.left else 65536) else err
+                return "{err}"
+            if p.len() == 0
+                return "the backend closed the connection early"
+            st.left -= p.len()
+            p
+        1 =>
+            if st.left == 0
+                size := st.rd.chunk_start() else err
+                    return "{err}"
+                if size == 0
+                    st.ended = true
+                    return b""
+                st.left = size
+            p := st.rd.piece(if st.left < 65536 then st.left else 65536) else err
+                return "{err}"
+            if p.len() == 0
+                return "the backend closed the connection early"
+            st.left -= p.len()
+            if st.left == 0
+                st.rd.chunk_end() else err
+                    return "{err}"
+            p
+        _ =>
+            p := st.rd.piece(65536) else err
+                return "{err}"
+            if p.len() == 0
+                st.ended = true
+            p
+
+fn body_done(pool Pool, b Backend, st ref Up, ok bool)
+    finish_conn(pool, b, st.rd.conn, ok and st.ended and st.rd.pending() == 0)
+    end(pool, b)
+
+## Whether a reply is a Server-Sent Events stream.
+fn is_event_stream(hs List[msg.Header]) bool
+    hs.any(|h| h.name == "content-type" and h.value.to_lower().starts_with("text/event-stream"))
+
+## Records the load a backend reports in its `load_header` (for `balance
+## queue-depth`).
+fn note_load(pool Pool, g Group, b Backend, hs List[msg.Header])
+    lh := config.find(g.opts, "load_header") else return
+    name := lh.text("name", "").to_lower()
+    h := hs.find(|x| x.name == name) else return
+    n := h.value.trim().to_int() else return
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        s.load = n
+        m[b.key] = s
+
+fn now_ms() int
+    time.mono_ns() / 1000000
+
+## Counts a request in flight to `b` (for least-conn).
+fn begin(pool Pool, b Backend)
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        s.active += 1
+        m[b.key] = s
+
+fn end(pool Pool, b Backend)
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        if s.active > 0
+            s.active -= 1
+        m[b.key] = s
+
+## Passive health: a run of failures marks the backend down for a while.
+fn note_failure(pool Pool, g Group, b Backend)
+    after := if b.max_fails > 0 then b.max_fails else int_opt(
+        g.opts,
+        "fail_after",
+        "int",
+        FAIL_AFTER,
+    )
+    timeout := dur_opt(g.opts, "fail_timeout", FAIL_TIMEOUT_MS)
+    now := time.now_ms()
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        s.fails += 1
+        if after > 0 and s.fails >= after
+            s.down_until = now + timeout
+            s.up_since = now + timeout
+        m[b.key] = s
+
+fn note_success(pool Pool, b Backend)
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        if s.fails != 0
+            s.fails = 0
+            s.down_until = 0
+            m[b.key] = s
+
+## The settings' helpers: a setting's value in `opts`, or `fallback`.
+pub fn int_opt(opts List[config.Setting], name str, slot str, fallback int) int
+    st := config.find(opts, name) else return fallback
+    st.int(slot, fallback)
+
+pub fn dur_opt(opts List[config.Setting], name str, fallback int) int
+    st := config.find(opts, name) else return fallback
+    st.duration("duration", fallback)
+
+pub fn bool_opt(opts List[config.Setting], name str, fallback bool) bool
+    st := config.find(opts, name) else return fallback
+    st.on("bool", fallback)
+
+@test fn forwarded_elements()
+    assert_eq(
+        forwarded_element("192.0.2.43", "https", "ex.com"),
+        "for=192.0.2.43;proto=https;host=\"ex.com\"",
+    )
+    assert_eq(forwarded_element("2001:db8::1", "http", ""), "for=\"[2001:db8::1]\";proto=http")
+
+@test fn proxy_protocol_lines()
+    mut r := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    r.peer = "203.0.113.9:51000"
+    r.local = "10.0.0.1:443"
+    assert_eq(proxy_header(r), "PROXY TCP4 203.0.113.9 10.0.0.1 51000 443\r\n")
+    r.peer = "[2001:db8::1]:51000"
+    r.local = "[2001:db8::2]:443"
+    assert_eq(proxy_header(r), "PROXY TCP6 2001:db8::1 2001:db8::2 51000 443\r\n")
+    r.local = "10.0.0.1:443"
+    assert_eq(proxy_header(r), "PROXY UNKNOWN\r\n")

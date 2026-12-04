@@ -1,0 +1,148 @@
+## The local certificate authority (spec 3.4): `tls internal`, and HTTPS
+## sites named `localhost`, `*.localhost`, an IP address or a name no public
+## CA can prove (one label, `.local`, `.internal`, `.home.arpa`),
+## get certificates signed by a root that Allium makes on first use and
+## keeps under `STORAGE/pki/local/`. Clients trust them once that root
+## (`root.crt`) is added to their trust store.
+##
+## Server certificates live a week and are issued again when less than two
+## days are left, at start, on reload and in the hourly certificate check.
+use acme
+use route
+use std.net.acme as stdacme
+
+## The root's common name.
+CA_NAME := "Allium Local CA"
+CA_DAYS := 3650
+LEAF_DAYS := 7
+## A server certificate is issued again when less than this is left.
+LEAF_RENEW_SECS := 172800
+
+## Whether no public CA can issue a certificate for `name`, so it gets one
+## from the local CA.
+pub fn local_name(name str) bool
+    n := name.strip_prefix("*.") else name
+    if n == "localhost" or not n.contains(".")
+        return true
+    if n.contains(":") or n.replace(".", "").chars().all(|c| c.is_digit())
+        return true
+    for suffix in [".localhost", ".local", ".internal", ".home.arpa"]
+        if n.ends_with(suffix)
+            return true
+    false
+
+## The names of `c` the local CA signs: all of them with `tls internal`;
+## the local ones of an automatic certificate.
+pub fn internal_names(c route.Cert) List[str]
+    if c.mode == "internal"
+        return c.names
+    if c.mode == "auto"
+        return c.names.filter(|n| local_name(n))
+    []
+
+## The directory of the local CA under storage root `root`.
+pub fn ca_dir(root str) str
+    "{root}/pki/local"
+
+## The certificate (with the root after it) and key for `names`, issued
+## again when it is missing, unreadable or near its end.
+pub fn internal_cert(root str, names List[str]) net.TlsCert ! str
+    now := time.now_ms() / 1000
+    dir := ca_dir(root)
+    base := "{dir}/certs/{acme.safe_name(names[0])}"
+    if have := read_leaf(base, names)
+        if have.ends - now >= LEAF_RENEW_SECS
+            return have.tls
+    ca_key, ca_pem := ensure_ca(dir, now)?
+    key := stdacme.new_key()
+    leaf := stdacme.local_cert(ca_key, CA_NAME, key, names, now - 300, LEAF_DAYS) else err
+        return "the local CA can't sign {names.join(", ")}: {err.message}"
+    chain := "{stdacme.pem("CERTIFICATE", leaf)}{ca_pem}"
+    kpem := stdacme.key_pem(key) else err
+        return "local CA: {err.message}"
+    acme.write_atomic("{base}.key", kpem) else err
+        return "local CA: {err}"
+    acme.write_atomic("{base}.crt", chain) else err
+        return "local CA: {err}"
+    net.TlsCert(cert: chain, key: kpem)
+
+## Whether the stored certificate for `names` needs issuing again.
+pub fn internal_due(root str, names List[str]) bool
+    have := read_leaf("{ca_dir(root)}/certs/{acme.safe_name(names[0])}", names) else return true
+    have.ends - time.now_ms() / 1000 < LEAF_RENEW_SECS
+
+## The stored certificate at `base` and when it ends, if it is for exactly
+## `names`.
+fn read_leaf(base str, names List[str]) Leaf?
+    chain := fs.read_text("{base}.crt") else return none
+    key := fs.read_text("{base}.key") else return none
+    info := stdacme.cert_info(chain) else return none
+    if info.names.sorted() != names.sorted()
+        return none
+    Leaf(tls: net.TlsCert(cert: chain, key: key), ends: info.not_after)
+
+## A stored server certificate and when it ends (Unix seconds).
+struct Leaf
+    tls net.TlsCert
+    ends int
+
+## The root's key and certificate (PEM), made the first time.
+fn ensure_ca(dir str, now int)(bytes, str) ! str
+    if kt := fs.read_text("{dir}/root.key")
+        key := stdacme.key_from_pem(kt) else err
+            return "{dir}/root.key: {err.message}"
+        pem := fs.read_text("{dir}/root.crt") else err
+            return "{dir}/root.crt: {err.kind}"
+        return (key, pem)
+    else err
+        _ := err
+    key := stdacme.new_key()
+    der := stdacme.local_ca(key, CA_NAME, now - 300, CA_DAYS) else err
+        return "local CA: {err.message}"
+    pem := stdacme.pem("CERTIFICATE", der)
+    kpem := stdacme.key_pem(key) else err
+        return "local CA: {err.message}"
+    acme.write_atomic("{dir}/root.key", kpem) else err
+        return "local CA: {err}"
+    acme.write_atomic("{dir}/root.crt", pem) else err
+        return "local CA: {err}"
+    io.eprint("allium: made a local CA; trust {dir}/root.crt to accept its certificates")
+    (key, pem)
+
+@test fn local_names()
+    assert(local_name("localhost"))
+    assert(local_name("app.localhost"))
+    assert(local_name("127.0.0.1"))
+    assert(local_name("::1"))
+    assert(local_name("printer.local"))
+    assert(local_name("db.internal"))
+    assert(local_name("nas"))
+    assert(local_name("*.dev.internal"))
+    assert(not local_name("example.test"))
+    assert(not local_name("example.com"))
+    assert(not local_name("*.example.com"))
+    c := route.Cert(names: ["example.com", "localhost"], mode: "auto", dns: route.Dns())
+    assert_eq(internal_names(c), ["localhost"])
+
+@test fn issues_and_reuses()
+    root := "{env.get("TMPDIR") else "/tmp"}/allium-localca-{proc.pid()}"
+    a := internal_cert(root, ["app.localhost", "127.0.0.1"]) else err
+        unreachable(err)
+    b := internal_cert(root, ["app.localhost", "127.0.0.1"]) else err
+        unreachable(err)
+    assert_eq(a.cert, b.cert)
+    assert(a.cert.contains("-----BEGIN CERTIFICATE-----"))
+    assert(not internal_due(root, ["app.localhost", "127.0.0.1"]))
+    assert(internal_due(root, ["other.localhost"]))
+    d := ca_dir(root)
+    for f in [
+        "certs/app.localhost.crt",
+        "certs/app.localhost.key",
+        "certs",
+        "root.crt",
+        "root.key",
+        "",
+        "../",
+    ]
+        fs.remove("{d}/{f}") else continue
+    fs.remove(root) else return

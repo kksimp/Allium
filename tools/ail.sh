@@ -18,7 +18,7 @@ src="${AIL_SRC:-$cache/ail}"
 quiet=; [ "${1:-}" = --path ] && quiet=1
 say() { [ -n "$quiet" ] || echo "ail.sh: $*" >&2; }
 
-if [ ! -d "$src/.git" ]; then
+if [ ! -e "$src/.git" ]; then
     say "cloning kksimp/ail into $src"
     mkdir -p "$(dirname "$src")"
     git clone -q https://github.com/kksimp/ail "$src"

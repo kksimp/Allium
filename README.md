@@ -26,8 +26,14 @@ and none of them is a release.
 |---|---|---|
 | M0 Skeleton | layout, `allium` command, test and benchmark harnesses | in review |
 | M1 Config | grammar, parser, validation, `check`, `fmt`, `import` | in review |
-| M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | not started |
-| M3 to M9 | TLS and HTTP/2, proxy, middleware, automatic HTTPS, dynamic config, HTTP/3, migration | not started |
+| M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | in review |
+| M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | in review |
+| M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with DNS service discovery (SRV, A and AAAA), WebSocket, FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, and TCP and UDP streams |
+| M5 Middleware | authentication, rate limits, CORS, error pages, compression | in review: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; semantic caching to come |
+| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review, with cluster storage locks; on-demand TLS to come |
+| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
+| M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | started: QUIC frames, packets and transport parameters, HTTP/3 frames and QPACK; packet protection waits on kksimp/ail#2291 |
+| M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`) |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every
@@ -45,14 +51,26 @@ tools/test.sh                        # builds .build/allium and runs every test
 .build/allium check tests/cli/data/minimal.conf
 ```
 
-`allium check`, `allium fmt` and `allium import nginx.conf` work today;
-`allium run` checks a configuration but does not serve yet, which arrives with
-milestone M2. The commands are described in [docs/cli.md](docs/cli.md).
+`allium run` serves static files, proxies to backends and gets its own
+certificates; `allium check`, `allium fmt` and `allium import nginx.conf`
+work too. A setting that is not built yet stops `run` with its line, so
+nothing is silently ignored. Today every connection holds an operating-system
+thread, so Allium is not yet suitable for many concurrent clients (see
+[docs/serving.md](docs/serving.md#concurrency)). The commands are described
+in [docs/cli.md](docs/cli.md).
+
+```sh
+printf ':8080\n    files .\n' > allium.conf
+.build/allium run                    # then: curl http://localhost:8080/README.md
+```
 
 ## Documentation
 
 - [docs/README.md](docs/README.md) is the index.
 - [docs/config.md](docs/config.md): the configuration format and every setting.
+- [docs/serving.md](docs/serving.md): running Allium: sites, static files, HTTPS, logs and reloads.
+- [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway, FastCGI, SCGI and uwsgi.
+- [docs/admin-api.md](docs/admin-api.md): changing a running server's configuration, with dry runs and rollback.
 - [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
 - [docs/development.md](docs/development.md): building, testing and the layout of the code.

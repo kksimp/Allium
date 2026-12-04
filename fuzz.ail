@@ -1,7 +1,14 @@
-## Fuzz properties for every parser in the config module. `ail test .` runs
+## Fuzz properties for every parser in the config module, and for the
+## parsers that read untrusted bytes off the network. `ail test .` runs
 ## each with generated inputs; `tools/fuzz.sh` runs each as a coverage-guided
 ## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
 use config
+use std.net.http2
+use mw
+use proxy
+use quic
+use h3
+use server
 
 ## Parsing never traps, whatever the input: it gives a config or problems.
 @test fn fuzz_parse(text str)
@@ -39,6 +46,50 @@ use config
     _ := config.parse_with(text, "f.conf", {}) else return
     _ := config.format(text, "f.conf") else return
 
+## A PROXY protocol header (v1 or v2) from a client never traps.
+@test fn fuzz_proxy_header(b bytes)
+    if got := proxy.read_proxy_header(b)
+        assert(got.1.len() <= b.len())
+    else err
+        assert(err != "")
+
+## The server name of any ClientHello (SNI passthrough) never traps.
+@test fn fuzz_sni(b bytes)
+    assert(server.server_name(b).len() <= b.len())
+
+## A MaxMind DB file never traps the reader, whatever it holds: it is
+## refused, or lookups answer a code or "".
+@test fn fuzz_geoip(b bytes)
+    db := mw.geodb_of(b, "f.mmdb") else return
+    _ := mw.country_of(db, "203.0.113.9")
+    _ := mw.country_of(db, "2001:db8::1")
+
+## The same for a real database with two of its bytes changed.
+@test fn fuzz_geoip_bytes(i int, x int, j int, y int)
+    mut b := (bytes.from_hex(mw.TINY_MMDB.join("")) else b"").to_list()
+    b[i.abs() % b.len()] = (x.abs() % 256).to_u8()
+    b[j.abs() % b.len()] = (y.abs() % 256).to_u8()
+    db := mw.geodb_of(bytes.from_list(b), "f.mmdb") else return
+    _ := mw.country_of(db, "203.0.113.9")
+    _ := mw.country_of(db, "198.51.100.1")
+    _ := mw.country_of(db, "2001:db8::1")
+
+## A FastCGI reply head never traps, whatever the backend sends.
+@test fn fuzz_cgi_head(b bytes)
+    r := proxy.cgi_reply(b)
+    assert(r.status >= 100 and r.status <= 999)
+    _ := proxy.blank_line(b.to_list())
+
+## A `traceparent` header is read or refused, never trapped on.
+@test fn fuzz_traceparent(s str)
+    p := server.parse_traceparent(s)
+    assert(p.len() == 0 or p.len() == 3)
+
+## The admin API's diff of two configurations never traps.
+@test fn fuzz_line_diff(a str, b str)
+    d := server.line_diff(a, b)
+    assert(d.all(|x| x.starts_with("- ") or x.starts_with("+ ")))
+
 ## The model with every position set to zero, to compare meanings.
 fn positionless(c config.Config) str
     mut j := c.to_json().to_text()
@@ -46,3 +97,56 @@ fn positionless(c config.Config) str
         re := regex.compile("\"{k}\":[0-9]+") else continue
         j = re.replace(j, "\"{k}\":0")
     j
+
+## QUIC frames (quic/wire.ail): parsing never traps, and what parses
+## encodes to bytes that parse back to the same frames.
+@test fn fuzz_quic_frames(payload bytes)
+    frames := quic.parse_frames(payload) else return
+    once := quic.frames_bytes(frames)
+    again := quic.parse_frames(once) else err
+        unreachable("re-encoded frames don't parse: {err}")
+    assert_eq(quic.frames_bytes(again), once)
+
+## QUIC packet headers and transport parameters never trap.
+@test fn fuzz_quic_packets(d bytes)
+    hs := quic.split_datagram(d, 8) else List[quic.Header]()
+    for h in hs
+        assert(h.end <= d.len() and h.pn_at <= h.end)
+    p := quic.parse_client_params(d) else quic.Params(active_cid_limit: 2)
+    assert(p.active_cid_limit >= 2)
+
+## QPACK and HTTP/3 frames: decoding never traps, and decoded fields
+## encode to a section that decodes the same.
+@test fn fuzz_h3(section bytes)
+    fields := h3.decode(section) else List[http2.Field]()
+    again := h3.decode(h3.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+    got := h3.next_frame(section) else none
+    if pair := got
+        assert(pair.1 <= section.len())
+
+## QUIC stream reassembly: pieces of a stream, overlapping and in any
+## order, come out whole and in order; and the packet-number ranges hold
+## each number once.
+@test fn fuzz_quic_reassembly(data bytes, cuts List[int], pns List[int])
+    mut s := quic.reassembly(data.len())
+    mut out := List[u8]()
+    for c in cuts
+        a := c.abs() % (data.len() + 1)
+        b := (c.abs() / 7) % (data.len() + 1)
+        lo := if a < b then a else b
+        hi := if a < b then b else a
+        got := s.add(lo, data[lo..hi], false) else err
+            unreachable("{err}")
+        out.push_bytes(got)
+    rest := s.add(0, data, true) else err
+        unreachable("{err}")
+    out.push_bytes(rest)
+    assert_eq(bytes.from_list(out), data)
+    assert(s.done())
+    mut r := quic.Received()
+    mut seen := Set[int]()
+    for p in pns
+        n := p.abs() % 1000
+        assert_eq(r.add(n), seen.add(n) or r.ranges.len() >= quic.ACK_RANGES_MAX)
