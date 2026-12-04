@@ -124,6 +124,9 @@ chain tiny_limit
             strip_prefix /pp
     /old
         redirect -> /new 302
+    /rolled
+        log $work/logs/rolled.log format common roll 300b keep 2
+        respond 200 "r"
     /readonly
         methods GET
         respond 200 "read"
@@ -360,6 +363,9 @@ expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"
 # The proxy.
 expect "proxy path" "$(curl_ "$H/api/x?q=1" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/x?q=1"
 expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "127.0.0.1"
+for _ in $(seq 12); do curl_ -o /dev/null "$H/rolled"; done
+for _ in $(seq 30); do [ -f "$work/logs/rolled.log.2" ] && break; sleep 0.1; done
+expect "log roll" "$(ls "$work/logs" | grep -c '^rolled\.log')" "3"
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
 expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "

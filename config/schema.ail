@@ -94,7 +94,7 @@ fn all_specs() List[Spec]
         s("idle_timeout", "GST", ["duration"], "How long an idle keep-alive connection stays open."),
         s("header_timeout", "GS", ["duration"], "How long a client may take to send its request headers."),
         s("max_body", "GSR", ["size"], "The largest request body accepted (413 above it)."),
-        s("log", "GSR", ["to:off|path [format common|combined|json] [template str]"], "Where access logs go, and their format."),
+        s("log", "GSR", ["to:off|path [format common|combined|json] [template str] [roll size] [every duration] [keep int]"], "Where access logs go, their format, and when the file rolls over."),
         # Sites.
         blk("tls", "ST", "X", ["mode:off|on|internal", "cert:path key:path", "[]"], "HTTPS: off, automatic (on), a local CA (internal), or a certificate and key."),
         s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),

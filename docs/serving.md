@@ -486,6 +486,17 @@ move on, and it writes in batches. A JSON line looks like this:
 {"time":"2026-12-04T08:12:05.721Z","remote_ip":"127.0.0.1","host":"example.com","method":"GET","uri":"/","protocol":"HTTP/2","status":200,"bytes":22,"duration_ms":0.41,"tls":true,"referer":"","user_agent":"curl/8.5.0"}
 ```
 
+Files roll over on their own, with no `logrotate` needed:
+
+```
+global
+    log /var/log/allium/access.log roll 100mb every 1d keep 7
+```
+
+When the file reaches `roll` or is `every` old, `access.log` becomes
+`access.log.1`, the older files move up one, and those past `keep` (5 unless
+set) are removed. The first `log` line that names a file sets its roll-over.
+
 ## Metrics
 
 ```

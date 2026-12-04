@@ -317,8 +317,7 @@ struct Open
 
 fn serve(c config.Config, plan route.Plan, path str) int
     mut logs := Logs()
-    for p in paths_of(c)
-        logs.files.push(LogFile(path: p, ch: Channel[str](4096)))
+    logs.files = log_files(c)
     sh := Shared(
         live: Mutex(live_of(c, plan)),
         version: Atomic(0),
@@ -414,7 +413,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         if w.on("bool", false)
             g.add(spawn watch_loop(path, c.files, sh, plan))
     for f in logs.files
-        g.add(spawn writer(f.path, f.ch))
+        g.add(spawn writer(f))
     for o in opened
         for _ in 0..ACCEPTORS
             g.add(spawn accept_loop(o.l, o.index, sh))

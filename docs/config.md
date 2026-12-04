@@ -430,7 +430,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `idle_timeout` | `idle_timeout DURATION` | the global block, a site, a stream block | How long an idle keep-alive connection stays open. |
 | `header_timeout` | `header_timeout DURATION` | the global block, a site | How long a client may take to send its request headers. |
 | `max_body` | `max_body SIZE` | the global block, a site, a route | The largest request body accepted (413 above it). |
-| `log` | `log off\|PATH [format common\|combined\|json] [template VALUE]` | the global block, a site, a route | Where access logs go, and their format. |
+| `log` | `log off\|PATH [format common\|combined\|json] [template VALUE] [roll SIZE] [every DURATION] [keep NUMBER]` | the global block, a site, a route | Where access logs go, their format, and when the file rolls over. |
 
 ### Sites, routes and chains
 
