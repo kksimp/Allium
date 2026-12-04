@@ -84,6 +84,8 @@ struct Live
     header_ms int
     ## The address listeners open on (`bind`).
     bind str
+    ## The `geoip` database, empty when none is set.
+    geo mw.GeoDb
     ## The stream blocks, as JSON: a reload may not change them.
     streams str
 
@@ -168,6 +170,9 @@ pub BUILT := {
     "maintenance",
     "replace",
     "provider",
+    "geoip",
+    "allow_countries",
+    "deny_countries",
     "client_ip_header",
     "param",
     "split",
@@ -295,6 +300,10 @@ pub fn run(path str) int
             io.eprint(p)
         io.eprint("allium: {path} uses settings this build of Allium can't serve yet")
         return 1
+    gp := geo_problem(c)
+    if gp != ""
+        io.eprint(gp)
+        return 1
     provided := first_provided(c.global)
     full := merged(c, provided)
     plan := route.build_plan(full) else err
@@ -313,8 +322,21 @@ fn live_of(c config.Config, plan route.Plan) Live
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
+        geo: geo_of(c),
         streams: [st.to_json().to_text() for st in c.streams].join("\n"),
     )
+
+## The `geoip` database of `c` (checked before), or an empty one.
+fn geo_of(c config.Config) mw.GeoDb
+    st := c.setting("geoip") else return mw.no_geoip()
+    mw.open_geoip(st.text("path", "")) else mw.no_geoip()
+
+## Why the `geoip` database of `c` can't be used, or "".
+fn geo_problem(c config.Config) str
+    st := c.setting("geoip") else return ""
+    _ := mw.open_geoip(st.text("path", "")) else err
+        return "{st.at.file}:{st.at.line}:{st.at.col}: {err}"
+    ""
 
 ## The `bind` address, or every IPv4 address.
 fn bind_host(c config.Config) str
@@ -561,6 +583,9 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
     mut problems := not_built(c)
     if problems.len() > 0
         return problems
+    gp := geo_problem(c)
+    if gp != ""
+        return [gp]
     plan := route.build_plan(c) else err
         return [err]
     want := ["{p.port}/{p.tls}" for p in plan.ports].sorted()
@@ -845,6 +870,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
         real_client(mut req, live.plan.global)
+        req.country = mw.country_of(live.geo, req.remote_ip())
         begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
@@ -1003,6 +1029,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         start_ns: time.mono_ns(),
     )
     real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     body := s.read_all() else err

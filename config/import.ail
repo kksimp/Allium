@@ -1214,6 +1214,8 @@ pub VARS := {
     "realip_remote_addr": "remote_ip",
     "remote_port": "remote_port",
     "remote_user": "remote_user",
+    "geoip_country_code": "country",
+    "geoip2_data_country_code": "country",
     "server_port": "server_port",
     "request_method": "method",
     "proxy_add_x_forwarded_for": "forwarded_for",

@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, OCSP stapling settings, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
-| Middleware | `allow`, `deny`, `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
+| Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk), `errors`, `header`, `expires`, `hsts`, `compress` | `semantic` caching |
 | Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `user` (giving root up after binding) | socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -134,6 +134,32 @@ its own choosing at the left. That address is then the one that `allow`,
 request from anywhere else keeps its connection's address, and the forwarding
 header it sent is dropped. `private` stands for the loopback, private and
 link-local ranges, which suits a load balancer on the same network.
+
+## Countries
+
+```
+global
+    geoip /var/lib/GeoIP/GeoLite2-Country.mmdb
+
+shop.example.com
+    deny_countries KP, IR
+    header X-Country {country}
+    /eu/*
+        allow_countries DE, FR, NL, IE
+        proxy -> 10.0.0.8:8080
+```
+
+`geoip` names a MaxMind DB file: GeoLite2 or GeoIP2, Country or City.
+Allium reads it with its own reader at start and on each reload, so
+updating the file (with `geoipupdate`, say) takes a reload. Each request is
+looked up once, by its client address (the real one behind
+[trusted proxies](#behind-a-load-balancer-or-cdn)). `deny_countries`
+answers `403` to clients from the listed countries, and `allow_countries`
+answers `403` to everyone else, including addresses the database doesn't
+know. Codes are ISO 3166 two-letter codes, in any case. `{country}` gives
+the code to headers, `when` routes and log templates, and is empty when the
+address isn't in the database. The database is the one licensed piece: it
+comes from MaxMind under their terms, not with Allium.
 
 ## The order of work for one request
 

@@ -93,6 +93,8 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
     s := ch.settings
     if not allowed(s, first)
         return msg.error_page(403)
+    if r := mw.country_refusal(s, first)
+        return r
     if r := method_refusal(s, first)
         return r
     if r := maintenance_reply(s)

@@ -240,6 +240,7 @@ header_up X-Real-IP {remote_ip}
 | `{query}`, `{query_suffix}` | the query; the same with its `?`, or nothing |
 | `{scheme}`, `{method}`, `{protocol}` | `http` or `https`; the method; `HTTP/1.1`, `HTTP/2` or `HTTP/3` |
 | `{remote_ip}`, `{remote_port}`, `{remote_user}` | the client's address, port and authenticated user |
+| `{country}` | the client's ISO country code from the `geoip` database, or empty |
 | `{server_port}` | the port the request arrived on |
 | `{tls_client_name}` | the common name of the client's certificate, on a port with `client_ca` |
 | `{forwarded_for}` | the client's `X-Forwarded-For` with its address added |
@@ -409,6 +410,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `admin` | `admin ADDRESS\|off [token_file PATH]` | the global block | Where the admin API listens (off by default); a public address needs a bearer token file. |
+| `geoip` | `geoip PATH` | the global block | A MaxMind DB country (or city) database, for allow_countries, deny_countries and {country}. |
 | `trusted_proxies` | `trusted_proxies FROM...` | the global block | Believe these proxies (load balancers, CDNs) about the client's address. |
 | `client_ip_header` | `client_ip_header NAME` | the global block | The header trusted proxies name the client in; X-Forwarded-For by default. |
 | `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
@@ -461,6 +463,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value. |
 | `tokens` | `tokens RATE per key\|ip`<br>`tokens RATE per header NAME` | a site, a route, a chain block | Limit LLM tokens per API key, counted from responses. |
 | `auth` | `auth basic\|keys FILE [realm VALUE] [header VALUE]`<br>`auth jwt KEY [issuer VALUE]`<br>`auth forward URL` | a site, a route, a chain block | Require authentication: basic users, API keys, JWT, or a forward-auth service. |
+| `allow_countries` | `allow_countries CODES...` | a site, a route, a chain block | Allow only clients from these countries (ISO codes, by geoip); others get 403. |
+| `deny_countries` | `deny_countries CODES...` | a site, a route, a chain block | Refuse clients from these countries (ISO codes, by geoip) with 403. |
 | `allow` | `allow FROM...` | a site, a route, a chain block, a stream block | Allow these client addresses; once any allow is set, others get 403. |
 | `deny` | `deny FROM...` | a site, a route, a chain block, a stream block | Refuse these client addresses with 403. |
 | `compress` | `compress off\|gzip\|br\|zstd...` | a site, a route, a chain block | Compress responses with the first algorithm the client accepts. |

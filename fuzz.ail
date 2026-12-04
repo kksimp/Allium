@@ -3,6 +3,7 @@
 ## each with generated inputs; `tools/fuzz.sh` runs each as a coverage-guided
 ## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
 use config
+use mw
 use proxy
 use server
 
@@ -52,6 +53,23 @@ use server
 ## The server name of any ClientHello (SNI passthrough) never traps.
 @test fn fuzz_sni(b bytes)
     assert(server.server_name(b).len() <= b.len())
+
+## A MaxMind DB file never traps the reader, whatever it holds: it is
+## refused, or lookups answer a code or "".
+@test fn fuzz_geoip(b bytes)
+    db := mw.geodb_of(b, "f.mmdb") else return
+    _ := mw.country_of(db, "203.0.113.9")
+    _ := mw.country_of(db, "2001:db8::1")
+
+## The same for a real database with two of its bytes changed.
+@test fn fuzz_geoip_bytes(i int, x int, j int, y int)
+    mut b := (bytes.from_hex(mw.TINY_MMDB.join("")) else b"").to_list()
+    b[i.abs() % b.len()] = (x.abs() % 256).to_u8()
+    b[j.abs() % b.len()] = (y.abs() % 256).to_u8()
+    db := mw.geodb_of(bytes.from_list(b), "f.mmdb") else return
+    _ := mw.country_of(db, "203.0.113.9")
+    _ := mw.country_of(db, "198.51.100.1")
+    _ := mw.country_of(db, "2001:db8::1")
 
 ## A FastCGI reply head never traps, whatever the backend sends.
 @test fn fuzz_cgi_head(b bytes)

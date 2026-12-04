@@ -61,6 +61,7 @@ global
     storage $work/data
     admin 127.0.0.1:$aport
     trusted_proxies 127.0.0.1
+    geoip $root/testdata/tiny.mmdb
     provider http http://127.0.0.1:$http/provided/p.conf every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
@@ -145,6 +146,9 @@ chain tiny_limit
         replace one uno
         proxy -> 127.0.0.1:$b1
             strip_prefix /swap
+    /geo
+        deny_countries zz
+        respond 200 "from {country}"
     /whoami
         respond 200 "{remote_ip}"
     /teapot
@@ -386,6 +390,8 @@ expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -
 expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "
 expect "replace" "$(curl_ "$H/swapped")" "short and strong"
 expect "replace proxied" "$(curl_ "$H/swap/x" | grep -o '"name":"[a-z]*"')" '"name":"uno"'
+expect "geoip allowed" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4' "$H/geo")" "from YY"
+expect "geoip denied" "$(code -H 'X-Forwarded-For: 203.0.113.9' "$H/geo")" "403"
 expect "trusted proxy client" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4, 203.0.113.9' "$H/whoami")" "203.0.113.9"
 expect "trusted proxy xff" "$(curl_ -H 'X-Forwarded-For: 203.0.113.9' "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "203.0.113.9, 127.0.0.1"
 expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"

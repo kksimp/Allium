@@ -29,6 +29,8 @@ pub struct Request
     pub body bytes = b""
     ## The client's address and port, `ip:port`.
     pub peer str = ""
+    ## The client's country (ISO code) from the `geoip` database, or "".
+    pub country str = ""
     ## The connection's own address when `peer` came from a trusted proxy's
     ## forwarding header (server/realip.ail), else "".
     pub direct str = ""
