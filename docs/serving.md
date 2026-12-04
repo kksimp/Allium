@@ -36,7 +36,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp` | `fastcgi`, `stream` blocks |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
@@ -113,9 +113,10 @@ request is a loop and gets `500`.
    limits ([proxy.md](proxy.md#llm-backends)).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-7. **The cache** answers, or **the handler** produces the reply: `files`, `respond`, a `redirect` with
-   no `from`, or `proxy`. A route with no handler of its own uses its
-   parent's; with none at all, the reply is `404`.
+7. **The cache** answers, or **the handler** produces the reply: `files`,
+   `respond`, a `redirect` with no `from`, `proxy` or `mcp`. A route with
+   no handler of its own uses its parent's; with none at all, the reply is
+   `404`.
 8. **On the way out:** an `errors` page replaces a listed error, the CORS
    headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
    or remove with `-Name`), and `compress`.
