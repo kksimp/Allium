@@ -30,7 +30,8 @@ and none of them is a release.
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | in review |
 | M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket; h2c and gRPC to come |
 | M6 Automatic HTTPS | ACME with HTTP-01, renewal | in review; DNS-01 and wildcards to come |
-| M5, M7 to M9 | middleware, dynamic config, HTTP/3, migration | not started |
+| M5 Middleware | rate limits, CORS, error pages, compression | in progress |
+| M7 to M9 | dynamic config, HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every

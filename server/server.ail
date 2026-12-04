@@ -8,6 +8,7 @@
 use config
 use http1
 use msg
+use mw
 use proxy
 use route
 use std.net.http2
@@ -27,6 +28,8 @@ pub struct Shared
     ## TLS listeners opened after start, once their first automatic
     ## certificate arrived; closed at a stop like the rest.
     pub late Mutex[List[net.Listener]]
+    ## Rate-limit state, kept across reloads.
+    pub lim mw.Limiter
 
 struct Live
     plan route.Plan
@@ -82,6 +85,13 @@ pub BUILT := {
     "header_up",
     "header_down",
     "keepalive",
+    "limit",
+    "cors",
+    "errors",
+    "methods",
+    "headers",
+    "credentials",
+    "max_age",
     "websocket",
     "pass_host",
     "fail_after",
@@ -196,6 +206,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         logs: logs,
         challenges: Mutex(Map[str, str]()),
         late: Mutex(List[net.Listener]()),
+        lim: mw.new_limiter(),
     )
     mut opened := List[Open]()
     mut waiting := List[int]()
@@ -437,7 +448,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
             ver = sh.version.load()
             live = sh.live.get()
         port := live.plan.ports[index]
-        ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+        ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim)
         mut req := h.req
         req.peer = peer
         req.tls = port.tls
@@ -538,7 +549,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
     live := sh.live.get()
     port := live.plan.ports[index]
-    ctx := Ctx(plan: live.plan, port: port, ups: live.pool)
+    ctx := Ctx(plan: live.plan, port: port, ups: live.pool, lim: sh.lim)
     mut method := ""
     mut target := "/"
     mut authority := ""

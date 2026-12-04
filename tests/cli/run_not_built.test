@@ -2,7 +2,7 @@
 args: run tests/cli/data/unbuilt.conf
 exit: 1
 ---
-tests/cli/data/unbuilt.conf:3:5: "limit" is not built yet; remove it to run this configuration
+tests/cli/data/unbuilt.conf:3:5: "auth" is not built yet; remove it to run this configuration
 tests/cli/data/unbuilt.conf:5:9: "h2c" backends are not built yet; use http or https
 tests/cli/data/unbuilt.conf:6:13: "balance queue-depth" is not built yet
 allium: tests/cli/data/unbuilt.conf uses settings this build of Allium can't serve yet

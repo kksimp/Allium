@@ -1,0 +1,52 @@
+## Custom error pages (spec 3.5): `errors STATUS... -> PAGE`. When the
+## reply's status is listed, a PAGE path is served from `root` in its place,
+## keeping the status; a PAGE URL (`https://...`) is a `302` to it.
+use config
+use files
+use msg
+use route
+
+## The page for `r`, when an `errors` line names its status, else `r`.
+pub fn error_pages(s List[config.Setting], req msg.Request, v route.Vars, r msg.Reply) msg.Reply
+    if r.status < 400
+        return r
+    for st in config.find_all(s, "errors")
+        codes := st.statuses("status")
+        if not codes.contains(r.status)
+            continue
+        page := route.expand(st.text("page", ""), v)
+        if page.contains("://")
+            return msg.redirect(302, page)
+        if not page.starts_with("/")
+            return r
+        return page_reply(s, req, v, page, r)
+    r
+
+## `page` under `root`, with the status of `orig`. If the page itself can't
+## be served, `orig` stands.
+fn page_reply(
+    s List[config.Setting],
+    req msg.Request,
+    v route.Vars,
+    page str,
+    orig msg.Reply,
+) msg.Reply
+    st := config.find(s, "root") else return orig
+    path := page.split("?")[0]
+    mut sub := req
+    sub.method = if req.method == "HEAD" then "HEAD" else "GET"
+    sub.target = path
+    sub.path = path
+    sub.query = ""
+    sub.headers = [h for h in req.headers if h.name == "accept-encoding"]
+    mut got := files.serve(sub, files.Options(root: st.text("path", ".")), v)
+    if got.status != 200
+        return orig
+    got.status = orig.status
+    for h in ["etag", "last-modified", "accept-ranges"]
+        got.remove(h)
+    got.set("cache-control", "no-store")
+    for h in orig.headers
+        if h.name == "allow" or h.name == "www-authenticate" or h.name == "retry-after"
+            got.set(h.name, h.value)
+    got

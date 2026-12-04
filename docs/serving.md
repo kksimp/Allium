@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `header`, `expires`, `hsts`, `compress` | `limit`, `auth`, `cors`, `cache`, `errors`, `crawlers`, `tokens` |
+| Middleware | `allow`, `deny`, `limit`, `cors`, `errors`, `header`, `expires`, `hsts`, `compress` | `auth`, `rewrite`, `cache`, `crawlers`, `tokens` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
 The settings in the "not built" column, and global settings such as `admin`,
@@ -89,13 +89,73 @@ parents') decide what happens.
 
 1. **Access rules.** `deny` ranges get `403`; once any `allow` is set, only
    its ranges get in.
-2. **Host and path redirects** (`redirect www.example.com -> example.com`,
+2. **CORS preflights** from an allowed origin are answered (`204`).
+3. **Rate limits** delay or refuse the request (`429`).
+4. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-3. **The handler** produces the reply: `files`, `respond`, a `redirect` with
+5. **The handler** produces the reply: `files`, `respond`, a `redirect` with
    no `from`, or `proxy`. A route with no handler of its own uses its
    parent's; with none at all, the reply is `404`.
-4. **On the way out:** `expires`, `hsts` (HTTPS only), `header` (set, or
-   remove with `-Name`), then `compress`.
+6. **On the way out:** an `errors` page replaces a listed error, the CORS
+   headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
+   or remove with `-Name`), and `compress`.
+
+## Rate limits
+
+```
+api.example.com
+    limit 100/min per ip burst 20
+    limit 10/s per key nodelay
+    limit 1000/hour per header X-Tenant
+```
+
+Each `limit` line counts requests per key: the client's address (`ip`), the
+`host`, a header's value, or the API key (`key`: `X-API-Key`, or a
+`Bearer` token, else the client's address). A request without the header a
+line counts by is not limited by that line.
+
+A line allows `RATE`, plus `burst` more at once (none by default). Requests
+are spaced out at the rate: one that comes early, but within the burst,
+waits for its turn, as nginx's `limit_req` does, unless `nodelay` lets it
+through at once. One beyond the burst gets `429 Too Many Requests` with
+`Retry-After`. Several lines all apply; the first refusal wins. The counts
+live in memory, are kept across reloads, and are not shared between
+machines.
+
+## CORS
+
+```
+/api/*
+    cors https://app.example.com, https://admin.example.com
+        methods GET, POST, DELETE
+        headers Content-Type, Authorization
+        credentials on
+        max_age 1h
+```
+
+`cors` lists the origins whose pages may call the route (`*` for any).
+A preflight (`OPTIONS` with `Access-Control-Request-Method`) from one of
+them is answered `204` with the allowed `methods` (`GET, HEAD, PUT, PATCH,
+POST, DELETE` by default), `headers` (by default those the browser asked
+for), `credentials` and `max_age`. Other requests from them get
+`Access-Control-Allow-Origin` on the reply. With `credentials on`, the
+origin is echoed instead of `*`, as browsers require. A request from any
+other origin is served as usual, without CORS headers, so the browser keeps
+the reply from the page. `cors off` turns off a parent's setting.
+
+## Error pages
+
+```
+example.com
+    root /srv/site
+    errors 404 -> /404.html
+    errors 500 502 503 504 -> /50x.html
+    errors 403 -> https://example.com/denied
+```
+
+When a reply has a listed status, `PAGE` is served from `root` in its
+place, keeping the status, with `Cache-Control: no-store`. A page that
+can't be served leaves the original reply. A URL gets a `302` to it.
 
 ## Static files
 

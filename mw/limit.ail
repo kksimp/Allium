@@ -1,0 +1,160 @@
+## Rate limits (spec 3.5): `limit RATE per ip|key|host|header NAME [burst N]
+## [nodelay]`. Each limit line keeps, per key, the time its next request is
+## due (GCRA, the generic cell rate algorithm, which behaves as a token
+## bucket of `burst` extra requests refilled at RATE). A request that comes
+## too early is delayed into its slot when it is within the burst (unless
+## `nodelay`), and refused with `429` beyond it.
+use config
+use msg
+
+## The state is split over this many locks, so busy keys rarely wait on
+## each other.
+SHARDS := 64
+
+## A shard with more keys than this drops the ones whose slots have passed.
+SWEEP_AT := 16384
+
+## The due times of every key of every limit line, shared by all
+## connections and kept across reloads.
+pub struct Limiter
+    shards List[Mutex[Map[str, int]]]
+
+pub fn new_limiter() Limiter
+    Limiter(shards: [Mutex(Map[str, int]()) for _ in 0..SHARDS])
+
+## What a limit decided for one request.
+pub struct Verdict
+    pub ok bool = true
+    ## How long to hold the request before it goes on (milliseconds).
+    pub delay_ms int = 0
+    ## For a refusal: when a retry may pass (seconds, for `Retry-After`).
+    pub retry_s int = 0
+
+## Applies every `limit` line in `s` to `req`, in order. The first refusal
+## wins; delays add up.
+pub fn check_all(lim Limiter, s List[config.Setting], req msg.Request) Verdict
+    mut out := Verdict()
+    for st in config.find_all(s, "limit")
+        v := check(lim, st, req, now_us())
+        if not v.ok
+            return v
+        out.delay_ms += v.delay_ms
+    out
+
+## One `limit` line for `req` at time `now` (microseconds).
+@allow("expr.match.3")
+pub fn check(lim Limiter, st config.Setting, req msg.Request, now int) Verdict
+    rv := st.get("rate") else return Verdict()
+    count, per_ms := match rv
+        config.Value.Rate(c, p) => (c, p)
+        _ => return Verdict()
+    if count <= 0 or per_ms <= 0
+        return Verdict()
+    k := key_of(st, req)
+    if k == ""
+        return Verdict()
+    step := per_ms * 1000 / count
+    burst := st.int("burst", 0)
+    slack := burst * step
+    id := "{st.at.file}:{st.at.line}:{st.at.col}|{k}"
+    shard := lim.shards[fnv(id) % SHARDS]
+    mut out := Verdict()
+    with shard as mut m
+        due := m.get(id) else now
+        start := if due > now then due else now
+        if start - now > slack
+            out = Verdict(ok: false, retry_s: (start - slack - now + 999999) / 1000000)
+        else
+            m[id] = start + step
+            if not st.has("nodelay")
+                out.delay_ms = (start - now) / 1000
+            if m.len() > SWEEP_AT
+                sweep(mut m, now)
+    out
+
+## The key a limit counts by: the client's address, the host, a header's
+## value, or for `key` the API key (`X-API-Key`, or a bearer token, else
+## the client's address). An empty key is not limited.
+fn key_of(st config.Setting, req msg.Request) str
+    match st.text("by", "ip")
+        "host" => req.host
+        "header" => req.header(st.text("name", "").to_lower()) else ""
+        "key" => api_key(req) else req.remote_ip()
+        _ => req.remote_ip()
+
+## The API key a request carries, if any.
+pub fn api_key(req msg.Request) str?
+    if k := req.header("x-api-key")
+        return k
+    a := req.header("authorization") else return none
+    if a.to_lower().starts_with("bearer ")
+        return a.slice(7, a.len()).trim()
+    none
+
+fn sweep(mut m Map[str, int], now int)
+    old := [k for k, v in m if v <= now]
+    for k in old
+        _ := m.remove(k)
+
+fn now_us() int
+    time.mono_ns() / 1000
+
+fn fnv(s str) int
+    mut h := -3750763034362895579
+    for c in s.to_bytes()
+        h = (h ^ c.to_int()).wrapping_mul(1099511628211)
+    h & 9223372036854775807
+
+fn limit_rule(text str) config.Setting
+    c := config.parse(":80\n    {text}\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    c.sites[0].settings[0]
+
+fn req_from(ip str) msg.Request
+    msg.Request(
+        method: "GET",
+        target: "/",
+        path: "/",
+        query: "",
+        version: "HTTP/1.1",
+        host: "a",
+        peer: "{ip}:5000",
+    )
+
+@test fn burst_then_refuse()
+    lim := new_limiter()
+    st := limit_rule("limit 1/s per ip burst 2 nodelay")
+    r := req_from("10.0.0.1")
+    t := 1000000000
+    assert(check(lim, st, r, t).ok)
+    assert(check(lim, st, r, t).ok)
+    assert(check(lim, st, r, t).ok)
+    no := check(lim, st, r, t)
+    assert(not no.ok)
+    assert_eq(no.retry_s, 1)
+    # Another client has its own bucket; a second later one more passes.
+    assert(check(lim, st, req_from("10.0.0.2"), t).ok)
+    assert(check(lim, st, r, t + 1000000).ok)
+
+@test fn delays_within_burst()
+    lim := new_limiter()
+    st := limit_rule("limit 10/s per ip burst 5")
+    r := req_from("10.0.0.1")
+    t := 1000000000
+    assert_eq(check(lim, st, r, t).delay_ms, 0)
+    assert_eq(check(lim, st, r, t).delay_ms, 100)
+    assert_eq(check(lim, st, r, t).delay_ms, 200)
+
+@test fn keys_and_headers()
+    lim := new_limiter()
+    st := limit_rule("limit 1/min per header X-Tenant nodelay")
+    mut r := req_from("10.0.0.1")
+    # No header: not limited.
+    assert(check(lim, st, r, 0).ok)
+    assert(check(lim, st, r, 0).ok)
+    r.headers = [msg.Header(name: "x-tenant", value: "acme")]
+    assert(check(lim, st, r, 0).ok)
+    assert(not check(lim, st, r, 0).ok)
+    mut k := req_from("10.0.0.9")
+    k.headers = [msg.Header(name: "authorization", value: "Bearer abc")]
+    assert_eq(api_key(k) else "", "abc")

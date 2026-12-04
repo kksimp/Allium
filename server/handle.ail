@@ -5,6 +5,7 @@
 use config
 use files
 use msg
+use mw
 use proxy
 use route
 
@@ -13,6 +14,7 @@ pub struct Ctx
     pub plan route.Plan
     pub port route.Port
     pub ups proxy.Pool
+    pub lim mw.Limiter
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -46,8 +48,15 @@ pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
         captures: t.chosen.captures,
         root: text_setting(t.chosen.settings, "root", "path", ""),
     )
+    s := t.chosen.settings
     mut r := run_chain(ctx, req, t.chosen, v)
-    finish(req, t.chosen.settings, mut r)
+    if _ := r.tunnel
+        return r
+    r = mw.error_pages(s, req, v, r)
+    if c := config.find(s, "cors")
+        if origin := mw.origin_allowed(c, req)
+            mw.decorate(c, origin, mut r)
+    finish(req, s, mut r)
     r
 
 ## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
@@ -61,6 +70,17 @@ fn run_chain(ctx Ctx, req msg.Request, ch route.Chosen, v route.Vars) msg.Reply
     s := ch.settings
     if not allowed(s, req)
         return msg.error_page(403)
+    if c := config.find(s, "cors")
+        if mw.is_preflight(req)
+            if origin := mw.origin_allowed(c, req)
+                return mw.preflight(c, req, origin)
+    verdict := mw.check_all(ctx.lim, s, req)
+    if not verdict.ok
+        mut r := msg.error_page(429)
+        r.set("retry-after", "{verdict.retry_s}")
+        return r
+    if verdict.delay_ms > 0
+        time.sleep_ms(verdict.delay_ms)
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")

@@ -30,6 +30,7 @@ mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
+echo 'custom not found' > "$work/www/404.html"
 head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
@@ -57,6 +58,16 @@ global
         redirect -> /new 302
     /teapot
         respond 418 "short and stout"
+    /limited
+        limit 2/min per ip burst 1 nodelay
+        respond 200 "ok"
+    /cors/*
+        cors https://app.test
+            methods GET, POST
+            max_age 10m
+        respond 200 "data"
+    /pages/*
+        errors 404 -> /404.html
     /private/*
         deny all
     /ws
@@ -100,6 +111,17 @@ expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' 
 expect "deny" "$(code "$H/private/x")" "403"
 expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
 expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+
+# Middleware: rate limits, CORS and error pages.
+codes="$(for i in 1 2 3; do code "$H/limited"; echo; done | tr '\n' ' ')"
+expect "limit" "$codes" "200 200 429 "
+expect "limit retry-after" "$(curl_ -I "$H/limited" | tr -d '\r' | grep -i '^retry-after:' | cut -d' ' -f2)" "30"
+pre="$(curl_ -X OPTIONS -o /dev/null -w '%{http_code}' -D "$work/cors.h" -H 'Origin: https://app.test' -H 'Access-Control-Request-Method: POST' "$H/cors/x")"
+expect "cors preflight" "$pre $(tr -d '\r' < "$work/cors.h" | grep -i '^access-control-allow-methods:' | cut -d' ' -f2-)" "204 GET, POST"
+expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr -d '\r' | grep -i '^access-control-allow-origin:' | cut -d' ' -f2)" "https://app.test"
+expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
+expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
+ 404"
 
 # Compression, each algorithm round-tripped by curl.
 for enc in gzip br zstd; do

@@ -328,3 +328,12 @@ pub fn Cond.text(self) str
 ## The texts of a list slot (or a single value), in order.
 pub fn Setting.texts(self, key str) List[str]
     [text_of(x) for x in many_of(self.values.get(key))]
+
+## The statuses of a list slot (or a single value), in order.
+@allow("expr.match.3") pub fn Setting.statuses(self, key str) List[int]
+    mut out := List[int]()
+    for x in many_of(self.values.get(key))
+        match x
+            Value.Status(n) => out.push(n)
+            _ => continue
+    out
