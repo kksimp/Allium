@@ -1,0 +1,32 @@
+## Extension protocols (spec 3.11): a backend whose scheme is not one of
+## Allium's own (`config.SCHEMES`) is served by the protocol an extension
+## compiled into this build registered for that scheme.
+use config
+use ext
+use extensions
+use msg
+
+## Whether backends of target `t` go through an extension's protocol.
+pub fn is_ext_scheme(t config.Target) bool
+    t.upstream == "" and t.scheme != "unix" and not config.SCHEMES.contains(t.scheme)
+
+## One attempt through an extension's protocol. The request's body is whole
+## here (`forward` reads a streamed one first).
+fn ext_attempt(pool Pool, g Group, b Backend, req msg.Request) msg.Reply ! Failed
+    t := b.target
+    p := ext.protocol(extensions.all(), t.scheme) else
+        return failed(502, "no extension in this build serves {t.scheme}://", false)
+    up := ext.Upstream(
+        req: req,
+        host: t.host,
+        port: t.port,
+        path: t.path,
+        timeout_ms: dur_opt(g.opts, "read_timeout", READ_MS),
+    )
+    call := p.call
+    begin(pool, b)
+    r := call(up) else err
+        end(pool, b)
+        return failed(502, "{b.key}: {err}", true)
+    end(pool, b)
+    r

@@ -235,7 +235,7 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(u.settings, mut out)
         for sv in u.servers
             sc := sv.target.scheme
-            if not BACKEND_SCHEMES.contains(sc)
+            if not BACKEND_SCHEMES.contains(sc) and not proxy.is_ext_scheme(sv.target)
                 out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c or grpc")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
@@ -301,7 +301,8 @@ BACKEND_SCHEMES := ["http", "https", "h2c", "grpc"]
     for v in config.many_of(s.get("to"))
         match v
             config.Value.Dest(t) =>
-                if t.scheme != "" and not allowed.contains(t.scheme)
+                # An extension's scheme is checked by `unknown_plugins`.
+                if t.scheme != "" and not allowed.contains(t.scheme) and not proxy.is_ext_scheme(t)
                     return t.scheme
             _ => continue
     ""

@@ -20,7 +20,8 @@
 ##         ext.Step.Next(c.req)
 ##
 ## and a configuration uses it with `plugin greet world` in a site, route
-## or chain, or `provider plugin NAME ENDPOINT` in the global block.
+## or chain, `provider plugin NAME ENDPOINT` in the global block, or
+## `proxy -> SCHEME://host:port` for a protocol it serves.
 use msg
 
 ## What one extension adds.
@@ -28,6 +29,7 @@ pub struct Extension
     pub name str
     pub middleware List[Middleware] = []
     pub providers List[Provider] = []
+    pub protocols List[Protocol] = []
 
 ## Middleware run by `plugin NAME ARGS...` lines, after authentication and
 ## rate limits and before the handler.
@@ -52,6 +54,32 @@ pub enum Step
 pub struct Provider
     pub name str
     pub fetch fn(str) str ! Fail
+
+## An upstream protocol: `proxy -> SCHEME://host:port[/path]` (or an
+## upstream server so written) sends requests through `call` instead of
+## HTTP. A failure counts against the backend like one that can't be
+## reached, and the request may be tried on the next backend.
+pub struct Protocol
+    pub scheme str
+    pub call fn(Upstream) msg.Reply ! Fail
+
+## One request for a protocol's backend.
+pub struct Upstream
+    pub req msg.Request
+    pub host str
+    pub port int
+    ## The target's path, "" when it has none.
+    pub path str
+    ## How long the backend may take to answer (`read_timeout`).
+    pub timeout_ms int
+
+## The protocol whose scheme is `scheme` among `all`'s.
+pub fn protocol(all List[Extension], scheme str) Protocol?
+    for e in all
+        for p in e.protocols
+            if p.scheme == scheme
+                return p
+    none
 
 ## The middleware named `name` among `all`'s.
 pub fn middleware(all List[Extension], name str) Middleware?

@@ -1,10 +1,12 @@
 ## Running extensions (spec 3.11): `plugin NAME ARGS...` lines run the
 ## middleware an extension compiled into this build registered as NAME,
-## and `provider plugin NAME ENDPOINT` asks its provider for configuration.
+## `provider plugin NAME ENDPOINT` asks its provider for configuration, and
+## a proxy target with an extension's scheme goes through its protocol.
 use config
 use ext
 use extensions
 use msg
+use proxy
 
 ## Runs the route's `plugin` lines in order on `req`: a step that passes
 ## the request on may change it; the first answer ends the chain.
@@ -22,7 +24,8 @@ fn run_plugins(s List[config.Setting], mut req msg.Request) msg.Reply?
     none
 
 ## `plugin` and `provider plugin` lines that name nothing in this build,
-## as `file:line:col: message` lines.
+## and targets whose scheme no extension serves or that are used where an
+## extension protocol can't be, as `file:line:col: message` lines.
 pub fn unknown_plugins(c config.Config) List[str]
     all := extensions.all()
     mut out := List[str]()
@@ -37,7 +40,63 @@ pub fn unknown_plugins(c config.Config) List[str]
             if _ := ext.provider(all, name)
                 continue
             out.push("{p.at.file}:{p.at.line}:{p.at.col}: no extension in this build has provider \"{name}\"; build one with `allium build --with DIR`")
+    mut http := List[config.Setting]()
+    http.extend(c.global)
+    for si in c.sites
+        http.extend(si.settings)
+        for r in si.routes
+            route_settings(r, mut http)
+    for ch in c.chains
+        http.extend(ch.settings)
+    for u in c.upstreams
+        http.extend(u.settings)
+        for sv in u.servers
+            if bad := scheme_problem(all, sv.target, "proxy", false)
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: {bad}")
+    for st in http
+        scheme_problems(all, st, false, mut out)
+    for sm in c.streams
+        for st in sm.settings
+            scheme_problems(all, st, true, mut out)
     out
+
+fn route_settings(r config.Route, mut out List[config.Setting])
+    out.extend(r.settings)
+    for k in r.routes
+        route_settings(k, mut out)
+
+## The problems of the extension-protocol targets of `st` and its block.
+fn scheme_problems(all List[ext.Extension], st config.Setting, stream bool, mut out List[str])
+    for v in st.values.values()
+        for t in dests(v)
+            if bad := scheme_problem(all, t, st.name, stream)
+                line := "{st.at.file}:{st.at.line}:{st.at.col}: {bad}"
+                if not out.contains(line)
+                    out.push(line)
+    for k in st.children
+        scheme_problems(all, k, stream, mut out)
+
+@allow("expr.match.3") fn dests(v config.Value) List[config.Target]
+    match v
+        config.Value.Dest(t) => [t]
+        config.Value.Many(items) =>
+            mut out := List[config.Target]()
+            for i in items
+                out.extend(dests(i))
+            out
+        _ => []
+
+## What is wrong with target `t` of setting `name`, if anything.
+fn scheme_problem(all List[ext.Extension], t config.Target, name str, stream bool) str?
+    if not proxy.is_ext_scheme(t)
+        return none
+    if _ := ext.protocol(all, t.scheme)
+        if stream
+            return "{t.scheme}:// is an extension's HTTP protocol; a stream block proxies TCP or UDP"
+        if name != "proxy"
+            return "{t.scheme}:// is an extension's protocol, which only `proxy` can use"
+        return none
+    "\"{t.scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss, or a protocol of an extension built in with `allium build --with DIR`"
 
 ## Every `plugin` line of `c`: in sites, their routes, and chains.
 fn plugin_lines(c config.Config) List[config.Setting]
@@ -61,3 +120,22 @@ fn plugin_value(name str, endpoint str) str ! Fail
         return Fail(msg: "no extension in this build has provider \"{name}\"")
     f := p.fetch
     f(endpoint)?
+
+@test fn checks_extension_schemes()
+    fn answer(u ext.Upstream) msg.Reply ! Fail
+        msg.text(200, u.host)
+    all := [ext.Extension(name: "t", protocols: [ext.Protocol(scheme: "redis", call: answer)])]
+    redis := config.Target(scheme: "redis", host: "c", port: 6379)
+    assert(scheme_problem(all, redis, "proxy", false) == none)
+    assert((scheme_problem(all, redis, "mirror", false) else "").contains("only `proxy`"))
+    assert((scheme_problem(all, redis, "proxy", true) else "").contains("stream block"))
+    ftp := config.Target(scheme: "ftp", host: "c", port: 21)
+    assert((scheme_problem(all, ftp, "proxy", false) else "").contains("is not a scheme"))
+    assert(
+        scheme_problem(
+            [],
+            config.Target(scheme: "https", host: "c", port: 443),
+            "mirror",
+            false,
+        ) == none,
+    )

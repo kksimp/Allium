@@ -476,7 +476,8 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
 [kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
-`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like). A FastCGI, SCGI or uwsgi server is
+`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like) that is not an
+extension's protocol ([extensions.md](extensions.md#backend-protocols)). A FastCGI, SCGI or uwsgi server is
 reached over TCP; Unix sockets wait on the AIL standard library
 ([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
 PHP-FPM's `listen` to `127.0.0.1:9000`.

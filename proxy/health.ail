@@ -86,7 +86,8 @@ fn probe(c Check) bool
     port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
     conn := dial(t.scheme, t.host, port, c.timeout_ms) else return false
     defer conn.close()
-    if c.tcp
+    # An extension's protocol is not HTTP: a connection that opens is enough.
+    if c.tcp or is_ext_scheme(t)
         return true
     if t.scheme == "h2c" or t.scheme == "grpc"
         return probe_h2(c, conn)

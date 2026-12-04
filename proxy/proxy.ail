@@ -161,10 +161,11 @@ pub fn forward(
         r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
         return r
     mirror_out(pool, g.opts, req)
-    # HTTP/2 backends take a streamed body whole: read it once, here, so
+    # HTTP/2 and extension backends take a streamed body whole: read it once, here, so
     # any backend of the group may be tried with it.
     mut sent := req
-    if has_upload(req) and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc")
+    if has_upload(req)
+        and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc" or is_ext_scheme(x.target))
         sent = whole_body(req) else err
             return proxy_error(req, err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
@@ -215,6 +216,8 @@ fn attempt_one(
 ) msg.Reply ! Failed
     if b.target.scheme == "h2c" or b.target.scheme == "grpc"
         return h2_attempt(pool, g, b, req, v)
+    if is_ext_scheme(b.target)
+        return ext_attempt(pool, g, b, req)
     # With `proxy_protocol on` every connection starts with the client's
     # addresses (PROXY protocol v1), so it serves that client only.
     pp := bool_opt(g.opts, "proxy_protocol", false)
