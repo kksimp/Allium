@@ -9,6 +9,8 @@ use files
 use proxy
 use quic
 use h3
+use ext
+use extensions
 use server
 
 fn main()

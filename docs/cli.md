@@ -14,6 +14,7 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium stop [FILE]` | Asks the server running `FILE` to finish the requests in flight (up to `grace`) and stop, through its admin API (`POST /stop`). |
 | `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
+| `allium build --with DIR [-o FILE]` | Builds an Allium binary with extensions compiled in: each `--with` names an extension directory or git URL. See [extensions.md](extensions.md). |
 | `allium service systemd\|launchd [FILE]` | Prints a systemd unit or a launchd property list that runs this binary with `FILE` (`/etc/allium/allium.conf` by default). See [Running as a service](#running-as-a-service). |
 
 `FILE` is the configuration file, `allium.conf` in the current directory by
@@ -32,6 +33,10 @@ Options:
 - `import -o FILE`: write the result to `FILE`; `import --all`: also list the
   directives left out because Allium needs no setting for them.
 - `service --bin PATH`: the binary the service runs, instead of this one.
+- `build -w DIR`, `build --with DIR`: an extension to compile in (repeat it for more);
+  `build -o FILE`: the binary to write (`allium` by default); `build --src DIR`:
+  the Allium source to build (found from this binary by default); `build --ail PATH`:
+  the AIL compiler (by default the one the source pins).
 - `-h`, `--help`: the commands, or one command's options (`allium check --help`).
 - `-V`, `--version`: the same as `allium version`.
 

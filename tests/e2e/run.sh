@@ -764,6 +764,24 @@ sleep 2.5
 expect "grpc health serving" "$("$work/grpc" call "127.0.0.1:$gh1" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc health not serving" "$("$work/grpc" call "127.0.0.1:$gh2" /echo.Echo/Say hi)" "status UNAVAILABLE: 502 Bad Gateway"
 
+# Extensions: `allium build --with` compiles the sample extension in; its
+# middleware answers one path and rewrites another before the proxy, and its
+# provider serves a site. A plain build refuses the same configuration.
+xp=$((base + 29)); xq=$((base + 30))
+printf 'global\n    provider plugin greet "127.0.0.1:%s"\n\n127.0.0.1:%s\n    plugin greet big world\n    proxy -> 127.0.0.1:%s\n' "$xq" "$xp" "$b1" > "$work/ext.conf"
+expect "plain build refuses plugins" "$(.build/allium check "$work/ext.conf" 2>&1 | grep -c 'allium build --with')" "2"
+if .build/allium build --src . --with tests/extensions/greet -o "$work/allium-greet" >"$work/build.log" 2>&1; then
+    "$work/allium-greet" run "$work/ext.conf" 2>>"$work/allium.err" & pids+=($!)
+    for _ in $(seq 50); do code "http://127.0.0.1:$xp/hello" | grep -q 200 && break; sleep 0.1; done
+    expect "plugin answers" "$(curl_ "http://127.0.0.1:$xp/hello")" "hello, big world"
+    expect "plugin rewrites" "$(curl_ "http://127.0.0.1:$xp/greet/me" | grep -o '"path":"[^"]*"')" '"path":"/greeted"'
+    expect "plugin passes" "$(curl_ "http://127.0.0.1:$xp/other" | grep -o '"path":"[^"]*"')" '"path":"/other"'
+    for _ in $(seq 50); do code "http://127.0.0.1:$xq/" | grep -q 200 && break; sleep 0.1; done
+    expect "plugin provider" "$(curl_ "http://127.0.0.1:$xq/")" "from the greet provider"
+else
+    expect "allium build --with" "$(cat "$work/build.log")" "a build"
+fi
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

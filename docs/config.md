@@ -422,7 +422,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
 | `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
 | `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
-| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [key VALUE] [every DURATION]` | the global block | A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every). |
+| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [key VALUE] [every DURATION]`<br>`provider plugin NAME [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider. |
 | `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
@@ -470,6 +470,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `compress` | `compress off\|gzip\|br\|zstd...` | a site, a route, a chain block | Compress responses with the first algorithm the client accepts. |
 | `cors` | `cors off\|VALUE...` | a site, a route, a chain block | Answer CORS requests from these origins (* for any). |
 | `crawlers` | `crawlers allow\|block\|pay` | a site, a route, a chain block | What AI crawlers get: allowed, blocked, or HTTP 402. |
+| `plugin` | `plugin NAME`<br>`plugin NAME ARGS...` | a site, a route, a chain block | Run middleware NAME from an extension compiled in with allium build --with, with these arguments. |
 | `use` | `use CHAINS...` | a site, a route, a chain block | Apply these middleware chains. |
 | `methods` | `methods NAMES...` | a site, a route, a chain block, a cache block, a cors block | The methods allowed (others get 405), cached (cache) or allowed across origins (cors). |
 

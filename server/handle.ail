@@ -117,7 +117,9 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
     r
 
 ## Rate limits, host redirects and the handler, for a request let in.
-fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) msg.Reply
+fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars) msg.Reply
+    mut req := first
+    mut v := v0
     verdict := mw.check_all(ctx.lim, s, req)
     if not verdict.ok
         mut r := msg.error_page(429)
@@ -130,6 +132,10 @@ fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) ms
         mut r := msg.text(429, "The token limit for this key is used up; retry later.\n")
         r.set("retry-after", "{ch.retry_s}")
         return r
+    # Extension middleware (`plugin`), in file order.
+    if r := run_plugins(s, mut req)
+        return r
+    v.req = req
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")

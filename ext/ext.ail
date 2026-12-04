@@ -1,0 +1,75 @@
+## Extensions (spec 3.11): the interface an AIL module implements to add
+## middleware or a configuration provider to Allium. Extensions are
+## compiled in with `allium build --with DIR`, as Caddy's xcaddy does;
+## nothing is loaded at run time.
+##
+## An extension is a module with one function:
+##
+##     use ext
+##     use msg
+##
+##     pub fn allium() ext.Extension
+##         ext.Extension(
+##             name: "greet",
+##             middleware: [ext.Middleware(name: "greet", run: greet)],
+##         )
+##
+##     fn greet(c ext.Call) ext.Step
+##         if c.req.path == "/hello"
+##             return ext.Step.Answer(msg.text(200, "hello, {c.args.join(" ")}\n"))
+##         ext.Step.Next(c.req)
+##
+## and a configuration uses it with `plugin greet world` in a site, route
+## or chain, or `provider plugin NAME ENDPOINT` in the global block.
+use msg
+
+## What one extension adds.
+pub struct Extension
+    pub name str
+    pub middleware List[Middleware] = []
+    pub providers List[Provider] = []
+
+## Middleware run by `plugin NAME ARGS...` lines, after authentication and
+## rate limits and before the handler.
+pub struct Middleware
+    pub name str
+    pub run fn(Call) Step
+
+## A request as middleware sees it, with the `plugin` line's arguments.
+pub struct Call
+    pub req msg.Request
+    pub args List[str]
+
+## What middleware does with a request: passes it on (changed or not), or
+## answers it.
+pub enum Step
+    Next(req msg.Request)
+    Answer(reply msg.Reply)
+
+## A configuration source for `provider plugin NAME ENDPOINT`: given the
+## endpoint, the configuration text (or JSON model) it serves now. It is
+## called every `every` (10 seconds by default), from a task of its own.
+pub struct Provider
+    pub name str
+    pub fetch fn(str) str ! Fail
+
+## The middleware named `name` among `all`'s.
+pub fn middleware(all List[Extension], name str) Middleware?
+    for e in all
+        for m in e.middleware
+            if m.name == name
+                return m
+    none
+
+## The provider named `name` among `all`'s.
+pub fn provider(all List[Extension], name str) Provider?
+    for e in all
+        for p in e.providers
+            if p.name == name
+                return p
+    none
+
+## Runs middleware `m` on `req` with `args`.
+pub fn run(m Middleware, req msg.Request, args List[str]) Step
+    f := m.run
+    f(Call(req: req, args: args))

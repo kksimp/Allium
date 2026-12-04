@@ -84,7 +84,7 @@ fn all_specs() List[Spec]
         s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
         s("metrics", "G", ["at:addr|off"], "Where the Prometheus metrics endpoint listens."),
         s("tracing", "G", ["url [sample float]"], "Send OpenTelemetry traces to this OTLP/HTTP endpoint."),
-        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [key str] [every duration]"], "A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every)."),
+        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [key str] [every duration]", "kind:plugin name:word [endpoint:any] [every duration]"], "A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider."),
         s("max_connections", "GT", ["int [per_ip int]"], "The most client connections open at once, in all and (global only) from one address."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
@@ -131,6 +131,7 @@ fn all_specs() List[Spec]
         blk("compress", "SRC", "Z", ["algorithms:off|gzip|br|zstd..."], "Compress responses with the first algorithm the client accepts."),
         blk("cors", "SRC", "O", ["origins:off|any..."], "Answer CORS requests from these origins (* for any)."),
         blk("crawlers", "SRC", "W", ["default:allow|block|pay"], "What AI crawlers get: allowed, blocked, or HTTP 402."),
+        many("plugin", "SRC", ["name:word", "name:word args:any..."], "Run middleware NAME from an extension compiled in with allium build --with, with these arguments."),
         many("use", "SRC", ["chains:name..."], "Apply these middleware chains."),
         # Proxy blocks (and upstreams, which share them).
         s("balance", "PUM", ["policy:round-robin|least-conn|least-time|ip-hash|random|first|queue-depth", "policy:hash key:any"], "How a backend is picked; round-robin by default."),

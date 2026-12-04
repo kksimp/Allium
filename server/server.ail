@@ -164,6 +164,7 @@ pub BUILT := {
     "proxy_protocol",
     "protocol",
     "workers",
+    "plugin",
     "stream_requests",
     "metrics",
     "bind",
@@ -225,6 +226,7 @@ pub fn not_built(c config.Config) List[str]
     bad := admin_problem(c)
     if bad != ""
         out.push(bad)
+    out.extend(unknown_plugins(c))
     for s in c.sites
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)

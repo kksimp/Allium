@@ -42,6 +42,7 @@ pub fn run(words List[str]) int
         "version" => show_version()
         "service" => service(p.opts)
         "hash-password" => hash_password(p.opts)
+        "build" => build(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
 
 ## The subcommands and their options, which `--help` prints.
@@ -88,6 +89,12 @@ pub fn commands() List[args.Command]
             "read a password on standard input and print its hash for an auth basic file",
             [args.opt("rounds", "r", "PBKDF2 rounds", "{DEFAULT_ROUNDS}")],
         ),
+        args.command("build", "build an Allium with extensions compiled in", [
+            args.many("with", "w", "an extension: a directory of AIL files or a git URL"),
+            args.opt("output", "o", "the binary to write", "allium"),
+            args.opt("src", "", "the Allium source (default: found from this binary)", ""),
+            args.opt("ail", "", "the AIL compiler (default: the one the source pins)", ""),
+        ]),
     ]
 
 ## PBKDF2-SHA256 rounds for new password hashes. OWASP advises 600,000,
@@ -121,6 +128,10 @@ pub fn config_path(a args.Args) str
 fn check(path str, quiet bool) int
     c := config.load(path) else err
         io.eprint("{err}")
+        return BAD_CONFIG
+    missing := server.unknown_plugins(c)
+    if missing.len() > 0
+        io.eprint(missing.join("\n"))
         return BAD_CONFIG
     if not quiet
         print("ok {c.path}: {c.summary()}")

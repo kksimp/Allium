@@ -66,7 +66,9 @@ ail.pkg               the package manifest and the capabilities Allium may use
 .ail-version          the AIL commit Allium builds with
 acme/                 automatic HTTPS: certificate storage, locks and renewal timing (docs/automatic-https.md)
 dns01/                ACME DNS-01 challenges: the Cloudflare and RFC 2136 providers, the propagation check
-cli/                  the command line (docs/cli.md)
+cli/                  the command line (docs/cli.md), including `allium build --with`
+ext/                  the interface extensions implement (docs/extensions.md)
+extensions/           the extensions compiled in: none here; `allium build` rewrites it in its copy
 msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
@@ -90,6 +92,7 @@ fuzz.ail              fuzz properties for every parser, including those that rea
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
+tests/extensions/     a sample extension, built into a second binary by the end-to-end tests
 tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail
 tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)

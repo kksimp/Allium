@@ -20,7 +20,7 @@ use route
 PROVIDER_EVERY_MS := 10000
 
 ## The kinds of provider that are built.
-pub PROVIDER_KINDS := ["http", "consul", "etcd", "redis", "docker", "kubernetes"]
+pub PROVIDER_KINDS := ["http", "consul", "etcd", "redis", "docker", "kubernetes", "plugin"]
 
 ## One `provider` line.
 struct Source
@@ -36,11 +36,12 @@ fn http_providers(g List[config.Setting]) List[Source]
         kind := p.text("kind", "")
         if PROVIDER_KINDS.contains(kind)
             out.push(Source(
-                kind: kind,
-                endpoint: p.text("endpoint", ""),
-                key: p.text("key", "allium/config"),
-                every: p.duration("every", PROVIDER_EVERY_MS),
-            ))
+                    kind: kind,
+                    endpoint: p.text("endpoint", ""),
+                    # An extension's provider is named where a key would be.
+                    key: if kind == "plugin" then p.text("name", "") else p.text("key", "allium/config"),
+                    every: p.duration("every", PROVIDER_EVERY_MS),
+                ))
     out
 
 ## How a source is named in messages.
@@ -48,6 +49,7 @@ fn Source.name(self) str
     match self.kind
         "http" => self.endpoint
         "docker" | "kubernetes" => "{self.kind} {self.endpoint}"
+        "plugin" => "plugin {self.key} {self.endpoint}"
         _ => "{self.kind} {self.endpoint} key {self.key}"
 
 ## What source `p` serves, as a configuration with no global block.
@@ -65,6 +67,7 @@ fn provider_value(p Source) str ! Fail
         "redis" => redis_value(p.endpoint, p.key)
         "docker" => docker_value(p.endpoint)
         "kubernetes" => kube_value(p.endpoint)
+        "plugin" => plugin_value(p.key, p.endpoint)
         _ => http_value(p.endpoint)
 
 fn http_value(url str) str ! Fail
