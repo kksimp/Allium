@@ -90,6 +90,9 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars) msg.R
     s := ch.settings
     if not allowed(s, first)
         return msg.error_page(403)
+    if c := config.find(s, "crawlers")
+        if r := mw.screen(c, first)
+            return r
     if c := config.find(s, "cors")
         if mw.is_preflight(first)
             if origin := mw.origin_allowed(c, first)

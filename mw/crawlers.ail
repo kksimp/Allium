@@ -1,0 +1,150 @@
+## AI crawler controls (spec 3.12): `crawlers allow|block|pay` with `allow`,
+## `block` and `pay` lists by name, `price`, `robots` and `llms_txt`.
+## Crawlers are recognised by the user-agent tokens their operators
+## publish. A user agent can be forged, so this stops the crawlers that say
+## who they are; checking their published address ranges is still to come.
+use config
+use msg
+
+## Known AI crawlers and agents: the token each puts in its user agent (and
+## answers to in robots.txt), and who runs it. Tokens marked robots-only
+## never appear in a user agent; they only matter to robots.txt.
+pub CRAWLERS := [
+    ("GPTBot", "OpenAI"),
+    ("ChatGPT-User", "OpenAI"),
+    ("OAI-SearchBot", "OpenAI"),
+    ("ClaudeBot", "Anthropic"),
+    ("Claude-User", "Anthropic"),
+    ("Claude-SearchBot", "Anthropic"),
+    ("anthropic-ai", "Anthropic"),
+    ("Google-Extended", "Google"),
+    ("GoogleOther", "Google"),
+    ("Applebot-Extended", "Apple"),
+    ("PerplexityBot", "Perplexity"),
+    ("Perplexity-User", "Perplexity"),
+    ("CCBot", "Common Crawl"),
+    ("Bytespider", "ByteDance"),
+    ("Amazonbot", "Amazon"),
+    ("meta-externalagent", "Meta"),
+    ("meta-externalfetcher", "Meta"),
+    ("FacebookBot", "Meta"),
+    ("cohere-ai", "Cohere"),
+    ("cohere-training-data-crawler", "Cohere"),
+    ("MistralAI-User", "Mistral"),
+    ("DuckAssistBot", "DuckDuckGo"),
+    ("YouBot", "You.com"),
+    ("AI2Bot", "Ai2"),
+    ("Diffbot", "Diffbot"),
+    ("ImagesiftBot", "ImageSift"),
+    ("Timpibot", "Timpi"),
+    ("omgili", "Webz.io"),
+]
+
+## What the `crawlers` setting `c` decides for `req`: none to go on, or the
+## reply (a robots.txt or llms.txt, a 403 or a 402).
+pub fn screen(c config.Setting, req msg.Request) msg.Reply?
+    if req.path == "/robots.txt" and child_on(c, "robots")
+        return robots(c)
+    if req.path == "/llms.txt"
+        if st := config.find(c.children, "llms_txt")
+            return llms(st.text("path", ""), req)
+    ua := req.header("user-agent") else return none
+    name := crawler_of(ua) else return none
+    match decision(c, name)
+        "block" => msg.text(403, "AI crawlers are not allowed here.\n")
+        "pay" => payment(c, name)
+        _ => none
+
+## The known crawler a user agent names, if any.
+pub fn crawler_of(ua str) str?
+    low := ua.to_lower()
+    for c in CRAWLERS
+        if low.contains(c.0.to_lower())
+            return c.0
+    none
+
+## `allow`, `block` or `pay` for crawler `name`: its own list, else the
+## default.
+fn decision(c config.Setting, name str) str
+    low := name.to_lower()
+    for kind in ["allow", "block", "pay"]
+        for st in config.find_all(c.children, kind)
+            if st.texts("names").any(|n| n.to_lower() == low or n == "*")
+                return kind
+    c.text("default", "allow")
+
+## `402 Payment Required`, with the price in `crawler-price` when set.
+fn payment(c config.Setting, name str) msg.Reply
+    mut r := msg.text(402, "{name}: access to this content requires payment.\n")
+    if p := config.find(c.children, "price")
+        r.set("crawler-price", p.text("str", ""))
+    r
+
+## A robots.txt that states the rules: `Disallow: /` for each crawler that
+## is blocked or must pay.
+pub fn robots(c config.Setting) msg.Reply
+    mut lines := ["# Written by Allium from its crawlers setting."]
+    for cr in CRAWLERS
+        if decision(c, cr.0) != "allow"
+            lines.push("")
+            lines.push("User-agent: {cr.0}")
+            lines.push("Disallow: /")
+    lines.push("")
+    lines.push("User-agent: *")
+    lines.push("Allow: /")
+    msg.text(200, "{lines.join("\n")}\n")
+
+## The file `path` as /llms.txt (llmstxt.org), as Markdown.
+fn llms(path str, req msg.Request) msg.Reply
+    text := fs.read_text(path) else return msg.error_page(404)
+    mut r := msg.text(200, text)
+    r.set("content-type", "text/markdown; charset=utf-8")
+    if req.method == "HEAD"
+        r.body = msg.Body.Empty
+    r
+
+fn child_on(c config.Setting, name str) bool
+    st := config.find(c.children, name) else return false
+    st.on("bool", false)
+
+fn crawler_rule(text str) config.Setting
+    c := config.parse(":80\n    {text}\n    respond 200\n", "t.conf") else err
+        unreachable("{err}")
+    c.sites[0].settings[0]
+
+fn ua_req(path str, ua str) msg.Request
+    msg.Request(
+        method: "GET",
+        target: path,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: [msg.Header(name: "user-agent", value: ua)],
+    )
+
+@test fn decisions()
+    c := crawler_rule("crawlers block\n        allow OAI-SearchBot\n        pay CCBot\n        price \"USD 0.01\"")
+    gpt := "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)"
+    assert_eq((screen(c, ua_req("/", gpt)) else msg.empty(0)).status, 403)
+    assert_eq(
+        (screen(c, ua_req("/", "Mozilla/5.0 (compatible; OAI-SearchBot/1.0)")) else msg.empty(0)).status,
+        0,
+    )
+    paid := screen(c, ua_req("/a", "CCBot/2.0 (https://commoncrawl.org/faq/)")) else msg.empty(0)
+    assert_eq((paid.status, paid.header("crawler-price") else ""), (402, "USD 0.01"))
+    assert_eq(
+        (screen(c, ua_req("/", "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0")) else msg.empty(0)).status,
+        0,
+    )
+
+@test fn robots_txt()
+    c := crawler_rule("crawlers allow\n        block GPTBot\n        robots on")
+    r := screen(c, ua_req("/robots.txt", "curl/8")) else msg.empty(0)
+    body := body_text(r)
+    assert(body.contains("User-agent: GPTBot\nDisallow: /"))
+    assert(not body.contains("ClaudeBot"))
+
+@allow("expr.match.3") fn body_text(r msg.Reply) str
+    match r.body
+        msg.Body.Data(b) => b.text()
+        _ => ""
