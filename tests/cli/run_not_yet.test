@@ -1,5 +1,0 @@
-# `run` checks the configuration, then says serving is a later milestone (exit 3).
-args: run tests/cli/data/minimal.conf
-exit: 3
----
-allium: tests/cli/data/minimal.conf is readable, but serving is not built yet (milestone M2 of docs/v1-spec.md)

@@ -70,7 +70,10 @@ pub fn parse_response(head bytes, method str) RespHead ! Bad
         mut n := -1
         for v in cls
             for part in v.split(",")
-                k := content_length(part.trim()) else return bad(502, "malformed Content-Length from the backend")
+                k := content_length(part.trim()) else return bad(
+                    502,
+                    "malformed Content-Length from the backend",
+                )
                 if n >= 0 and k != n
                     return bad(502, "conflicting Content-Length from the backend")
                 n = k
@@ -97,7 +100,10 @@ fn has_close(headers List[msg.Header]) bool
     assert(not e.keep_alive)
     assert_eq(resp_status("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), 502)
     assert_eq(resp_status("HTTP/1.1 2000 OK\r\n\r\n"), 502)
-    assert_eq(request_head("GET", "/x", [msg.Header(name: "host", value: "a")]), "GET /x HTTP/1.1\r\nhost: a\r\n\r\n".to_bytes())
+    assert_eq(
+        request_head("GET", "/x", [msg.Header(name: "host", value: "a")]),
+        "GET /x HTTP/1.1\r\nhost: a\r\n\r\n".to_bytes(),
+    )
 
 fn resp_status(t str) int
     r := parse_response(t.to_bytes(), "GET") else err

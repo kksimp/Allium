@@ -40,7 +40,7 @@ fn up(s Stat, now int) bool
     s.healthy and s.down_until <= now
 
 ## The policy name and, for `hash`, its key.
-fn policy_of(opts List[config.Setting]) (str, str)
+fn policy_of(opts List[config.Setting])(str, str)
     st := config.find(opts, "balance") else return ("round-robin", "")
     (st.text("policy", "round-robin"), st.text("key", ""))
 

@@ -151,20 +151,52 @@ fn iso(ms int) str
 
 ## A custom template: request placeholders plus the log-only ones.
 fn template(t str, e Entry) str
-    with_log := t.replace("\{status}", "{e.status}").replace("\{bytes_sent}", "{e.bytes}").replace("\{duration}", "{e.ms}").replace("\{request_line}", request_line(e.req)).replace("\{upstream}", e.upstream).replace("\{time}", clf_time(time.now_ms())).replace("\{time_iso}", iso(time.now_ms())).replace("\{time_ms}", "{time.now_ms()}")
+    with_log := t
+        .replace("\{status}", "{e.status}")
+        .replace("\{bytes_sent}", "{e.bytes}")
+        .replace("\{duration}", "{e.ms}")
+        .replace("\{request_line}", request_line(e.req))
+        .replace("\{upstream}", e.upstream)
+        .replace("\{time}", clf_time(time.now_ms()))
+        .replace("\{time_iso}", iso(time.now_ms()))
+        .replace("\{time_ms}", "{time.now_ms()}")
     route.expand(with_log, route.Vars(req: e.req))
 
 @test fn log_formats()
-    req := msg.Request(method: "GET", target: "/a\"b", path: "/a\"b", query: "", version: "HTTP/1.1", host: "h", peer: "1.2.3.4:9", headers: [msg.Header(name: "user-agent", value: "curl")])
+    req := msg.Request(
+        method: "GET",
+        target: "/a\"b",
+        path: "/a\"b",
+        query: "",
+        version: "HTTP/1.1",
+        host: "h",
+        peer: "1.2.3.4:9",
+        headers: [msg.Header(name: "user-agent", value: "curl")],
+    )
     e := Entry(req: req, status: 200, bytes: 12, ms: 1.5)
-    st := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "format": config.Value.Text("combined")}, at: config.Pos())
+    st := config.Setting(
+        name: "log",
+        values: {"to": config.Value.Text("x"), "format": config.Value.Text("combined")},
+        at: config.Pos(),
+    )
     l := line_of(st, e)
     assert(l.starts_with("1.2.3.4 - - ["))
     assert(l.ends_with("] \"GET /a\\\"b HTTP/1.1\" 200 12 \"-\" \"curl\""))
-    js := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "format": config.Value.Text("json")}, at: config.Pos())
+    js := config.Setting(
+        name: "log",
+        values: {"to": config.Value.Text("x"), "format": config.Value.Text("json")},
+        at: config.Pos(),
+    )
     j := parse_json(line_of(js, e))?
     assert_eq(j.str("method"), "GET")
     assert_eq(j.num("status"), 200.0)
-    tpl := config.Setting(name: "log", values: {"to": config.Value.Text("x"), "template": config.Value.Text("\{remote_ip} \{status} \{method}")}, at: config.Pos())
+    tpl := config.Setting(
+        name: "log",
+        values: {
+            "to": config.Value.Text("x"),
+            "template": config.Value.Text("\{remote_ip} \{status} \{method}"),
+        },
+        at: config.Pos(),
+    )
     assert_eq(line_of(tpl, e), "1.2.3.4 200 GET")
     assert_eq(clf_time(784111777000), "06/Nov/1994:08:49:37 +0000")

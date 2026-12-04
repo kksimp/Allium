@@ -86,12 +86,18 @@ pub fn value_of(name str, v Vars) str?
         path: "/a",
         query: "x=1",
         version: "HTTP/1.1",
-        headers: [msg.Header(name: "user-agent", value: "t"), msg.Header(name: "cookie", value: "s=9; k=v")],
+        headers: [
+            msg.Header(name: "user-agent", value: "t"),
+            msg.Header(name: "cookie", value: "s=9; k=v"),
+        ],
         host: "ex.com",
         peer: "10.0.0.1:5000",
     )
     v := Vars(req: req, captures: ["/a", "a"])
     assert_eq(expand("https://\{host}\{uri}", v), "https://ex.com/a?x=1")
-    assert_eq(expand("\{path}\{query_suffix} \{remote_ip}:\{remote_port}", v), "/a?x=1 10.0.0.1:5000")
+    assert_eq(
+        expand("\{path}\{query_suffix} \{remote_ip}:\{remote_port}", v),
+        "/a?x=1 10.0.0.1:5000",
+    )
     assert_eq(expand("\{header.User-Agent}/\{cookie.k}/\{arg.x}/\{1}", v), "t/v/1/a")
     assert_eq(expand("\{\{literal}} \{nope}", v), "\{literal} \{nope}")

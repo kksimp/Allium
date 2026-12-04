@@ -55,7 +55,11 @@ pub fn build_plan(c config.Config) Plan ! str
     for si in 0..c.sites.len()
         s := c.sites[si]
         root := compile_site(s)?
-        p.sites.push(Site(name: s.addresses[0].text, root: root, hosts: [a.host for a in s.addresses]))
+        p.sites.push(Site(
+            name: s.addresses[0].text,
+            root: root,
+            hosts: [a.host for a in s.addresses],
+        ))
         tls_set := s.setting("tls")
         for a in s.addresses
             pi := p.port_index(a.port, a.https)?
@@ -111,7 +115,12 @@ fn cert_of(t config.Setting?) Cert
         return Cert(names: [], mode: "files", cert: s.text("cert", ""), key: s.text("key", ""))
     if c := config.find(s.children, "cert")
         k := config.find(s.children, "key")
-        return Cert(names: [], mode: "files", cert: c.text("path", ""), key: if k == none then "" else (k else c).text("path", ""))
+        return Cert(
+            names: [],
+            mode: "files",
+            cert: c.text("path", ""),
+            key: if k == none then "" else (k else c).text("path", ""),
+        )
     if s.text("mode", "") == "internal"
         return Cert(names: [], mode: "internal")
     Cert(names: [], mode: "auto")

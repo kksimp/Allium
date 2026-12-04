@@ -1,0 +1,105 @@
+## A small HTTP/1.1 backend for the end-to-end tests (tests/e2e/run.sh):
+## `backend.ail NAME ADDR` answers on ADDR, each answer naming NAME.
+##
+##     /healthz     200 "ok", or 503 after /sick (until /well)
+##     /chunked     a chunked body of three lines
+##     /big         200,000 bytes of "x"
+##     anything     JSON: name, method, path, host, x-forwarded-for, body length
+
+fn main() !
+    a := env.args()
+    if a.len() != 2
+        io.eprint("usage: backend.ail NAME ADDR")
+        io.exit(2)
+    name := a[0]
+    l := net.listen(a[1])?
+    sick := Atomic(false)
+    g := TaskGroup()
+    while true
+        c := l.accept() else break
+        g.add(spawn serve(c, name, sick))
+    g.wait_all()?
+
+fn serve(c net.Conn, name str, sick Atomic[bool])
+    mut buf := b""
+    while true
+        end := buf.find(b"\r\n\r\n") else -1
+        if end < 0
+            got := c.read_bytes(65536) else break
+            if got.len() == 0
+                break
+            buf = buf + got
+            continue
+        head := buf[0..end].text()
+        buf = buf[end + 4..]
+        lines := head.split("\r\n")
+        parts := lines[0].split(" ")
+        method := parts[0]
+        path := if parts.len() > 1 then parts[1] else "/"
+        mut host := ""
+        mut xff := ""
+        mut length := 0
+        for l in lines[1..]
+            kv := l.split(":", 2)
+            if kv.len() != 2
+                continue
+            k := kv[0].trim().to_lower()
+            v := kv[1].trim()
+            if k == "host"
+                host = v
+            elif k == "x-forwarded-for"
+                xff = v
+            elif k == "content-length"
+                length = v.to_int() else 0
+        while buf.len() < length
+            more := c.read_bytes(65536) else return
+            if more.len() == 0
+                return
+            buf = buf + more
+        buf = buf[length..]
+        ok := answer(c, name, method, path, host, xff, length, sick) else break
+        if not ok
+            break
+    c.close()
+
+fn answer(
+    c net.Conn,
+    name str,
+    method str,
+    path str,
+    host str,
+    xff str,
+    length int,
+    sick Atomic[bool],
+) bool ! net.NetError
+    if path == "/sick"
+        sick.store(true)
+    if path == "/well"
+        sick.store(false)
+    if path == "/healthz"
+        if sick.load()
+            c.write("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nsick")?
+        else
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+        return true
+    if path == "/chunked"
+        c.write("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: text/plain\r\n\r\n")?
+        for i in 0..3
+            line := "{name} line {i}\n"
+            c.write("{line.byte_len().to_hex()}\r\n{line}\r\n")?
+        c.write("0\r\n\r\n")?
+        return true
+    if path == "/big"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 200000\r\n\r\n")?
+        c.write("x".repeat(200000))?
+        return true
+    mut o := Json.Obj([])
+    o.set("name", Json.Str(name))
+    o.set("method", Json.Str(method))
+    o.set("path", Json.Str(path))
+    o.set("host", Json.Str(host))
+    o.set("xff", Json.Str(xff))
+    o.set("got", Json.Num(length.to_float()))
+    body := o.to_text()
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+    true

@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# End-to-end tests: builds Allium and a small AIL backend, starts them on
+# local ports, and checks real requests with curl (HTTP/1.1, HTTP/2, TLS
+# with SNI, static files, compression, the proxy, balancing, retries and
+# health checks). Run from the repository root:
+#
+#   tests/e2e/run.sh
+#
+# Needs curl (with HTTP/2) and openssl. Prints one line per failure and a
+# summary; exits 1 when anything failed.
+set -uo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+ail="$(tools/ail.sh --path)"
+work="$(mktemp -d)"
+pids=()
+cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
+trap cleanup EXIT
+export NO_PROXY='*' no_proxy='*'
+curl_() { curl --noproxy '*' -s --max-time 10 "$@"; }
+
+mkdir -p .build
+"$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
+"$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
+
+base=$((20000 + RANDOM % 20000))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3))
+mkdir -p "$work/www/sub" "$work/logs"
+echo '<h1>home</h1>' > "$work/www/index.html"
+echo sub > "$work/www/sub/index.html"
+echo secret > "$work/www/.env"
+head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost,DNS:other.test 2>/dev/null
+
+cat > "$work/allium.conf" <<CONF
+global
+    log $work/logs/access.log format json
+    grace 1s
+
+:$http
+    root $work/www
+    files
+    compress gzip, br, zstd
+    header X-Test yes
+    /api/*
+        proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
+            health /healthz every 1s
+    /one/*
+        proxy -> 127.0.0.1:$b1
+            strip_prefix /one
+            header_up X-From allium
+    /old
+        redirect -> /new 302
+    /teapot
+        respond 418 "short and stout"
+    /private/*
+        deny all
+
+localhost:$https, other.test:$https
+    tls $work/cert.pem $work/key.pem
+    root $work/www
+    files
+    hsts 30d
+    /api/*
+        proxy -> 127.0.0.1:$b1
+CONF
+
+"$work/backend" one "127.0.0.1:$b1" & pids+=($!)
+"$work/backend" two "127.0.0.1:$b2" & pids+=($!)
+.build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
+for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
+
+pass=0; fail=0
+expect() { # NAME ACTUAL EXPECTED
+    if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1: got [$2], want [$3]"; fi
+}
+code() { curl_ -o /dev/null -w '%{http_code}' "$@"; }
+H="http://127.0.0.1:$http"
+
+# Static files.
+expect "index" "$(curl_ "$H/")" "<h1>home</h1>"
+expect "directory redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/sub")" "301 $H/sub/"
+expect "hidden file" "$(code "$H/.env")" "404"
+expect "traversal" "$(code --path-as-is "$H/../../etc/passwd")" "400"
+expect "range" "$(curl_ -r 0-4 "$H/big.txt")" "aaaaa"
+etag="$(curl_ -I "$H/index.html" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')"
+expect "if-none-match" "$(code -H "If-None-Match: $etag" "$H/index.html")" "304"
+expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' -f2)" "yes"
+expect "deny" "$(code "$H/private/x")" "403"
+expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
+expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+
+# Compression, each algorithm round-tripped by curl.
+for enc in gzip br zstd; do
+    got="$(curl_ --compressed -H "Accept-Encoding: $enc" -D - -o "$work/got.$enc" "$H/big.txt" | tr -d '\r' | grep -i '^content-encoding:' | cut -d' ' -f2)"
+    expect "compress $enc" "$got" "$enc"
+    expect "compress $enc body" "$(cmp -s "$work/got.$enc" "$work/www/big.txt" && echo same)" "same"
+done
+
+# Strict parsing over the wire.
+smuggle="$(printf 'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n' | curl_ telnet://127.0.0.1:$http 2>/dev/null | head -1 | tr -d '\r')"
+expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"
+
+# The proxy.
+expect "proxy path" "$(curl_ "$H/api/x?q=1" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/x?q=1"
+expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "127.0.0.1"
+expect "strip_prefix" "$(curl_ "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
+expect "post body" "$(curl_ -d 'hello' "$H/api/p" | sed 's/.*"got":\([0-9]*\).*/\1/')" "5"
+expect "chunked body" "$(curl_ "$H/one/chunked" | wc -l | tr -d ' ')" "3"
+expect "large body" "$(curl_ "$H/one/big" | wc -c | tr -d ' ')" "200000"
+names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | sort | uniq -c | awk '{print $1}' | tr '\n' ' ')"
+expect "round-robin" "$names" "2 2 "
+curl_ -o /dev/null "http://127.0.0.1:$b2/sick"
+sleep 2.5
+names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | sort -u | tr '\n' ' ')"
+expect "health check" "$names" "one "
+curl_ -o /dev/null "http://127.0.0.1:$b2/well"
+
+# TLS, SNI and HTTP/2.
+S="https://localhost:$https"
+expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "2 200"
+expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
+expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
+expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
+expect "unknown host" "$(code -k --resolve "nope.test:$https:127.0.0.1" "https://nope.test:$https/")" "421"
+expect "hsts" "$(curl_ -k -I "$S/" | tr -d '\r' | grep -i '^strict-transport-security:' | cut -d' ' -f2)" "max-age=2592000"
+
+# Access log.
+expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"
+
+echo "e2e: $pass passed, $fail failed"
+if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

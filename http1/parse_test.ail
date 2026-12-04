@@ -31,16 +31,28 @@ fn status_of(text str) int
 
 @test fn smuggling_shapes_are_refused()
     # Content-Length with Transfer-Encoding (RFC 9112 6.1).
-    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+    assert_eq(
+        status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        400,
+    )
     # Two different lengths.
-    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), 400)
+    assert_eq(
+        status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+        400,
+    )
     assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 6\r\n\r\n"), 400)
     # Signs, spaces and hex in a length.
     assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n"), 400)
     assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\n"), 400)
     # chunked not last, or twice, or obfuscated.
-    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"), 400)
-    assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+    assert_eq(
+        status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"),
+        400,
+    )
+    assert_eq(
+        status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        400,
+    )
     assert_eq(status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n"), 400)
     # Whitespace before the colon, folding, bare CR.
     assert_eq(status_of("GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n"), 400)
@@ -112,5 +124,3 @@ fn norm_status(p str) int
     _ := normalize(p) else err
         return err.status
     200
-
-

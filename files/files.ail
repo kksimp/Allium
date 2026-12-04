@@ -210,15 +210,30 @@ fn send(req msg.Request, o Options, f0 Found) msg.Reply
                     a, b := rs[0]
                     mut hs := headers
                     hs.push(msg.Header(name: "content-range", value: "bytes {a}-{b}/{f.size}"))
-                    return msg.Reply(status: 206, headers: hs, body: msg.Body.File(fd: fd, path: f.path, offset: a, length: b - a + 1), length: b - a + 1, handler: "files")
+                    return msg.Reply(
+                        status: 206,
+                        headers: hs,
+                        body: msg.Body.File(fd: fd, path: f.path, offset: a, length: b - a + 1),
+                        length: b - a + 1,
+                        handler: "files",
+                    )
                 return multipart(headers, fd, f, rs, ctype)
-    msg.Reply(status: 200, headers: headers, body: msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size), length: f.size, handler: "files")
+    msg.Reply(
+        status: 200,
+        headers: headers,
+        body: msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size),
+        length: f.size,
+        handler: "files",
+    )
 
 ## A `multipart/byteranges` reply for several ranges.
 fn multipart(headers0 List[msg.Header], fd int, f Found, rs List[(int, int)], ctype str) msg.Reply
     boundary := "allium{f.mtime.to_hex()}{f.size.to_hex()}"
     mut headers := headers0.filter(|h| h.name != "content-type")
-    headers.push(msg.Header(name: "content-type", value: "multipart/byteranges; boundary={boundary}"))
+    headers.push(msg.Header(
+        name: "content-type",
+        value: "multipart/byteranges; boundary={boundary}",
+    ))
     mut parts := List[msg.Part]()
     mut total := 0
     for r in rs
@@ -228,7 +243,13 @@ fn multipart(headers0 List[msg.Header], fd int, f Found, rs List[(int, int)], ct
         total += head.byte_len() + b - a + 1
     tail := "\r\n--{boundary}--\r\n"
     total += tail.byte_len()
-    msg.Reply(status: 206, headers: headers, body: msg.Body.Ranges(fd, f.path, parts, tail), length: total, handler: "files")
+    msg.Reply(
+        status: 206,
+        headers: headers,
+        body: msg.Body.Ranges(fd, f.path, parts, tail),
+        length: total,
+        handler: "files",
+    )
 
 ## Whether an `If-Range` header (if present) still matches the file.
 fn if_range_holds(req msg.Request, etag str, mtime int) bool
@@ -298,7 +319,7 @@ fn digits(s str) int?
 
 ## The precompressed file to send instead of `f`, if the client accepts its
 ## encoding and it exists: `.br`, then `.zst`, then `.gz`.
-fn neighbour(req msg.Request, f Found) (str, Found)?
+fn neighbour(req msg.Request, f Found)(str, Found)?
     ae := req.header("accept-encoding") else return none
     for enc in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
         if accepts(ae, enc.0)
@@ -354,14 +375,25 @@ fn listing(req msg.Request, dir str, p str) msg.Reply
 
 ## Text made safe for HTML.
 pub fn esc(s str) str
-    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+    s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
 
 ## A file name made safe for a relative link: percent-encoded.
 fn href(name str) str
     mut out := List[str]()
     for b in name.to_bytes()
         c := b.to_int()
-        safe := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126
+        safe := (c >= 48 and c <= 57)
+            or (c >= 65 and c <= 90)
+            or (c >= 97 and c <= 122)
+            or c == 45
+            or c == 46
+            or c == 95
+            or c == 126
         if safe
             out.push(char.from_code(c).to_str())
         else

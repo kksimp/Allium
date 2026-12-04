@@ -7,7 +7,17 @@ use msg
 use route
 
 ## Hop-by-hop headers (RFC 9110 7.6.1), never forwarded in either direction.
-HOP := {"connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "proxy-authenticate", "proxy-authorization"}
+HOP := {
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-authenticate",
+    "proxy-authorization",
+}
 
 ## Responses with a known length up to this size are read whole before
 ## they are sent on, so they can be compressed; larger ones are streamed.
@@ -54,7 +64,12 @@ pub fn new_pool(plan route.Plan) Pool
     mut ups := Map[str, config.Upstream]()
     for u in plan.upstreams
         ups[u.name] = u
-    Pool(idle: Mutex(Map[str, List[net.Conn]]()), stats: Mutex(Map[str, Stat]()), upstreams: ups, stop: Atomic(false))
+    Pool(
+        idle: Mutex(Map[str, List[net.Conn]]()),
+        stats: Mutex(Map[str, Stat]()),
+        upstreams: ups,
+        stop: Atomic(false),
+    )
 
 ## The backends and options a proxy setting names.
 pub struct Group
@@ -76,7 +91,12 @@ pub struct Group
                     name = u.name
                     for sv in u.servers
                         if not sv.down
-                            backends.push(Backend(target: sv.target, weight: sv.weight, backup: sv.backup, key: "{u.name}|{sv.target.text()}"))
+                            backends.push(Backend(
+                                target: sv.target,
+                                weight: sv.weight,
+                                backup: sv.backup,
+                                key: "{u.name}|{sv.target.text()}",
+                            ))
                     opts = route.merge(u.settings, opts)
                 else
                     backends.push(Backend(target: t, key: t.text()))
@@ -87,7 +107,13 @@ pub struct Group
 
 ## Sends `req` to the backends of proxy setting `h`, with `s` the settings
 ## in force, and returns the backend's reply (or 502/504).
-pub fn forward(pool Pool, req msg.Request, h config.Setting, s List[config.Setting], v route.Vars) msg.Reply
+pub fn forward(
+    pool Pool,
+    req msg.Request,
+    h config.Setting,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply
     g := group_of(pool, h)
     if g.backends.len() == 0
         return msg.error_page(502)
@@ -118,13 +144,24 @@ fn failed(status int, message str, retry bool) Failed
     Failed(status: status, message: message, retry: retry)
 
 ## One attempt against backend `b`.
-fn attempt_one(pool Pool, g Group, b Backend, req msg.Request, s List[config.Setting], v route.Vars) msg.Reply ! Failed
+fn attempt_one(
+    pool Pool,
+    g Group,
+    b Backend,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+) msg.Reply ! Failed
     conn := connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
     rd.read_ms = dur_opt(g.opts, "read_timeout", READ_MS)
     conn.set_timeout(rd.read_ms)
-    head := http1.request_head(req.method, upstream_target(req, g.opts, b), up_headers(req, g, b, v))
+    head := http1.request_head(
+        req.method,
+        upstream_target(req, g.opts, b),
+        up_headers(req, g, b, v),
+    )
     out := if req.body.len() > 0 then head + req.body else head
     conn.write_bytes(out) else err
         end(pool, b)
@@ -133,7 +170,11 @@ fn attempt_one(pool Pool, g Group, b Backend, req msg.Request, s List[config.Set
     hb := rd.head_bytes(65536, false) else err
         end(pool, b)
         conn.close()
-        return failed(if err.message.contains("timed") then 504 else 502, "read from {b.key}: {err}", false)
+        return failed(
+            if err.message.contains("timed") then 504 else 502,
+            "read from {b.key}: {err}",
+            false,
+        )
     hbytes := hb else
         end(pool, b)
         conn.close()
@@ -145,7 +186,9 @@ fn attempt_one(pool Pool, g Group, b Backend, req msg.Request, s List[config.Set
     mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
     connection_named := tokens_of(rh.headers, "connection")
     for hd in rh.headers
-        if HOP.contains(hd.name) or connection_named.contains(hd.name) or hd.name == "content-length"
+        if HOP.contains(hd.name)
+            or connection_named.contains(hd.name)
+            or hd.name == "content-length"
             continue
         r.headers.push(hd)
     edit_headers(mut r.headers, g.opts, "header_down", v)
@@ -212,7 +255,10 @@ fn no_slash_end(x str) str
 ## ones, with `Host` (unless `pass_host off`), the `X-Forwarded-*` set,
 ## and the `header_up` edits.
 fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header]
-    named := [h for h in req.header_all("connection")].join(",").split(",").map(|t| t.trim().to_lower())
+    named := [h for h in req.header_all("connection")]
+        .join(",")
+        .split(",")
+        .map(|t| t.trim().to_lower())
     mut out := List[msg.Header]()
     pass_host := bool_opt(g.opts, "pass_host", true)
     host := if pass_host and req.host != "" then host_header(req) else backend_host(b.target)
@@ -220,7 +266,10 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
     for h in req.headers
         if h.name == "host" or HOP.contains(h.name) or named.contains(h.name)
             continue
-        if h.name == "x-forwarded-for" or h.name == "x-forwarded-proto" or h.name == "x-forwarded-host" or h.name == "content-length"
+        if h.name == "x-forwarded-for"
+            or h.name == "x-forwarded-proto"
+            or h.name == "x-forwarded-host"
+            or h.name == "content-length"
             continue
         out.push(h)
     prior := req.header_all("x-forwarded-for").join(", ")

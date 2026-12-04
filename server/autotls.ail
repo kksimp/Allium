@@ -56,15 +56,37 @@ pub fn AutoCert.load(self) net.TlsCert?
 ## Keeps every automatic certificate current: checks each at start and
 ## then hourly, and after a new one arrives replaces the certificates of
 ## the listeners that serve its names.
-pub fn acme_loop(auto List[AutoCert], listeners List[net.Listener], ports List[route.Port], sh Shared)
-    solver := stdacme.Solver(kind: "http-01", present: |p| present(sh, p), cleanup: |p| cleanup(sh, p))
-    iss_of := |a AutoCert| acme.Issuer(directory: a.directory, contacts: a.contacts, eab_kid: "", eab_hmac: "", agree: true, options: stdacme.options())
+pub fn acme_loop(
+    auto List[AutoCert],
+    listeners List[net.Listener],
+    ports List[route.Port],
+    sh Shared,
+)
+    solver := stdacme.Solver(
+        kind: "http-01",
+        present: |p| present(sh, p),
+        cleanup: |p| cleanup(sh, p),
+    )
+    iss_of := |a AutoCert| acme.Issuer(
+        directory: a.directory,
+        contacts: a.contacts,
+        eab_kid: "",
+        eab_hmac: "",
+        agree: true,
+        options: stdacme.options(),
+    )
     while not sh.stopping.load()
         mut changed := false
         for a in auto
             if sh.stopping.load()
                 break
-            r := acme.ensure(acme.open(a.root), iss_of(a), a.names, solver, time.now_ms() / 1000) else err
+            r := acme.ensure(
+                acme.open(a.root),
+                iss_of(a),
+                a.names,
+                solver,
+                time.now_ms() / 1000,
+            ) else err
                 io.eprint("allium: certificate for {a.names.join(", ")}: {err}")
                 continue
             if r.decision == acme.Decision.Obtain or r.decision == acme.Decision.Renew

@@ -276,7 +276,14 @@ fn write_file(conn net.Conn, head bytes, skip bool, fd int, off int, n int) int 
     send_range(conn, fd, off, n)?
     n
 
-fn write_ranges(conn net.Conn, head bytes, skip bool, fd int, parts List[msg.Part], tail str) int ! Bad
+fn write_ranges(
+    conn net.Conn,
+    head bytes,
+    skip bool,
+    fd int,
+    parts List[msg.Part],
+    tail str,
+) int ! Bad
     defer fs.fd_close(fd)
     wr(conn, head)?
     if skip

@@ -41,12 +41,54 @@ ACCEPTORS := 4
 ## parsed but not built yet can never be silently ignored (spec 1,
 ## anti-goals).
 pub BUILT := {
-    "log", "read_timeout", "write_timeout", "idle_timeout", "header_timeout", "max_body", "grace", "storage", "email", "acme_ca",
-    "tls", "http2", "hsts", "cert", "key", "protocols",
-    "root", "files", "index", "try", "respond", "redirect", "expires", "header", "allow", "deny", "compress",
-    "proxy", "balance", "health", "retries", "connect_timeout", "header_up", "header_down", "keepalive", "pass_host",
-    "fail_after", "fail_timeout", "strip_prefix", "add_prefix", "server",
-    "browse", "hide", "precompressed", "etag", "types", "level", "min_size",
+    "log",
+    "read_timeout",
+    "write_timeout",
+    "idle_timeout",
+    "header_timeout",
+    "max_body",
+    "grace",
+    "storage",
+    "email",
+    "acme_ca",
+    "tls",
+    "http2",
+    "hsts",
+    "cert",
+    "key",
+    "protocols",
+    "root",
+    "files",
+    "index",
+    "try",
+    "respond",
+    "redirect",
+    "expires",
+    "header",
+    "allow",
+    "deny",
+    "compress",
+    "proxy",
+    "balance",
+    "health",
+    "retries",
+    "connect_timeout",
+    "header_up",
+    "header_down",
+    "keepalive",
+    "pass_host",
+    "fail_after",
+    "fail_timeout",
+    "strip_prefix",
+    "add_prefix",
+    "server",
+    "browse",
+    "hide",
+    "precompressed",
+    "etag",
+    "types",
+    "level",
+    "min_size",
 }
 
 ## Every setting in `c` that is not built yet, as `FILE:LINE:COL: message`.
@@ -148,7 +190,12 @@ fn serve(c config.Config, plan route.Plan, path str) int
     for chk in proxy.checks_of(first.plan, first.pool)
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0
-        g.add(spawn acme_loop(auto, [o.l for o in opened], [plan.ports[o.index] for o in opened], sh))
+        g.add(spawn acme_loop(
+            auto,
+            [o.l for o in opened],
+            [plan.ports[o.index] for o in opened],
+            sh,
+        ))
     ports := [o.l.addr() for o in opened].join(", ")
     io.eprint("allium: serving {path} on {ports}")
     while true
@@ -197,7 +244,13 @@ fn reload(path str, sh Shared, started route.Plan)
         return
     old := sh.live.get()
     mut nl := live_of(c, plan)
-    nl.pool = proxy.Pool(idle: old.pool.idle, stats: old.pool.stats, upstreams: nl.pool.upstreams, keep: nl.pool.keep, stop: Atomic(false))
+    nl.pool = proxy.Pool(
+        idle: old.pool.idle,
+        stats: old.pool.stats,
+        upstreams: nl.pool.upstreams,
+        keep: nl.pool.keep,
+        stop: Atomic(false),
+    )
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
@@ -316,7 +369,12 @@ fn serve_h1(conn net.Conn, index int, sh Shared)
         mut keep := h.keep_alive and not sh.stopping.load()
         if reply.length < 0 and req.version == "HTTP/1.0"
             keep = false
-        x := http1.Exchange(method: req.method, version: req.version, keep_alive: keep, date: msg.http_date(time.now_ms()))
+        x := http1.Exchange(
+            method: req.method,
+            version: req.version,
+            keep_alive: keep,
+            date: msg.http_date(time.now_ms()),
+        )
         sent := http1.write_reply(conn, reply, x) else err
             sh.inflight.add(-1)
             log_one(sh, live, t, req, reply.status, 0, reply.upstream)
@@ -333,7 +391,12 @@ fn refuse(conn net.Conn, err http1.Bad, sh Shared, live Live, peer str, index in
     if err.status == 0
         return
     r := msg.error_page(err.status)
-    x := http1.Exchange(method: "GET", version: "HTTP/1.1", keep_alive: false, date: msg.http_date(time.now_ms()))
+    x := http1.Exchange(
+        method: "GET",
+        version: "HTTP/1.1",
+        keep_alive: false,
+        date: msg.http_date(time.now_ms()),
+    )
     _ := http1.write_reply(conn, r, x) else 0
 
 ## The answer to an ACME HTTP-01 challenge, when `req` is one Allium is
@@ -347,7 +410,13 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
 
 fn log_one(sh Shared, live Live, t Target, req msg.Request, status int, bytes int, upstream str)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
-    record(sh.logs, t.chosen.settings, live.plan.global, Entry(req: req, status: status, bytes: bytes, ms: ms, upstream: upstream))
+    record(sh.logs, t.chosen.settings, live.plan.global, Entry(
+        req: req,
+        status: status,
+        bytes: bytes,
+        ms: ms,
+        upstream: upstream,
+    ))
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
 ## request, answered by the same code as HTTP/1.1.
@@ -414,6 +483,8 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str)
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
 fn h2_send(s http2.Stream, method str, r msg.Reply) int
     mut hs := Map[str, str]()
+    hs["server"] = "allium"
+    hs["date"] = msg.http_date(time.now_ms())
     for h in r.headers
         if h.name == "connection" or h.name == "transfer-encoding" or h.name == "keep-alive"
             continue

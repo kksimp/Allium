@@ -146,7 +146,12 @@ pub fn empty(status int) Reply
 
 ## A reply with `data` as its body and `ctype` as its type.
 pub fn data(status int, ctype str, b bytes) Reply
-    Reply(status: status, headers: [Header(name: "content-type", value: ctype)], body: Body.Data(b), length: b.len())
+    Reply(
+        status: status,
+        headers: [Header(name: "content-type", value: ctype)],
+        body: Body.Data(b),
+        length: b.len(),
+    )
 
 ## The standard error page for `status`: a short HTML document.
 pub fn error_page(status int) Reply
@@ -218,6 +223,7 @@ pub fn status_text(code int) str
         415 => "Unsupported Media Type"
         416 => "Range Not Satisfiable"
         417 => "Expectation Failed"
+        418 => "I'm a Teapot"
         421 => "Misdirected Request"
         426 => "Upgrade Required"
         429 => "Too Many Requests"
@@ -247,7 +253,7 @@ pub fn http_date(ms int) str
 
 ## The year, month and day of `days` since 1970-01-01 (H. Hinnant's
 ## civil_from_days).
-fn civil(days int) (int, int, int)
+fn civil(days int)(int, int, int)
     z := days + 719468
     era := z / 146097
     doe := z - era * 146097

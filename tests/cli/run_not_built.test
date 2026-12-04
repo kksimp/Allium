@@ -1,0 +1,6 @@
+# `run` refuses a configuration that uses a setting this build can't serve yet, so nothing is ignored silently (exit 1).
+args: run tests/cli/data/unbuilt.conf
+exit: 1
+---
+tests/cli/data/unbuilt.conf:3:5: "limit" is not built yet; remove it to run this configuration
+allium: tests/cli/data/unbuilt.conf uses settings this build of Allium can't serve yet

@@ -166,7 +166,14 @@ pub fn parse_head(head bytes, lim Limits) Head ! Bad
 
 ## The checks that need the whole head, and the request they give.
 fn finish(method str, target str, version str, headers List[msg.Header]) Head ! Bad
-    mut req := msg.Request(method: method, target: target, path: "/", query: "", version: version, headers: headers)
+    mut req := msg.Request(
+        method: method,
+        target: target,
+        path: "/",
+        query: "",
+        version: version,
+        headers: headers,
+    )
     # The target: origin-form, absolute-form or `*` (RFC 9112 3.2).
     mut host_from_target := ""
     mut raw := target
@@ -201,7 +208,9 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
         return bad(400, "more than one Host header")
     if version == "HTTP/1.1" and hosts.len() == 0 and host_from_target == ""
         return bad(400, "missing Host header")
-    host_text := if host_from_target != "" then host_from_target elif hosts.len() == 1 then hosts[0] else ""
+    host_text := if host_from_target
+        != "" then host_from_target elif hosts.len()
+        == 1 then hosts[0] else ""
     req.host = host_name(host_text)?
     # Framing (RFC 9112 6.1-6.3).
     tes := req.header_all("transfer-encoding")
