@@ -947,6 +947,10 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
                 req.body = rd.read_body(h.framing, max_body(t)) else err
                     refuse(conn, err, sh, live, peer, index)
                     break
+        if live.h2c[index] and uploads.len() == 0
+            if settings := h2c_settings(req)
+                serve_upgraded(conn, rd.take(), index, sh, req, settings)
+                return
         sh.inflight.add(1)
         reply := challenge(sh, req) else answer(ctx, req, t)
         mut keep := h.keep_alive and not sh.stopping.load()

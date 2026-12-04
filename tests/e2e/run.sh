@@ -146,6 +146,10 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1
             proxy_protocol on
             strip_prefix /pp
+    /pp2/*
+        proxy -> 127.0.0.1:$st2
+            proxy_protocol v2
+            strip_prefix /pp2
     /old
         redirect -> /new 302
     /provided/*
@@ -520,6 +524,10 @@ curl_ -o /dev/null "http://127.0.0.1:$b2/well"
 expect "h2c" "$(curl_ --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "2 200"
 expect "h2c proxy" "$(curl_ --http2-prior-knowledge "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
 expect "h1 beside h2c" "$(curl_ --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "1.1 200"
+# h2c by Upgrade: the request that asks is answered on stream 1, and the
+# connection goes on as HTTP/2.
+expect "h2c upgrade" "$(curl_ --http2 -o /dev/null -o /dev/null -w '%{http_version} %{num_connects} ' "$H/" "$H/index.html")" "2 1 2 0 "
+expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":[0-9]*')" '"got":3'
 
 # WebSocket proxying.
 expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
@@ -621,6 +629,8 @@ expect "backend connection reused" "$([ -n "$c1" ] && [ "$c1" = "$c2" ] && echo 
 
 # PROXY protocol to the backend: the client's address and Allium's.
 expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
+# Version 2, sent to a stream block that reads it and passes it on as v1.
+expect "proxy protocol v2" "$(curl_ "$H/pp2/proxied" | cut -d' ' -f1-3)" "PROXY TCP4 127.0.0.1"
 
 # Stream blocks: TCP proxying, TLS termination, PROXY protocol both ways.
 expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'

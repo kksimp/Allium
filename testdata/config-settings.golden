@@ -109,7 +109,7 @@
 |---|---|---|---|
 | `sni` | `sni HOSTS... -> TARGET...` | a stream block | Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted. |
 | `protocol` | `protocol tcp\|udp` | a stream block | Whether the stream relays TCP connections (the default) or UDP datagrams. |
-| `proxy_protocol` | `proxy_protocol on\|off` | a stream block, a proxy block, an upstream block | Read (stream) or send (proxy) the PROXY protocol header. |
+| `proxy_protocol` | `proxy_protocol on\|off`<br>`proxy_protocol v1\|v2` | a stream block, a proxy block, an upstream block | Read (stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header. |
 
 ### tls blocks
 

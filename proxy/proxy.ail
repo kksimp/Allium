@@ -232,8 +232,8 @@ fn attempt_one(
         return ext_attempt(pool, g, b, req)
     # With `proxy_protocol on` every connection starts with the client's
     # addresses (PROXY protocol v1), so it serves that client only.
-    pp := bool_opt(g.opts, "proxy_protocol", false)
-    conn := if pp then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
+    pp := pp_version(g.opts)
+    conn := if pp > 0 then dial_backend(b, g.opts)? else connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
     gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
@@ -250,8 +250,8 @@ fn attempt_one(
         up_headers(req, g, b, v),
     )
     mut out := if req.body.len() > 0 then head + req.body else head
-    if pp
-        out = proxy_header(req).to_bytes() + out
+    if pp > 0
+        out = pp_bytes(req, pp) + out
     conn.write_bytes(out) else err
         end(pool, b)
         conn.close()
@@ -283,7 +283,7 @@ fn attempt_one(
             continue
         r.headers.push(hd)
     edit_headers(mut r.headers, g.opts, "header_down", v)
-    reuse := rh.keep_alive and not pp
+    reuse := rh.keep_alive and pp == 0
     match rh.framing
         http1.Framing.NoBody =>
             r.length = 0
@@ -310,7 +310,7 @@ fn attempt_one(
         r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false, deadline))
     r
 
-## The PROXY protocol v1 line for `req`'s connection: the client's
+## The PROXY protocol v1 line for `req`'s connection (v2 is in ppv2.ail): the client's
 ## address and Allium's, as HAProxy's spec (section 2.1) writes them.
 pub fn proxy_header(req msg.Request) str
     src := split_addr(req.peer)

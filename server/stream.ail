@@ -96,8 +96,7 @@ fn stream_has_tls(st config.Stream) bool
 
 ## Whether a stream reads a PROXY protocol header from its clients.
 fn reads_proxy_header(st config.Stream) bool
-    pp := config.find(st.settings, "proxy_protocol") else return false
-    pp.on("bool", false)
+    proxy.pp_version(st.settings) > 0
 
 ## Accepts stream connections until the listener closes.
 fn stream_accept_loop(s StreamListen, sh Shared)

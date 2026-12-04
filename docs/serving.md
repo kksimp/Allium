@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying, h2c, gRPC and gRPC-Web backends, streamed request bodies (`stream_requests`) | h2c by `Upgrade`, HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC and gRPC-Web backends, streamed request bodies (`stream_requests`) | HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare or RFC 2136), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
@@ -536,8 +536,12 @@ HTTP/1.1. `http2 off` in any site on a port stops offering it on that port.
 On a plain port HTTP/2 is off unless a site there says `http2 on`; then a
 client that opens with the HTTP/2 preface (h2c with prior knowledge, as
 gRPC clients and `curl --http2-prior-knowledge` do) is served HTTP/2, and
-every other client HTTP/1.1. The `Upgrade: h2c` handshake is not offered:
-such a request is answered over HTTP/1.1, as RFC 9113 allows.
+every other client HTTP/1.1. A client may also ask with the
+`Upgrade: h2c` handshake (RFC 7540 3.2, as `curl --http2` does on `http://`
+URLs): it gets `101 Switching Protocols`, the answer to that request on
+HTTP/2 stream 1, and the rest of the connection over HTTP/2. On a route
+with `stream_requests on` the handshake is passed over and the request is
+answered over HTTP/1.1, which RFC 7540 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
 HTTP/3 is being built. QUIC's frames, packet headers and transport

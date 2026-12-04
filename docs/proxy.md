@@ -317,7 +317,9 @@ agents are not offered what they can't call.
 backend connection with a PROXY protocol v1 line (`PROXY TCP4 CLIENT ALLIUM
 CLIENT_PORT ALLIUM_PORT`), so a backend that reads it, such as HAProxy, a
 mail server or another proxy, sees the client's address without trusting a
-header. Such a connection carries that one client's requests, so it is
+header. `proxy_protocol v2` sends the binary version 2 header instead
+(TCP over IPv4 or IPv6), which most load balancers and mail servers also
+read. Such a connection carries that one client's requests, so it is
 never put back in the pool. Allium's own address is the `bind` address and
 the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
 local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
@@ -350,7 +352,7 @@ connection, and the balancing policy skips backends that fail.
 `proxy_protocol on` in the stream block reads a PROXY protocol header (v1
 or v2) from each client, as sent by a load balancer in front, and uses its
 address for `allow`, `deny` and balancing; in the `proxy` block it sends one
-to the backend. A stream with `tls` can't read one yet, since the TLS
+to the backend (version 2 with `proxy_protocol v2`). A stream with `tls` can't read one yet, since the TLS
 handshake happens first. A stream listens on all addresses (or the `bind`
 address) unless its address names a host. Changing stream blocks needs a
 restart; a reload that changes them is refused.
