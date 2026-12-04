@@ -46,6 +46,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 
 cat > "$work/allium.conf" <<CONF
 global
+    bind 127.0.0.1
     log $work/logs/access.log format json
     grace 1s
 

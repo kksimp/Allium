@@ -3,6 +3,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `admin` | `admin ADDRESS\|off` | the global block | Where the admin API and dashboard listen, or off. |
+| `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
 | `storage` | `storage PATH` | the global block | The directory for certificates, ACME state and config history. |
