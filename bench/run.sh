@@ -331,10 +331,10 @@ ai_post() { # URL BODY [KEY]: the status code; the body goes to $work/body.tmp a
     curl -s -m 10 -o "$work/body.tmp" -D "$work/headers.tmp" -w '%{http_code}' -X POST "$1" -H 'Content-Type: application/json' \
         -H 'Accept: application/json, text/event-stream' -H "Authorization: Bearer ${3:-sk-bench-0}" -d "$2" 2>/dev/null || true
 }
-ai_ready() { # ROW URL [KEY]
+ai_ready() { # ROW URL [KEY [SECONDS]]: waits up to SECONDS (60) for a 200
     local body="$AI_CHAT" i code=""
     [ "$1" = 18 ] && body="$AI_INIT"
-    for i in $(seq 1 120); do
+    for i in $(seq 1 $((${4:-60} * 2))); do
         code="$(ai_post "$2" "$body" "${3:-}")"
         [ "$code" = 200 ] && return 0
         sleep 0.5
@@ -355,7 +355,8 @@ ai_check() { # ROW URL
 tool_ready() { # ROW KIND URL TOOL
     case "$4:$2" in
         # Its row keys are added once it answers, so until then only the master key gets in.
-        litellm:tokens) ai_ready "$1" "$3" sk-bench-master ;;
+        # It also sets up its database first (over 200 migrations), which takes minutes.
+        litellm:tokens) ai_ready "$1" "$3" sk-bench-master 600 ;;
         *:llm | *:tokens | *:mcp) ai_ready "$1" "$3" ;;
         *) wait_ready "$3" "$4" ;;
     esac

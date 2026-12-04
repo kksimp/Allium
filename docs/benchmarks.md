@@ -116,10 +116,13 @@ Notes on method:
 - **Allium and concurrency.** Until AIL tasks can wait on the network
   without holding a thread ([kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224);
   see [serving.md](serving.md#concurrency)), Allium serves only as many
-  connections at once as AIL's thread pool holds. Rows 16 and 18, at 1,000
-  and 256 connections, stall for Allium, and the report lists it as failed;
-  row 17's wide spread for Allium has the same cause.
+  connections at once as AIL's thread pool holds. In rows 16 to 18 (256
+  and 1,000 connections) a few connections wait for the whole run without
+  an answer and count as errors, and Allium's numbers swing from run to
+  run. A tool with any errors can't lead a row, so Allium can't pass these
+  rows until that runtime change lands.
 - **Unconfirmed setups.** The Envoy AI Gateway, Kong and agentgateway
   configurations follow those projects' documentation but have not yet run
   on a benchmark host; the first run may need small corrections, which the
-  harness reports as a tool that did not start or answered wrongly.
+  harness reports as a tool that did not start or answered wrongly. The
+  first runs, on 2026-12-04, needed fixes only for LiteLLM.

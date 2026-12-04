@@ -67,6 +67,7 @@ fn render_row(dir str, n int) str ! fs.IoError
     mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---|\n"
     mut best := ""
     mut best_rate := 0.0
+    mut held := List[str]()
     for e in entries.sorted(by: |e| -median([r.rate for r in e.runs]))
         if e.runs.is_empty()
             out = "{out}| {e.tool} | | | | 0 | | {e.status} |\n"
@@ -80,12 +81,14 @@ fn render_row(dir str, n int) str ! fs.IoError
         p99 := if p99s.is_empty() then "" else "{median(p99s):.2}"
         errs := e.runs.fold(0, |acc, r| acc + r.errors)
         out = "{out}| {e.tool} | {m:,.0} | {spread:.1}% | {p99} | {e.runs.len()} | {errs} | {e.status} |\n"
-        if errs == 0 and m > best_rate
+        if errs > 0
+            held.push("{e.tool} ({errs})")
+        elif m > best_rate
             best = e.tool
             best_rate = m
     if best != ""
         out = "{out}\nLeads the row: **{best}** ({best_rate:,.0} {unit}).\n"
-    out
+    "{out}{held_note(held)}"
 
 ## A tool whose every run has nothing succeeded failed, whatever the load
 ## generator's exit said: its runs are left out, so it has no numbers and
@@ -108,6 +111,7 @@ fn render_streams(title str, entries List[Entry]) str
     out = "{out}| Tool | First token | Added | p99 between tokens | Added | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---:|---|\n"
     mut best := ""
     mut best_added := 0.0
+    mut held := List[str]()
     for e in entries.sorted(by: |e| median([r.gap_ms for r in e.runs]))
         if e.runs.is_empty()
             out = "{out}| {e.tool} | | | | | 0 | | {e.status} |\n"
@@ -117,12 +121,22 @@ fn render_streams(title str, entries List[Entry]) str
         errs := e.runs.fold(0, |acc, r| acc + r.errors)
         out = "{out}| {e.tool} | {first:.2} | {first - base_first:.2} | {gap:.2} | {gap - base_gap:.2} | {e.runs.len()} | {errs} | {e.status} |\n"
         added := (first - base_first) + (gap - base_gap)
-        if e.tool != "direct" and errs == 0 and (best == "" or added < best_added)
+        if e.tool == "direct"
+            continue
+        if errs > 0
+            held.push("{e.tool} ({errs})")
+        elif best == "" or added < best_added
             best = e.tool
             best_added = added
     if best != ""
         out = "{out}\nLeads the row: **{best}** (adds the least to the first token and the p99 gap together: {best_added:.2} ms).\n"
-    out
+    "{out}{held_note(held)}"
+
+## Tools with any failed request can't lead a row, whatever their numbers.
+fn held_note(held List[str]) str
+    if held.is_empty()
+        return ""
+    "\nNot eligible to lead because some requests failed (failures over all runs): {held.join(", ")}.\n"
 
 fn unit_of(row int) str
     if row == 2
@@ -312,6 +326,24 @@ fn median(xs List[float]) float
     ])
     assert(t.contains("| b | 1.50 | 0.50 | 20.20 | 0.20 |"))
     assert(t.contains("Leads the row: **b**"))
+    u := render_streams("streams", [
+        Entry(tool: "a", status: "ok", runs: [Run(
+            rate: 1.0,
+            p99_ms: -1.0,
+            errors: 0,
+            ttfb_ms: 2.0,
+            gap_ms: 21.0,
+        )]),
+        Entry(tool: "c", status: "ok", runs: [Run(
+            rate: 1.0,
+            p99_ms: -1.0,
+            errors: 6,
+            ttfb_ms: 1.0,
+            gap_ms: 20.0,
+        )]),
+    ])
+    assert(u.contains("Leads the row: **a**"))
+    assert(u.contains("Not eligible to lead because some requests failed (failures over all runs): c (6)."))
 
 @test fn nothing_succeeded_is_a_failure()
     e := entry_of("x", "ok", [Run(rate: 0.0, p99_ms: -1.0, errors: 124)])
