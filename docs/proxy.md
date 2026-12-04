@@ -98,7 +98,8 @@ contacted, and sent with a `Content-Length`.
 The backend's status and headers, without the hop-by-hop ones, then the
 `header_down` edits. A reply up to 64 KiB is read whole; a longer one, or one
 of unknown length, is streamed to the client as it arrives (chunked over
-HTTP/1.1). Streamed replies are not compressed.
+HTTP/1.1). A streamed reply can still be gzipped (see
+[serving.md](serving.md#compression)).
 
 ## WebSocket
 

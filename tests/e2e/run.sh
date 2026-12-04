@@ -112,6 +112,10 @@ for enc in gzip br zstd; do
     fi
 done
 
+# A streamed proxy reply (over 64 KiB) is gzipped piece by piece.
+got="$(curl_ -H 'Accept-Encoding: br, gzip' -D "$work/h.gz" "$H/one/big" | gunzip 2>/dev/null | wc -c | tr -d ' ')"
+expect "streamed gzip" "$(tr -d '\r' < "$work/h.gz" | grep -i '^content-encoding:' | cut -d' ' -f2) $got" "gzip 200000"
+
 # Strict parsing over the wire.
 smuggle="$(printf 'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n' | curl_ telnet://127.0.0.1:$http 2>/dev/null | head -1 | tr -d '\r')"
 expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"

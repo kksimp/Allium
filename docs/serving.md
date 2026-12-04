@@ -178,7 +178,11 @@ JavaScript, XML, SVG, WebAssembly and the like, or exactly `types` when
 given), at least `min_size` (512 bytes by default), and not already encoded.
 Compressed replies carry `Vary: Accept-Encoding` and a weak `ETag`. Files over
 16 MiB are not compressed on the fly; use `precompressed on` for those.
-Streamed proxy replies are passed through uncompressed for now.
+A reply whose length isn't known in advance (a streamed proxy reply, over
+64 KiB or chunked) can only be gzipped: each piece is compressed as it
+passes, so the client gets the start of the body before the backend sends
+the end. When the client doesn't accept gzip, or `compress` doesn't list it,
+such a reply is passed through as it is.
 
 ## Access logs
 

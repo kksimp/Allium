@@ -39,14 +39,29 @@ MAX_FILE := 16777216
     if r.length >= 0 and r.length < min
         return
     ae := req.header("accept-encoding") else return
+    # A streamed body can only be gzip: it is the one encoder here that
+    # compresses piece by piece (`gzstream.ail`).
+    streamed := match r.body
+        msg.Body.Stream(_) => true
+        _ => false
     mut pick := ""
     for a in algos
-        coding := if a == "zstd" then "zstd" else a
-        if files.accepts(ae, coding)
-            pick = coding
+        if streamed and a != "gzip"
+            continue
+        if files.accepts(ae, a)
+            pick = a
             break
     r.add("vary", "Accept-Encoding")
     if pick == ""
+        return
+    if streamed
+        match r.body
+            msg.Body.Stream(src) => r.body = msg.Body.Stream(gzip_source(src))
+            _ => return
+        r.length = -1
+        r.set("content-encoding", "gzip")
+        r.remove("accept-ranges")
+        weaken(mut r)
         return
     data := match r.body
         msg.Body.Data(b) => b
@@ -62,6 +77,10 @@ MAX_FILE := 16777216
     r.length = out.len()
     r.set("content-encoding", pick)
     r.remove("accept-ranges")
+    weaken(mut r)
+
+## A compressed body is not byte-for-byte the one the ETag names.
+fn weaken(mut r msg.Reply)
     if et := r.header("etag")
         if not et.starts_with("W/")
             r.set("etag", "W/{et}")
