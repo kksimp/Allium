@@ -1,0 +1,68 @@
+## `dns exec COMMAND`: a program of your own puts the record in place, for
+## any DNS host Allium has no provider for. Allium runs it directly (no
+## shell) as `COMMAND present NAME VALUE` and later `COMMAND cleanup NAME
+## VALUE`, where NAME is the full record name (`_acme-challenge.example.com`,
+## no final dot) and VALUE the TXT value. Exit status 0 is success; anything
+## else fails the challenge with the command's standard error.
+use route
+use std.net.dns
+
+## How long one run of the command may take.
+HOOK_MS := 300000
+
+fn exec_present(d route.Dns, e Env, name str, value str) bool ! str
+    run_hook(d.command, "present", name, value) else err
+        return err.msg
+    # The command may have waited for the record itself; when the zone's
+    # servers can be found, Allium checks that they answer it too.
+    zone := dns.zone_of(e.resolver, name, DNS_MS) else return true
+    servers := zone_servers(e, zone)
+    if servers.len() > 0
+        dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
+            return "{err}"
+    true
+
+fn exec_remove(d route.Dns, name str, value str) bool ! str
+    run_hook(d.command, "cleanup", name, value) else err
+        return err.msg
+    true
+
+## Runs `command step name value`; fails unless it exits with status 0.
+fn run_hook(command str, step str, name str, value str) ! Fail
+    if command == ""
+        return Fail(msg: "dns exec needs a command")
+    got := proc.run(command, [step, name, value], none, HOOK_MS) else err
+        return Fail(msg: "running {command}: {err}")
+    if got.status != 0
+        detail := got.err.trim()
+        if detail == ""
+            return Fail(msg: "{command} {step} exited with status {got.status}")
+        return Fail(msg: "{command} {step} exited with status {got.status}: {detail}")
+
+@needs(proc, fs) @test fn runs_the_hook()
+    if proc.which("sh") == none
+        return
+    dir := test.temp_dir()
+    log := "{dir}/log"
+    hook := "{dir}/hook.sh"
+    fs.write_text(
+        hook,
+        "#!/bin/sh\necho \"$1 $2 $3\" >> {log}\n[ \"$3\" = bad ] && echo nope >&2 && exit 3\nexit 0\n",
+    ) else err
+        unreachable("{err}")
+    fs.set_mode(hook, 448) else err
+        unreachable("{err}")
+    run_hook(hook, "present", "_acme-challenge.example.com", "abc") else err
+        unreachable(err.msg)
+    run_hook(hook, "cleanup", "_acme-challenge.example.com", "abc") else err
+        unreachable(err.msg)
+    text := fs.read_text(log) else err
+        unreachable("{err}")
+    assert_eq(
+        text,
+        "present _acme-challenge.example.com abc\ncleanup _acme-challenge.example.com abc\n",
+    )
+    run_hook(hook, "present", "x.example.com", "bad") else err
+        assert(err.msg.ends_with("exited with status 3: nope"))
+        return
+    unreachable("a failing hook was taken")

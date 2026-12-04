@@ -8,6 +8,9 @@
 ## |---|---|---|
 ## | Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API (an API token with Zone.DNS edit) |
 ## | RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates to the primary server, signed with TSIG (BIND, Knot, PowerDNS, Windows DNS) |
+## | deSEC | `dns desec TOKEN` | the deSEC API (desec.ail) |
+## | Route 53 | `dns route53 KEY_ID SECRET [zone ZONE_ID]` | the Route 53 API, signed with SigV4 (route53.ail) |
+## | A command | `dns exec COMMAND` | `COMMAND present NAME VALUE`, then `COMMAND cleanup NAME VALUE` (exec.ail) |
 use route
 use std.net.dns
 
@@ -23,6 +26,8 @@ pub struct Env
     ## resolver (`host:port`).
     pub resolver str
     pub cloudflare_api str = "https://api.cloudflare.com/client/v4"
+    pub desec_api str = "https://desec.io/api/v1"
+    pub route53_api str = "https://route53.amazonaws.com"
     pub propagation_ms int = 300000
 
 ## The resolver of /etc/resolv.conf, else 1.1.1.1.
@@ -59,6 +64,12 @@ pub fn present(d route.Dns, e Env, name str, value str) bool ! str
             dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
                 return "{err}"
         return true
+    if d.provider == "desec"
+        return desec_present(d, e, name, value)
+    if d.provider == "route53"
+        return r53_present(d, e, name, value)
+    if d.provider == "exec"
+        return exec_present(d, e, name, value)
     return "unknown DNS provider {d.provider}"
 
 ## Takes the record away again. Failures are only reported: a stale
@@ -86,6 +97,12 @@ fn remove(d route.Dns, e Env, name str, value str) bool ! str
                 id := r.str("id") else continue
                 _ := cf_call(d, e, "DELETE", "/zones/{zone_id}/dns_records/{id}", "")?
         return true
+    if d.provider == "desec"
+        return desec_remove(d, e, name, value)
+    if d.provider == "route53"
+        return r53_remove(d, e, name, value)
+    if d.provider == "exec"
+        return exec_remove(d, name, value)
     return "unknown DNS provider {d.provider}"
 
 fn with_port(server str) str

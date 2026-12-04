@@ -1,0 +1,236 @@
+## `dns route53 KEY_ID SECRET [zone ZONE_ID]`: the Amazon Route 53 API,
+## with an access key whose policy allows `route53:ListHostedZonesByName`,
+## `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets` and
+## `route53:GetChange`. Requests are signed with Signature Version 4
+## (`std.cloud.s3.sign_request`, service `route53`, region `us-east-1`).
+## The hosted zone is the public zone whose name is the longest suffix of
+## the record's, unless `zone` names it. As with deSEC, the value is added
+## to the record set's other values and taken out again.
+use route
+use std.net.dns
+use std.cloud.s3
+use std.xml
+
+R53_VERSION := "2013-04-01"
+R53_TTL := 60
+
+fn r53_present(d route.Dns, e Env, name str, value str) bool ! str
+    zone := r53_zone(d, e, name)?
+    have := r53_values(d, e, zone.0, name)?
+    if not have.values.contains(value)
+        mut next := have.values
+        next.push(value)
+        change := r53_change(d, e, zone.0, r53_change_body("UPSERT", name, R53_TTL, next))?
+        r53_wait(d, e, change) else err
+            return err.msg
+    servers := zone_servers(e, zone.1)
+    if servers.len() > 0
+        dns.wait_txt(servers, name, value, e.propagation_ms, STEP_MS) else err
+            return "{err}"
+    true
+
+fn r53_remove(d route.Dns, e Env, name str, value str) bool ! str
+    zone := r53_zone(d, e, name)?
+    have := r53_values(d, e, zone.0, name)?
+    if not have.values.contains(value)
+        return true
+    rest := have.values.filter(|v| v != value)
+    # A DELETE must name the set exactly as it is.
+    mut body := r53_change_body("UPSERT", name, have.ttl, rest)
+    if rest.len() == 0
+        body = r53_change_body("DELETE", name, have.ttl, have.values)
+    _ := r53_change(d, e, zone.0, body)?
+    true
+
+## The id (`Z...`) and name of the hosted zone that holds `name`.
+fn r53_zone(d route.Dns, e Env, name str)(str, str) ! str
+    if d.zone != ""
+        id := d.zone.strip_prefix("/hostedzone/") else d.zone
+        doc := r53_call(d, e, "GET", "/{R53_VERSION}/hostedzone/{id}", [], "")?
+        zname := r53_text(doc, "HostedZone/Name")
+        return (id, zname.strip_suffix(".") else zname)
+    mut at := name
+    while at.contains(".")
+        doc := r53_call(
+            d,
+            e,
+            "GET",
+            "/{R53_VERSION}/hostedzonesbyname",
+            [("dnsname", at), ("maxitems", "10")],
+            "",
+        )?
+        for z in doc.find_all("HostedZones/HostedZone")
+            zname := r53_text(z, "Name")
+            private := r53_text(z, "Config/PrivateZone") == "true"
+            if (zname.strip_suffix(".") else zname) == at and not private
+                id := r53_text(z, "Id")
+                return (id.strip_prefix("/hostedzone/") else id, at)
+        dot := at.find(".") else break
+        at = at.slice(dot + 1, at.len())
+    return "no public Route 53 hosted zone of this key holds {name}"
+
+## The TXT values of `name` in zone `id`.
+fn r53_values(d route.Dns, e Env, id str, name str) TxtSet ! str
+    doc := r53_call(
+        d,
+        e,
+        "GET",
+        "/{R53_VERSION}/hostedzone/{id}/rrset",
+        [("name", "{name}."), ("type", "TXT"), ("maxitems", "1")],
+        "",
+    )?
+    for set in doc.find_all("ResourceRecordSets/ResourceRecordSet")
+        sname := r53_text(set, "Name")
+        if (sname.strip_suffix(".") else sname) == name and r53_text(set, "Type") == "TXT"
+            ttl := r53_text(set, "TTL").to_int() else R53_TTL
+            values := [
+                unquote(v.text())
+                for v in set.find_all("ResourceRecords/ResourceRecord/Value")
+            ]
+            return TxtSet(values: values, ttl: ttl)
+    TxtSet(values: [], ttl: R53_TTL)
+
+## A `ChangeResourceRecordSets` request with one change of `name`'s TXT set.
+fn r53_change_body(action str, name str, ttl int, values List[str]) str
+    recs := [
+        "<ResourceRecord><Value>\"{xml.escape(v)}\"</Value></ResourceRecord>"
+        for v in values
+    ].join("")
+    [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/{R53_VERSION}/\">",
+        "<ChangeBatch><Comment>allium acme</Comment><Changes><Change>",
+        "<Action>{action}</Action>",
+        "<ResourceRecordSet><Name>{xml.escape(name)}.</Name><Type>TXT</Type><TTL>{ttl}</TTL>",
+        "<ResourceRecords>{recs}</ResourceRecords></ResourceRecordSet>",
+        "</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>",
+    ].join("")
+
+## Sends one change; the id of the change, for `r53_wait`.
+fn r53_change(d route.Dns, e Env, id str, body str) str ! Fail
+    doc := r53_call(d, e, "POST", "/{R53_VERSION}/hostedzone/{id}/rrset/", [], body)?
+    change := r53_text(doc, "ChangeInfo/Id")
+    change.strip_prefix("/change/") else change
+
+## Waits until Route 53 says the change is on all of its servers (`INSYNC`).
+fn r53_wait(d route.Dns, e Env, change str) ! Fail
+    if change == ""
+        return
+    start := time.now_ms()
+    while time.now_ms() - start < e.propagation_ms
+        doc := r53_call(d, e, "GET", "/{R53_VERSION}/change/{change}", [], "") else err
+            return Fail(msg: err)
+        if r53_text(doc, "ChangeInfo/Status") == "INSYNC"
+            return
+        time.sleep_ms(STEP_MS)
+    return Fail(msg: "Route 53 change {change} was not in sync after {e.propagation_ms / 1000} seconds")
+
+## The text at `path` below `n`, `""` when there is none.
+fn r53_text(n xml.Node, path str) str
+    if got := n.find(path)
+        return got.text().trim()
+    ""
+
+## One signed API call; the answer's root element. Fails on an answer
+## outside 200-299, with Route 53's error code and message.
+fn r53_call(
+    d route.Dns,
+    e Env,
+    method str,
+    path str,
+    query List[(str, str)],
+    body str,
+) xml.Node ! str
+    host := e.route53_api.strip_prefix("https://") else (e.route53_api.strip_prefix("http://") else e.route53_api)
+    amz_date := date.now().format("%Y%m%dT%H%M%SZ")
+    mut headers := Map[str, str]()
+    headers["host"] = host
+    headers["x-amz-date"] = amz_date
+    signed := r53_sign(d, amz_date, method, path, query, headers, body)
+    mut o := net.options()
+    o.timeout_ms = 30000
+    o.headers["x-amz-date"] = amz_date
+    o.headers["authorization"] = signed
+    if body != ""
+        o.headers["content-type"] = "text/xml"
+        o.body = body
+    q := s3.canonical_query(query)
+    target := if q == "" then "{e.route53_api}{path}" else "{e.route53_api}{path}?{q}"
+    got := net.request(method, target, o) else err
+        return "Route 53: {err}"
+    doc := xml.parse(got.body) else err
+        return "Route 53 answered {got.status} with no XML"
+    if got.status < 200 or got.status >= 300
+        code := r53_text(doc, "Error/Code")
+        message := r53_text(doc, "Error/Message")
+        return "Route 53 answered {got.status}: {code} {message}".trim()
+    doc
+
+## The `Authorization` header of a request.
+fn r53_sign(
+    d route.Dns,
+    amz_date str,
+    method str,
+    path str,
+    query List[(str, str)],
+    headers Map[str, str],
+    body str,
+) str
+    s3.sign_request(
+        d.secret,
+        d.key,
+        "us-east-1",
+        "route53",
+        amz_date,
+        method,
+        path,
+        query,
+        headers,
+        hash.sha256(body),
+    ).authorization
+
+@test fn route53_requests()
+    body := r53_change_body("UPSERT", "_acme-challenge.example.com", 60, ["abc"])
+    assert(body.contains("<Action>UPSERT</Action>"))
+    assert(body.contains("<Name>_acme-challenge.example.com.</Name><Type>TXT</Type><TTL>60</TTL>"))
+    assert(body.contains("<ResourceRecords><ResourceRecord><Value>\"abc\"</Value></ResourceRecord></ResourceRecords>"))
+    doc := xml.parse(SETS_XML) else err
+        unreachable("{err}")
+    sets := doc.find_all("ResourceRecordSets/ResourceRecordSet")
+    assert_eq(sets.len(), 1)
+    assert_eq(
+        [unquote(v.text()) for v in sets[0].find_all("ResourceRecords/ResourceRecord/Value")],
+        ["a", "b"],
+    )
+    err_doc := xml.parse(ERROR_XML) else err
+        unreachable("{err}")
+    assert_eq(r53_text(err_doc, "Error/Code"), "InvalidChangeBatch")
+
+## SigV4 against AWS's own test suite (`get-vanilla`): key AKIDEXAMPLE,
+## the example secret, `GET /` to `example.amazonaws.com`, service
+## `service`, 2015-08-30T12:36:00Z.
+@test fn signs_like_aws()
+    mut headers := Map[str, str]()
+    headers["host"] = "example.amazonaws.com"
+    headers["x-amz-date"] = "20150830T123600Z"
+    got := s3.sign_request(
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "AKIDEXAMPLE",
+        "us-east-1",
+        "service",
+        "20150830T123600Z",
+        "GET",
+        "/",
+        [],
+        headers,
+        hash.sha256(""),
+    )
+    assert_eq(got.signature, "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31")
+
+SETS_XML := r"""
+<?xml version="1.0"?>
+<ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.example.com.</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>"a"</Value></ResourceRecord><ResourceRecord><Value>"b"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>"""
+
+ERROR_XML := r"""
+<?xml version="1.0"?>
+<ErrorResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><Error><Type>Sender</Type><Code>InvalidChangeBatch</Code><Message>bad</Message></Error></ErrorResponse>"""

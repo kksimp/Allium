@@ -70,6 +70,9 @@ check it, and removes it again.
 |---|---|---|
 | Cloudflare | `dns cloudflare TOKEN` | the Cloudflare API, with an API token that may edit the zone's DNS (Zone, DNS, Edit) |
 | RFC 2136 | `dns rfc2136 SERVER [key NAME] [secret BASE64] [algorithm A]` | dynamic updates sent to the zone's primary server over TCP, signed with TSIG (`hmac-sha256` by default, or `hmac-sha384`, `hmac-sha512`): BIND, Knot, PowerDNS and Windows DNS all accept them |
+| deSEC | `dns desec TOKEN` | the deSEC API, with an API token of the account that owns the domain |
+| Route 53 | `dns route53 KEY_ID SECRET [zone ZONE_ID]` | the Amazon Route 53 API, signed with Signature Version 4, with an access key allowed `route53:ListHostedZonesByName`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange` |
+| Any other host | `dns exec COMMAND` | a program of your own, run as `COMMAND present NAME VALUE` and later `COMMAND cleanup NAME VALUE` |
 
 Write secrets as `env.NAME` so they stay out of the file. For RFC 2136 the
 zone is found from the server's SOA records, the server's reply to a signed
@@ -77,6 +80,37 @@ update must be signed with the same key, and the propagation check asks the
 server itself. For Cloudflare the zone is the longest suffix of the name that
 the token can see, and the check asks the zone's name servers, found through
 the resolver in `/etc/resolv.conf`.
+
+For deSEC the domain is the one of the account that owns the name, and new
+record sets get deSEC's smallest TTL, 3600 seconds; when deSEC asks Allium to
+slow down (HTTP 429), it waits as long as deSEC says, up to a minute, and
+tries again. For Route 53 the hosted zone is the public zone whose name is
+the longest suffix of the record's, unless `zone` names it; Allium waits
+until Route 53 reports the change in sync on all of its servers, then asks
+the zone's name servers as for Cloudflare. deSEC and Route 53 keep one record
+set per name, so Allium adds the challenge value to the values already there
+and takes only that value out again. That way a wildcard and its base name,
+which share the record `_acme-challenge.example.com`, are proved one after
+the other without disturbing each other.
+
+`dns exec` covers every other DNS host. Allium runs the program directly,
+with no shell, so `COMMAND` is a path or a program on `PATH`, not a command
+line. NAME is the full record name with no final dot
+(`_acme-challenge.example.com`) and VALUE the TXT value. Exit status 0 means
+done; any other status fails the challenge, with the program's standard
+error in the log. A run may take up to five minutes. After `present`, Allium
+also waits until the zone's name servers answer the record, when it can find
+them through the resolver. A hook for a host with an HTTP API can be a few
+lines of shell:
+
+```sh
+#!/bin/sh
+# /usr/local/bin/dns-hook present|cleanup NAME VALUE
+case "$1" in
+    present) curl -fsS -X POST "https://dns.example.net/txt?name=$2&value=$3" ;;
+    cleanup) curl -fsS -X DELETE "https://dns.example.net/txt?name=$2&value=$3" ;;
+esac
+```
 
 The DNS client is AIL's standard module `std.net.dns` (queries, RFC 2136
 updates and TSIG), contributed with Allium.
@@ -176,8 +210,10 @@ the same account across machines.
 back-off, the state file, and the locks. `tests/acme/run.sh` gets a wildcard
 certificate end to end: Allium against Pebble, answering DNS-01 with signed
 RFC 2136 updates to a small DNS server built on dnspython, and a second
-certificate through TLS-ALPN-01, then serving HTTPS with both, and a third name added by a reload. The Cloudflare provider is covered by unit tests only,
-since checking it for real needs a Cloudflare account. The protocol is tested in AIL
+certificate through TLS-ALPN-01, then serving HTTPS with both, and a third name added by a reload. The Cloudflare, deSEC and Route 53 providers are
+covered by unit tests only, since checking them for real needs an account;
+the Route 53 signature is checked against AWS's own Signature Version 4 test
+vector, and the `exec` provider by running a hook script. The protocol is tested in AIL
 against Pebble, Let's Encrypt's test CA (`tools/acme-interop/run.sh` in the
 AIL repository). Nothing in Allium's tests contacts a real CA. Never point a
 test at Let's Encrypt's production directory; use its staging directory
@@ -185,7 +221,8 @@ test at Let's Encrypt's production directory; use its staging directory
 
 ## What's next
 
-- More DNS providers (Route 53, Google Cloud DNS, deSEC, and a command hook).
+- More DNS providers (Google Cloud DNS, DigitalOcean, Hetzner and others);
+  until then, `dns exec` reaches them.
 - On-demand certificates guarded by an `ask` endpoint. These wait on a hook
   in AIL's TLS server for names that match no certificate
   ([kksimp/ail#2277](https://github.com/kksimp/ail/issues/2277)).
