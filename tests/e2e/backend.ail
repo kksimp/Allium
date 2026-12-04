@@ -8,6 +8,7 @@
 ##                  else a 302 to /login
 ##     /llm         a model reply in JSON reporting 60 tokens of usage
 ##     /sse         a model reply as Server-Sent Events reporting 25 tokens
+##     /mcp         an MCP server with the tools search and delete
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -73,7 +74,11 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
             if more.len() == 0
                 return
             buf = buf + more
+        body := buf[0..length].text()
         buf = buf[length..]
+        if path == "/mcp"
+            mcp(c, body) else break
+            continue
         ok := answer(c, name, method, path, host, xff, length, sick) else break
         if not ok
             break
@@ -90,6 +95,22 @@ fn echo(c net.Conn, name str, method str, path str, hdrs Map[str, str])
         if m.kind == websocket.Kind.Text
             ws.send_text("{name}: {m.text()}") else break
     ws.close(1000, "bye")
+
+## A tiny MCP server: `tools/list` names two tools, `tools/call` echoes
+## the tool's name. The reply is an event stream when the client accepts
+## one first.
+fn mcp(c net.Conn, body str) ! net.NetError
+    req := parse_json(body) else Json.Null
+    id := (req.get("id") else Json.Null).to_text()
+    method := req.str("method") else ""
+    result := if method
+        == "tools/list" then "\{\"tools\":[\{\"name\":\"search\"},\{\"name\":\"delete\"}]}" else "\{\"called\":\"{(req.get("params") else Json.Null).str("name") else ""}\"}"
+    out := "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}"
+    if method == "tools/list"
+        ev := "event: message\ndata: {out}\n\n"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {ev.byte_len()}\r\n\r\n{ev}")?
+        return
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {out.byte_len()}\r\n\r\n{out}")?
 
 fn answer(
     c net.Conn,

@@ -77,6 +77,9 @@ chain tiny_limit
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             balance queue-depth
             load_header X-Load
+    /mcp
+        mcp -> 127.0.0.1:$b1
+            deny_tools delete
     /cached/*
         cache
             ttl 1m
@@ -176,6 +179,13 @@ expect "sse passes" "$(curl_ -H 'X-API-Key: s' "$H/sse/v1" | grep -c '^data:')" 
 expect "sse tokens" "$(code -H 'X-API-Key: s' "$H/sse/v1") $(code -H 'X-API-Key: s' "$H/sse/v1")" "200 429"
 names="$(for i in 1 2 3 4; do curl_ "$H/queue/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | tr '\n' ' ')"
 expect "queue depth" "$names" "one two two two "
+
+# The MCP gateway: a denied tool is refused here and hidden from lists.
+rpc() { curl_ -H 'Content-Type: application/json' -d "$1" "$H/mcp"; }
+expect "mcp allowed call" "$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}')" '{"jsonrpc":"2.0","id":1,"result":{"called":"search"}}'
+expect "mcp denied call" "$(rpc '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete"}}' | grep -c 'not allowed')" "1"
+listed="$(rpc '{"jsonrpc":"2.0","id":3,"method":"tools/list"}')"
+expect "mcp list filtered" "$(echo "$listed" | grep -c '"search"') $(echo "$listed" | grep -c '"delete"')" "1 0"
 
 # The response cache.
 first="$(curl_ -D "$work/c1.h" "$H/cached/a")"

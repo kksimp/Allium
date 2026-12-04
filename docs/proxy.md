@@ -154,6 +154,31 @@ to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
   `per key` counts by `X-API-Key` or the bearer token, else the client's
   address. The buckets live in memory and are kept across reloads.
 
+## MCP gateway
+
+```
+mcp.example.com
+    auth keys /etc/allium/agent-keys
+    limit 60/min per key
+    mcp /tools -> 10.0.0.5:3000
+        allow_tools search, read_file
+        deny_tools delete_file
+```
+
+`mcp` proxies Model Context Protocol servers over Streamable HTTP, the
+JSON-RPC transport where each message is a `POST` and replies come as JSON
+or Server-Sent Events. It is a `proxy` in every other way (balancing, health
+checks, retries, headers, streaming), and the middleware of its route
+applies, so agents are authenticated, rate-limited and logged like any
+client.
+
+`allow_tools` and `deny_tools` limit the tools agents may use. A
+`tools/call` for a tool not allowed never reaches the server: it is answered
+with a JSON-RPC error (`-32602`, the code MCP uses for an unknown tool), and
+in a batch one refused call refuses the batch. Every `tools/list` reply has
+those tools taken out, in a JSON body or in each event of a stream, so
+agents are not offered what they can't call.
+
 ## Not built yet
 
 `allium run` refuses these with the line that uses them: `tls_verify`,
