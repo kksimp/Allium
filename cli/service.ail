@@ -8,19 +8,36 @@ fn binary_path(given str) str
     if given != ""
         return absolute(given)
     p := env.program()
-    if p.contains("/")
+    if p.contains("/") or p.contains("\\")
         return absolute(p)
-    for dir in (env.get("PATH") else "").split(":")
+    sep := if on_windows() then ";" else ":"
+    for dir in (env.get("PATH") else "").split(sep)
         if dir != "" and fs.exists("{dir}/{p}")
             return absolute("{dir}/{p}")
     "/usr/local/bin/allium"
 
 fn absolute(p str) str
-    if p.starts_with("/")
+    if is_absolute(p)
         return p
     cwd := env.cwd()
     rest := p.strip_prefix("./") else p
     "{cwd}/{rest}"
+
+## Whether `p` is absolute: `/...`, a Windows drive (`C:/`, `C:\`) or a
+## UNC or root-relative Windows path (`\\server\share`, `\x`).
+fn is_absolute(p str) bool
+    if p.starts_with("/") or p.starts_with("\\")
+        return true
+    cs := p.chars()
+    cs.len() >= 3
+        and cs[0].code() < 128
+        and cs[0].is_alpha()
+        and cs[1] == ':'
+        and (cs[2] == '/' or cs[2] == '\\')
+
+## Whether this is Windows (`OS` is `Windows_NT` there).
+fn on_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
 
 ## The systemd unit. Allium binds its ports as root and gives root up for
 ## the `user` its configuration names; SIGHUP reloads it and SIGTERM stops it
@@ -111,3 +128,8 @@ fn service(a args.Args) int
     plist := launchd_plist("/opt/a&b/allium", "/etc/allium.conf")
     assert(plist.contains("<string>/opt/a&amp;b/allium</string>"))
     assert_eq(absolute("/x"), "/x")
+    assert_eq(absolute("E:/AIL/allium-greet"), "E:/AIL/allium-greet")
+    assert_eq(absolute("C:\\Users\\x"), "C:\\Users\\x")
+    assert_eq(absolute("\\\\host\\share"), "\\\\host\\share")
+    assert(not is_absolute("E:"))
+    assert(not is_absolute("greet"))
