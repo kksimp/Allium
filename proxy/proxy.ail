@@ -54,6 +54,8 @@ pub struct Stat
     pub down_until int = 0
     ## Set by active health checks; true until a check fails.
     pub healthy bool = true
+    ## The queue depth or load the backend last reported (`load_header`).
+    pub load int = 0
     ## Smooth weighted round-robin's running weight.
     pub current int = 0
 
@@ -165,7 +167,13 @@ fn attempt_one(
     conn := connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
-    rd.read_ms = dur_opt(g.opts, "read_timeout", READ_MS)
+    gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
+    # A model may think for minutes before its reply head: on a route with
+    # `generation_timeout`, that is how long the head may take, and the
+    # whole reply too; `read_timeout` still bounds each gap in a stream.
+    gen_ms := dur_opt(g.opts, "generation_timeout", 0)
+    deadline := if gen_ms > 0 then now_ms() + gen_ms else 0
+    rd.read_ms = if gen_ms > 0 then gen_ms else gap_ms
     conn.set_timeout(rd.read_ms)
     head := http1.request_head(
         req.method,
@@ -181,8 +189,14 @@ fn attempt_one(
         end(pool, b)
         conn.close()
         return err
+    rd.read_ms = gap_ms
+    conn.set_timeout(gap_ms)
+    note_load(pool, g, b, rh.headers)
     if rh.status == 101
         return tunnel_of(pool, g, b, conn, mut rd, rh, v)
+    # Server-Sent Events and `stream on` routes are passed on as they come,
+    # never read whole first.
+    streamed := bool_opt(g.opts, "stream", false) or is_event_stream(rh.headers)
     mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
     connection_named := tokens_of(rh.headers, "connection")
     for hd in rh.headers
@@ -199,7 +213,7 @@ fn attempt_one(
             finish_conn(pool, b, conn, reuse and rd.pending() == 0)
             end(pool, b)
         http1.Framing.Length(n) =>
-            if n <= WHOLE_MAX
+            if n <= WHOLE_MAX and not streamed
                 body := rd.exact(n) else err
                     end(pool, b)
                     conn.close()
@@ -210,13 +224,13 @@ fn attempt_one(
                 end(pool, b)
             else
                 r.length = n
-                r.body = msg.Body.Stream(stream_of(pool, b, rd, 0, n, reuse))
+                r.body = msg.Body.Stream(stream_of(pool, b, rd, 0, n, reuse, deadline))
         http1.Framing.Chunked =>
             r.length = -1
-            r.body = msg.Body.Stream(stream_of(pool, b, rd, 1, 0, reuse))
+            r.body = msg.Body.Stream(stream_of(pool, b, rd, 1, 0, reuse, deadline))
     if rh.until_close
         r.length = -1
-        r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false))
+        r.body = msg.Body.Stream(stream_of(pool, b, rd, 2, 0, false, deadline))
     r
 
 ## Reads the backend's reply head, passing over interim `1xx` replies
@@ -413,6 +427,8 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
 ## What a streamed body reads from: the backend's reader and how far it is.
 struct Up
     rd http1.Reader
+    ## When the whole reply must be done (`generation_timeout`), or 0.
+    deadline int = 0
     ## 0: `left` bytes remain; 1: chunked (`left` of the current chunk); 2:
     ## until the backend closes.
     mode int
@@ -420,13 +436,23 @@ struct Up
     ended bool = false
 
 ## A body source that reads from the backend as the client is written to.
-fn stream_of(pool Pool, b Backend, rd http1.Reader, mode int, n int, reuse bool) msg.Source
-    st := ref Up(rd: rd, mode: mode, left: n)
+fn stream_of(
+    pool Pool,
+    b Backend,
+    rd http1.Reader,
+    mode int,
+    n int,
+    reuse bool,
+    deadline int,
+) msg.Source
+    st := ref Up(rd: rd, mode: mode, left: n, deadline: deadline)
     msg.Source(next: || next_piece(st), done: |ok| body_done(pool, b, st, ok and reuse))
 
 fn next_piece(st ref Up) bytes ! str
     if st.ended
         return b""
+    if st.deadline > 0 and now_ms() > st.deadline
+        return "the reply took longer than generation_timeout"
     match st.mode
         0 =>
             if st.left == 0
@@ -465,6 +491,25 @@ fn next_piece(st ref Up) bytes ! str
 fn body_done(pool Pool, b Backend, st ref Up, ok bool)
     finish_conn(pool, b, st.rd.conn, ok and st.ended and st.rd.pending() == 0)
     end(pool, b)
+
+## Whether a reply is a Server-Sent Events stream.
+fn is_event_stream(hs List[msg.Header]) bool
+    hs.any(|h| h.name == "content-type" and h.value.to_lower().starts_with("text/event-stream"))
+
+## Records the load a backend reports in its `load_header` (for `balance
+## queue-depth`).
+fn note_load(pool Pool, g Group, b Backend, hs List[msg.Header])
+    lh := config.find(g.opts, "load_header") else return
+    name := lh.text("name", "").to_lower()
+    h := hs.find(|x| x.name == name) else return
+    n := h.value.trim().to_int() else return
+    with pool.stats as mut m
+        mut s := m.get(b.key) else Stat()
+        s.load = n
+        m[b.key] = s
+
+fn now_ms() int
+    time.mono_ns() / 1000000
 
 ## Counts a request in flight to `b` (for least-conn).
 fn begin(pool Pool, b Backend)

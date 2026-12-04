@@ -37,7 +37,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic`, `tokens` |
+| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
 | Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
@@ -109,7 +109,8 @@ request is a loop and gets `500`.
 2. **AI crawlers** are let through, refused (`403`) or asked to pay (`402`).
 3. **CORS preflights** from an allowed origin are answered (`204`).
 4. **Authentication** lets the request in as a user, or refuses it (`401`).
-5. **Rate limits** delay or refuse the request (`429`).
+5. **Rate limits** delay or refuse the request (`429`), and so do token
+   limits ([proxy.md](proxy.md#llm-backends)).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
 7. **The cache** answers, or **the handler** produces the reply: `files`, `respond`, a `redirect` with

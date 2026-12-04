@@ -6,6 +6,8 @@
 ##     /big         200,000 bytes of "x"
 ##     /auth        forward auth: 200 with Remote-User for "Bearer letmein",
 ##                  else a 302 to /login
+##     /llm         a model reply in JSON reporting 60 tokens of usage
+##     /sse         a model reply as Server-Sent Events reporting 25 tokens
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -120,6 +122,20 @@ fn answer(
         c.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 200000\r\n\r\n")?
         c.write("x".repeat(200000))?
         return true
+    if path.starts_with("/llm")
+        body := "\{\"id\":\"r1\",\"usage\":\{\"prompt_tokens\":20,\"completion_tokens\":40,\"total_tokens\":60}}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    if path.starts_with("/sse")
+        events := [
+            "event: message_start\ndata: \{\"type\":\"message_start\",\"message\":\{\"usage\":\{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: \{\"type\":\"content_block_delta\",\"delta\":\{\"text\":\"hello\"}}\n\n",
+            "data: \{\"type\":\"message_delta\",\"usage\":\{\"output_tokens\":15}}\n\n",
+        ]
+        body := events.join("")
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    load := if name == "one" then 9 else 0
     mut o := Json.Obj([])
     o.set("name", Json.Str(name))
     o.set("method", Json.Str(method))
@@ -128,5 +144,5 @@ fn answer(
     o.set("xff", Json.Str(xff))
     o.set("got", Json.Num(length.to_float()))
     body := o.to_text()
-    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-load: {load}\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
     true

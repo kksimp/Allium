@@ -66,6 +66,17 @@ chain tiny_limit
     /api/*
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             health /healthz every 1s
+    /llm/*
+        tokens 100/min per key
+        proxy -> 127.0.0.1:$b1
+            generation_timeout 5m
+    /sse/*
+        tokens 30/min per key
+        proxy -> 127.0.0.1:$b1
+    /queue/*
+        proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
+            balance queue-depth
+            load_header X-Load
     /cached/*
         cache
             ttl 1m
@@ -157,6 +168,14 @@ expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr 
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
 expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
  404"
+
+# LLM traffic: token limits from reported usage, event streams, queue depth.
+llm() { code -H "X-API-Key: $1" "$H/llm/v1/chat"; }
+expect "tokens" "$(llm a) $(llm a) $(llm a) $(llm b)" "200 200 429 200"
+expect "sse passes" "$(curl_ -H 'X-API-Key: s' "$H/sse/v1" | grep -c '^data:')" "3"
+expect "sse tokens" "$(code -H 'X-API-Key: s' "$H/sse/v1") $(code -H 'X-API-Key: s' "$H/sse/v1")" "200 429"
+names="$(for i in 1 2 3 4; do curl_ "$H/queue/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | tr '\n' ' ')"
+expect "queue depth" "$names" "one two two two "
 
 # The response cache.
 first="$(curl_ -D "$work/c1.h" "$H/cached/a")"

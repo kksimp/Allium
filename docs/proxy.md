@@ -44,6 +44,7 @@ when every other backend is down.
 | `first` | The first backend that is up, in the order written |
 | `ip-hash` | Chosen by the client's address, so a client keeps its backend |
 | `hash KEY` | Chosen by a placeholder value, such as `hash {cookie.session}` |
+| `queue-depth` | The backend with the least work: what it last reported in its `load_header`, plus the requests in flight to it since, relative to its weight. With no reports it is `least-conn` |
 
 The hash policies use rendezvous hashing: when a backend goes down, only the
 clients that were on it move.
@@ -117,9 +118,45 @@ side uses TLS, one task takes turns reading both sides, waiting from 1 to
 after a quiet spell. A tunnel is logged once it closes, with every byte sent
 to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
 
+## LLM backends
+
+```
+/v1/*
+    tokens 200000/hour per key
+    proxy -> gpu1:8000, gpu2:8000
+        balance queue-depth
+        load_header X-Queue-Depth
+        generation_timeout 10m
+        stream on
+```
+
+- **Streams pass straight through.** A reply of type `text/event-stream`,
+  or any reply on a route with `stream on`, goes to the client piece by
+  piece as it arrives, never read whole first, whatever its length.
+- **`generation_timeout`** is how long a model may take: for its reply head
+  (a non-streamed answer arrives only when it is done) and for the whole
+  reply. `read_timeout` still bounds each gap in a stream, so a stalled
+  stream is caught early while a long one runs on.
+- **`balance queue-depth`** sends each request to the backend with the
+  shortest queue, by the number each backend reports in `load_header` on
+  its replies.
+- **`tokens RATE per key|ip|header NAME`** limits tokens rather than
+  requests. Each key has a bucket of `RATE` tokens that refills over the
+  period. A request is let in while its bucket is above zero, and the
+  tokens its reply reports are then taken out, so one large answer can hold
+  the next requests back (`429` with `Retry-After`). Usage is read from the
+  reply whatever the provider: OpenAI-style `usage` (`prompt_tokens`,
+  `completion_tokens`, `total_tokens`, or the Responses API's
+  `input_tokens` and `output_tokens`), Anthropic-style `usage` (`input_tokens`,
+  `output_tokens`), at the top of the reply or under `message` or
+  `response`, and in streamed events (Anthropic's `message_start` and
+  `message_delta`, OpenAI's final usage chunk and `response.completed`).
+  `per key` counts by `X-API-Key` or the bearer token, else the client's
+  address. The buckets live in memory and are kept across reloads.
+
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `stream`, `tls_verify`, `load_header`, `proxy_protocol`,
-`generation_timeout`, the `queue-depth` policy, and backends with a scheme
-other than `http` or `https` (`unix:`, `h2c://`, `grpc://`, `ws://` and the
-like). Request bodies are not yet streamed to the backend.
+`allium run` refuses these with the line that uses them: `tls_verify`,
+`proxy_protocol`, and backends with a scheme other than `http` or `https`
+(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). Request bodies are not
+yet streamed to the backend.

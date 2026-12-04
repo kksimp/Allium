@@ -17,6 +17,7 @@ pub struct Ctx
     pub lim mw.Limiter
     pub auth mw.Auth
     pub cache mw.Cache
+    pub tokens mw.Tokens
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -117,6 +118,11 @@ fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) ms
         return r
     if verdict.delay_ms > 0
         time.sleep_ms(verdict.delay_ms)
+    ch := mw.admit(ctx.tokens, s, req)
+    if ch.retry_s > 0
+        mut r := msg.text(429, "The token limit for this key is used up; retry later.\n")
+        r.set("retry-after", "{ch.retry_s}")
+        return r
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")
@@ -126,8 +132,8 @@ fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars) ms
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
     if c := config.find(s, "cache")
-        return cached(ctx, req, s, v, c, handler)
-    dispatch(ctx, req, s, v, handler)
+        return cached(ctx, req, s, v, c, handler, ch)
+    dispatch(ctx, req, s, v, handler, ch)
 
 ## The handler's reply, from the cache when it has it (spec 3.6). Only one
 ## request fetches a missing key; the others wait for it (`coalesce`). A
@@ -140,14 +146,15 @@ fn cached(
     v route.Vars,
     c config.Setting,
     handler config.Setting,
+    ch mw.Charges,
 ) msg.Reply
     match mw.lookup(ctx.cache, c, req, v)
-        mw.Found.Skip => dispatch(ctx, req, s, v, handler)
+        mw.Found.Skip => dispatch(ctx, req, s, v, handler, ch)
         mw.Found.Fresh(_, r) => r
         mw.Found.Stale(key, old) =>
             if not mw.begin_fill(ctx.cache, key)
                 return old
-            got := dispatch(ctx, req, s, v, handler)
+            got := dispatch(ctx, req, s, v, handler, ch)
             out := if got.status >= 500 then old else mw.store(ctx.cache, c, key, req, got)
             mw.end_fill(ctx.cache, key)
             out
@@ -156,14 +163,24 @@ fn cached(
                 if mw.coalesce(c)
                     if r := mw.wait_fill(ctx.cache, key, req)
                         return r
-                return dispatch(ctx, req, s, v, handler)
-            got := dispatch(ctx, req, s, v, handler)
+                return dispatch(ctx, req, s, v, handler, ch)
+            got := dispatch(ctx, req, s, v, handler, ch)
             out := mw.store(ctx.cache, c, key, req, got)
             mw.end_fill(ctx.cache, key)
             out
 
-## The reply of `handler`.
+## The reply of `handler`, with the tokens it reports charged to `ch`.
 fn dispatch(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+    ch mw.Charges,
+) msg.Reply
+    mw.metered(ctx.tokens, ch, run_handler(ctx, req, s, v, handler))
+
+fn run_handler(
     ctx Ctx,
     req msg.Request,
     s List[config.Setting],
