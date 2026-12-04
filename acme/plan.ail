@@ -1,0 +1,87 @@
+## When to renew and when to retry (spec 3.4: "renewal ahead of expiry with
+## retries and back-off"). Pure functions of the facts, so they are tested
+## without a CA or a clock.
+use std.net.acme as stdacme
+
+## Seconds to wait after the Nth failure in a row: one minute, doubling-ish,
+## at most a day. Like Caddy, a broken setup keeps trying, but not hard.
+BACKOFF := [60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 28800, 43200, 86400]
+
+## The wait after `failures` failed attempts (1 for the first). A CA's
+## `Retry-After` (`retry_after`, seconds) is never undercut.
+pub fn backoff(failures int, retry_after int) int
+    i := if failures < 1 then 0 elif failures > BACKOFF.len() then BACKOFF.len() -
+        1 else failures -
+        1
+    wait := BACKOFF[i]
+    if retry_after > wait then retry_after else wait
+
+## The second at which to renew a certificate. With a renewal window from the
+## CA (ARI, RFC 9773 section 4.2), a point in it chosen by `spread` (0 to 1,
+## random per certificate so a fleet does not renew at once); without one,
+## when a third of the lifetime is left.
+pub fn renewal_time(info stdacme.CertInfo, window stdacme.Window?, spread float) int
+    w := window else return stdacme.renew_at(info)
+    if w.end <= w.start
+        return w.start
+    s := if spread < 0.0 then 0.0 elif spread > 1.0 then 1.0 else spread
+    w.start + ((w.end - w.start).to_float() * s).to_int()
+
+## What `due` decided.
+pub enum Decision
+    ## No certificate yet: get one.
+    Obtain
+    ## The renewal time has passed: renew.
+    Renew
+    ## The certificate is good until the renewal time.
+    Wait
+    ## An attempt failed; the next one is not before `State.next_try`.
+    BackingOff
+
+## What to do now for a certificate with state `s` (spec 3.4).
+pub fn due(s State, have_cert bool, now int) Decision
+    if s.failures > 0 and now < s.next_try
+        return Decision.BackingOff
+    if not have_cert or s.not_after == 0
+        return Decision.Obtain
+    if now >= s.renew_at or now >= s.not_after
+        return Decision.Renew
+    Decision.Wait
+
+@test fn backoff_grows_then_caps()
+    assert_eq(backoff(1, 0), 60)
+    assert_eq(backoff(3, 0), 300)
+    assert_eq(backoff(99, 0), 86400)
+    assert_eq(backoff(1, 3600), 3600)
+
+fn info(nb int, na int) stdacme.CertInfo
+    stdacme.CertInfo(
+        not_before: nb,
+        not_after: na,
+        names: ["a.test"],
+        serial: b"",
+        issuer_key_id: b"",
+        der: b"",
+    )
+
+@test fn renewal_without_a_window_is_a_third_before_the_end()
+    assert_eq(renewal_time(info(0, 90 * 86400), none, 0.5), 60 * 86400)
+
+@test fn renewal_in_the_window()
+    w := stdacme.Window(start: 1000, end: 2000, explanation: "", retry_after: 0)
+    assert_eq(renewal_time(info(0, 9000), w, 0.0), 1000)
+    assert_eq(renewal_time(info(0, 9000), w, 0.25), 1250)
+    assert_eq(renewal_time(info(0, 9000), w, 7.0), 2000)
+
+@test fn decisions()
+    mut s := State.fresh(["a.test"])
+    assert_eq(due(s, false, 100), Decision.Obtain)
+    s.not_before = 0
+    s.not_after = 9000
+    s.renew_at = 6000
+    assert_eq(due(s, true, 5999), Decision.Wait)
+    assert_eq(due(s, true, 6000), Decision.Renew)
+    s.failures = 2
+    s.next_try = 7000
+    assert_eq(due(s, true, 6500), Decision.BackingOff)
+    assert_eq(due(s, true, 7000), Decision.Renew)

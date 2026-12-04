@@ -145,8 +145,9 @@ PREFIX=allium-bench
 cleanup() { docker ps -aq --filter "name=$PREFIX-" | xargs -r docker rm -f >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-# A config with @THREADS@ replaced by the server core count, in the scratch space.
-conf() { sed "s/@THREADS@/$threads/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
+# A config with @THREADS@ replaced by the server core count and @MAXCONN@ by the connections the open-file
+# limit allows, in the scratch space.
+conf() { sed "s/@THREADS@/$threads/g; s/@MAXCONN@/$((nofile / 2))/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
 
 # Open files per server: 200,000, or the most this host lets a container have.
 nofile="$(ulimit -Hn)"; { [ "$nofile" = unlimited ] || [ "$nofile" -gt 200000 ]; } && nofile=200000
@@ -197,7 +198,12 @@ start_tool() {
         allium:*)
             # Allium joins a row once the milestone that builds its feature lands (v1 spec section 6).
             local bin="$root/.build/allium" cf="$here/tools/allium/$kind.conf"
-            [ -x "$bin" ] || { skip_reason="no .build/allium (run tools/test.sh first)"; return 3; }
+            if [ ! -x "$bin" ]; then
+                # Build it once from this checkout, as tools/test.sh would.
+                local ail
+                ail="$("$root/tools/ail.sh" --path)" && mkdir -p "$root/.build" && (cd "$root" && "$ail" build . -o .build/allium) >&2 \
+                    || { skip_reason="could not build .build/allium"; return 3; }
+            fi
             [ -f "$cf" ] || { skip_reason="no Allium config for $kind rows yet"; return 3; }
             docker run -d --name "$PREFIX-server" --network host --cpuset-cpus "$SERVER_CPUS" --ulimit "nofile=$nofile:$nofile" \
                 -v "$work/www:/www:ro" -v "$work/tls:/tls:ro" -v "$bin:/allium:ro" -v "$cf:/allium.conf:ro" \
