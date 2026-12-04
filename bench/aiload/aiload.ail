@@ -264,7 +264,11 @@ fn streams(t Target, tokens int, end int, total Mutex[Tally])
     mut gaps := List[int]()
     mut errors := 0
     body := "\{\"model\":\"mock\",\"stream\":true,\"max_tokens\":{tokens},\"messages\":[\{\"role\":\"user\",\"content\":\"Write a short poem about load balancers.\"}]}"
-    req := post(t, body, "accept: text/event-stream\r\nauthorization: Bearer sk-bench-key-00000\r\n")
+    req := post(
+        t,
+        body,
+        "accept: text/event-stream\r\nauthorization: Bearer sk-bench-key-00000\r\n",
+    )
     mut w := dial(t, end)
     while time.mono_ns() < end
         mut wire := w else
