@@ -1,0 +1,106 @@
+## Backends for stream blocks (spec 3.3): a TCP connection to one backend
+## of a `proxy` setting, picked by its balancing policy, with the
+## connect retried on the next backend and failures counted as for HTTP.
+use config
+use msg
+
+## Opens a connection for stream client `req` (its `peer` and `local` set)
+## to a backend of proxy setting `h`. With `proxy_protocol on` in the proxy
+## block the connection starts with the client's addresses. `done` must be
+## called with the backend once the connection ends.
+pub fn stream_connect(pool Pool, h config.Setting, req msg.Request)(net.Conn, Backend) ! str
+    g := group_of(pool, h)
+    if g.backends.len() == 0
+        return "no backend is up"
+    retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
+    pp := bool_opt(g.opts, "proxy_protocol", false)
+    mut tried := List[str]()
+    mut last := "no backend is up"
+    for _ in 0..retries + 1
+        b := choose(pool, g, req, tried) else break
+        tried.push(b.key)
+        conn := dial_backend(b, g.opts) else err
+            note_failure(pool, g, b)
+            last = err.message
+            continue
+        if pp
+            conn.write(proxy_header(req)) else err
+                conn.close()
+                note_failure(pool, g, b)
+                last = "{b.key}: {err}"
+                continue
+        note_success(pool, b)
+        begin(pool, b)
+        return (conn, b)
+    return last
+
+## Ends a stream connection's count against `b` (for least-conn).
+pub fn stream_done(pool Pool, b Backend)
+    end(pool, b)
+
+## Reads a PROXY protocol header (v1 text or v2 binary) from the start of
+## `first`, the client's first bytes. Gives the client address it names
+## (`ip:port`, "" for `UNKNOWN` or `LOCAL`), and the bytes after it. Fails
+## when `first` is not a whole header.
+pub fn read_proxy_header(first bytes)(str, bytes) ! str
+    v2 := b"\r\n\r\n\0\r\nQUIT\n"
+    if first.len() >= 16 and first[0..12] == v2
+        n := (first[14].to_int() << 8) | first[15].to_int()
+        if first.len() < 16 + n
+            return "short PROXY v2 header"
+        cmd := first[12].to_int() & 15
+        fam := first[13].to_int()
+        rest := first[16 + n..]
+        if cmd == 0
+            return ("", rest)
+        if (fam >> 4) == 1 and n >= 12
+            a := first[16..20]
+            ip := [a[i].to_int().to_str() for i in 0..4].join(".")
+            port := (first[24].to_int() << 8) | first[25].to_int()
+            return ("{ip}:{port}", rest)
+        if (fam >> 4) == 2 and n >= 36
+            mut parts := List[str]()
+            for i in 0..8
+                parts.push(((first[16 + 2 * i].to_int() << 8) | first[17 + 2 * i].to_int()).to_hex())
+            port := (first[48].to_int() << 8) | first[49].to_int()
+            return ("[{parts.join(":")}]:{port}", rest)
+        return ("", rest)
+    end := first.find(b"\r\n") else return "no PROXY header"
+    if end > 107
+        return "PROXY header too long"
+    line := first[0..end].text()
+    rest := first[end + 2..]
+    f := line.split(" ")
+    if f.len() < 2 or f[0] != "PROXY"
+        return "no PROXY header"
+    if f[1] == "UNKNOWN"
+        return ("", rest)
+    if f.len() != 6 or (f[1] != "TCP4" and f[1] != "TCP6")
+        return "bad PROXY header"
+    port := f[4].to_int() else return "bad PROXY header"
+    if port < 0 or port > 65535
+        return "bad PROXY header"
+    host := if f[1] == "TCP6" then "[{f[2]}]" else f[2]
+    ("{host}:{port}", rest)
+
+@test fn proxy_headers_read()
+    v1 := read_proxy_header(b"PROXY TCP4 203.0.113.9 10.0.0.1 51000 443\r\nHELLO") else err
+        unreachable(err)
+    assert_eq(v1.0, "203.0.113.9:51000")
+    assert_eq(v1.1.text(), "HELLO")
+    v6 := read_proxy_header(b"PROXY TCP6 2001:db8::1 2001:db8::2 51000 443\r\n") else err
+        unreachable(err)
+    assert_eq(v6.0, "[2001:db8::1]:51000")
+    unk := read_proxy_header(b"PROXY UNKNOWN\r\nx") else err
+        unreachable(err)
+    assert_eq(unk.0, "")
+    mut v2 := b"\r\n\r\n\0\r\nQUIT\n".to_list()
+    v2.push_bytes(bytes.from_list([33, 17, 0, 12, 192, 0, 2, 7, 10, 0, 0, 1, 200, 0, 1, 187]))
+    v2.push_bytes(b"rest")
+    got := read_proxy_header(bytes.from_list(v2)) else err
+        unreachable(err)
+    assert_eq(got.0, "192.0.2.7:51200")
+    assert_eq(got.1.text(), "rest")
+    bad := read_proxy_header(b"GET / HTTP/1.1\r\n") else err
+        (err, b"")
+    assert_eq(bad.0, "no PROXY header")

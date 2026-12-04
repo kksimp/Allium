@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -143,6 +143,22 @@ chain tiny_limit
     /nows
         proxy -> 127.0.0.1:$b1
             websocket off
+
+stream :$st1
+    proxy -> 127.0.0.1:$b1
+
+stream :$st2
+    proxy_protocol on
+    proxy -> 127.0.0.1:$b1
+        proxy_protocol on
+
+stream :$st3
+    tls $work/cert.pem $work/key.pem
+    proxy -> 127.0.0.1:$b1
+
+stream :$st4
+    deny 127.0.0.0/8
+    proxy -> 127.0.0.1:$b1
 
 localhost:$mtls
     tls
@@ -368,6 +384,13 @@ expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 
 # PROXY protocol to the backend: the client's address and Allium's.
 expect "proxy protocol" "$(curl_ "$H/pp/proxied" | sed 's/ [0-9]* [0-9]*$//')" "PROXY TCP4 127.0.0.1 127.0.0.1"
+
+# Stream blocks: TCP proxying, TLS termination, PROXY protocol both ways.
+expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; timeout 5 cat <&3 | tail -n 1)"
+expect "stream proxy protocol" "$(echo "$got" | cut -d' ' -f1-3,5)" "PROXY TCP4 198.51.100.7 40000"
+expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
 # Client certificates (client_ca).
 M="https://localhost:$mtls/"

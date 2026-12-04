@@ -48,6 +48,8 @@ struct Live
     header_ms int
     ## The address listeners open on (`bind`).
     bind str
+    ## The stream blocks, as JSON: a reload may not change them.
+    streams str
 
 ## How many tasks wait in `accept` on each listener, so a slow TLS
 ## handshake (which runs inside `accept`) does not hold up the others.
@@ -161,7 +163,14 @@ pub fn not_built(c config.Config) List[str]
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
-        out.push("{st.at.file}:{st.at.line}:{st.at.col}: stream blocks are not built yet (milestone M4)")
+        # `max_connections` is built for streams only, not yet globally.
+        unbuilt(st.settings.filter(|x| x.name != "max_connections"), mut out)
+        if not stream_tls_ok(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
+        if stream_has_tls(st) and reads_proxy_header(st)
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
+        if config.find(st.settings, "proxy") == none
+            out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream needs a `proxy -> TARGET` line")
     out
 
 ## A wildcard site with an automatic certificate needs a DNS provider:
@@ -235,6 +244,7 @@ fn live_of(c config.Config, plan route.Plan) Live
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
+        streams: [st.to_json().to_text() for st in c.streams].join("\n"),
     )
 
 ## The `bind` address, or every IPv4 address.
@@ -283,8 +293,19 @@ fn serve(c config.Config, plan route.Plan, path str) int
                 o.l.close()
             return 1
         opened.push(Open(l: l, index: i))
+    streams := open_streams(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
+    with sh.late as mut late
+        for s in streams
+            late.push(s.l)
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
+    for s in streams
+        for _ in 0..ACCEPTORS
+            g.add(spawn stream_accept_loop(s, sh))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -303,7 +324,9 @@ fn serve(c config.Config, plan route.Plan, path str) int
             waiting,
             sh,
         ))
-    ports := [o.l.addr() for o in opened].join(", ")
+    mut addrs := [o.l.addr() for o in opened]
+    addrs.extend([s.l.addr() for s in streams])
+    ports := addrs.join(", ")
     if ports == ""
         io.eprint("allium: serving {path}; no port is open until its certificate arrives")
     else
@@ -361,6 +384,9 @@ fn reload(path str, sh Shared, started route.Plan)
         return
     old := sh.live.get()
     mut nl := live_of(c, plan)
+    if nl.streams != old.streams
+        io.eprint("allium: reload refused: stream blocks changed; restart Allium to change them")
+        return
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         stats: old.pool.stats,
