@@ -47,7 +47,7 @@ fn read_hello(conn net.Conn, first bytes)(bytes, str) ! str
 
 ## The host name of the server_name extension (RFC 6066 section 3) of a
 ## ClientHello handshake message, lower case, or "".
-fn server_name(h bytes) str
+pub fn server_name(h bytes) str
     if h.len() < 4 or h[0].to_int() != 1
         return ""
     mut at := 4 + 2 + 32

@@ -84,7 +84,7 @@ config/               configuration (docs/config.md): read in this order
   fmt.ail             `allium fmt`
   nginx.ail, import.ail   reading nginx files; `allium import`
   config.ail          the entry points: load, parse, format
-fuzz.ail              fuzz properties for every parser (tools/fuzz.sh)
+fuzz.ail              fuzz properties for every parser, including those that read network bytes (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
@@ -135,7 +135,10 @@ clients such as curl and h2load.
   such as each reference nginx configuration converted by `allium import`.
   After a deliberate change, `AIL_UPDATE_GOLDEN=1 $(tools/ail.sh --path) test .`
   rewrites them; review the diff before committing.
-- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`.
+- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`:
+  the configuration, `fmt` and nginx parsers, and the readers of untrusted
+  bytes (PROXY protocol headers, ClientHello server names, FastCGI reply
+  heads, `traceparent`).
   `ail test .` runs each on generated inputs; `tools/fuzz.sh [SECONDS]` runs
   each as a coverage-guided fuzzer and keeps its corpus in `.fuzz-corpus/`, so
   a crash found once is replayed first on every later run. Every parser gets

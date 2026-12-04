@@ -341,7 +341,7 @@ fn fcgi_attempt(
     r
 
 ## Where the header block of `out` ends (after its blank line), or -1.
-fn blank_line(out List[u8]) int
+pub fn blank_line(out List[u8]) int
     n := out.len()
     for i in 0..n
         if out[i] != 10
@@ -354,7 +354,7 @@ fn blank_line(out List[u8]) int
 
 ## The reply the CGI headers describe (RFC 3875 6.3): `Status`, or `302`
 ## for a `Location` alone, else `200`.
-fn cgi_reply(head bytes) msg.Reply
+pub fn cgi_reply(head bytes) msg.Reply
     mut r := msg.Reply(status: 200)
     mut status := 0
     for line in head.text().lines()

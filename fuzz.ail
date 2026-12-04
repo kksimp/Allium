@@ -1,7 +1,10 @@
-## Fuzz properties for every parser in the config module. `ail test .` runs
+## Fuzz properties for every parser in the config module, and for the
+## parsers that read untrusted bytes off the network. `ail test .` runs
 ## each with generated inputs; `tools/fuzz.sh` runs each as a coverage-guided
 ## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
 use config
+use proxy
+use server
 
 ## Parsing never traps, whatever the input: it gives a config or problems.
 @test fn fuzz_parse(text str)
@@ -38,6 +41,33 @@ use config
     text := lines.join("\n")
     _ := config.parse_with(text, "f.conf", {}) else return
     _ := config.format(text, "f.conf") else return
+
+## A PROXY protocol header (v1 or v2) from a client never traps.
+@test fn fuzz_proxy_header(b bytes)
+    if got := proxy.read_proxy_header(b)
+        assert(got.1.len() <= b.len())
+    else err
+        assert(err != "")
+
+## The server name of any ClientHello (SNI passthrough) never traps.
+@test fn fuzz_sni(b bytes)
+    assert(server.server_name(b).len() <= b.len())
+
+## A FastCGI reply head never traps, whatever the backend sends.
+@test fn fuzz_cgi_head(b bytes)
+    r := proxy.cgi_reply(b)
+    assert(r.status >= 100 and r.status <= 999)
+    _ := proxy.blank_line(b.to_list())
+
+## A `traceparent` header is read or refused, never trapped on.
+@test fn fuzz_traceparent(s str)
+    p := server.parse_traceparent(s)
+    assert(p.len() == 0 or p.len() == 3)
+
+## The admin API's diff of two configurations never traps.
+@test fn fuzz_line_diff(a str, b str)
+    d := server.line_diff(a, b)
+    assert(d.all(|x| x.starts_with("- ") or x.starts_with("+ ")))
 
 ## The model with every position set to zero, to compare meanings.
 fn positionless(c config.Config) str
