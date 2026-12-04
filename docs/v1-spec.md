@@ -499,10 +499,11 @@ can *(implementer's call)*.
 
 ## 10. Decisions and open questions
 
-- **Security review** (designer, 2026-12-04): yes, an external review of
-  the TLS, QUIC and ACME code before the README recommends Allium for
-  production. Choosing and paying a reviewer needs the designer's approval
-  when that milestone comes.
+- **Security review** (designer, 2026-12-04): no paid external audit for
+  v1. Allium relies on user testing, the fuzzing of section 3.10 and its own
+  test suites, and states its gaps plainly: the README and `SECURITY.md` say
+  that the TLS, QUIC, ACME and crypto code (Allium's and AIL's) has not had an
+  independent audit.
 - **AIL pins** (designer, 2026-12-04): during development Allium may pin an
   unmerged kksimp/ail branch commit while its std PRs wait for the AIL gate.
   Any release pins a published seed or a `main` commit.
