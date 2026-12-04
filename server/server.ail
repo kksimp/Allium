@@ -45,6 +45,10 @@ pub struct Shared
     pub history Mutex[List[Applied]]
     ## The id of the last one.
     pub applied Atomic[int]
+    ## Finished spans waiting for `export_loop`, and how many were dropped
+    ## because it fell behind.
+    spans Channel[str]
+    spans_dropped Atomic[int]
     ## Held while a configuration is being put in force.
     applying Atomic[bool]
     ## Health checks of reloaded configurations, for `check_runner`.
@@ -84,6 +88,7 @@ pub BUILT := {
     "email",
     "acme_ca",
     "admin",
+    "tracing",
     "watch",
     "challenge",
     "tls",
@@ -301,6 +306,8 @@ fn serve(c config.Config, plan route.Plan, path str) int
         applied: Atomic(0),
         checks: Channel[CheckJob](64),
         applying: Atomic(false),
+        spans: Channel[str](SPAN_QUEUE),
+        spans_dropped: Atomic(0),
     )
     _ := remember(sh, "start", fs.read_text(path) else "", c)
     mut opened := List[Open]()
@@ -356,6 +363,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
     for al in admins
         g.add(spawn admin_loop(al, path, plan, sh))
     g.add(spawn check_runner(sh.checks))
+    g.add(spawn export_loop(sh.spans, sh))
     if w := c.setting("watch")
         if w.on("bool", false)
             g.add(spawn watch_loop(path, c.files, sh, plan))
@@ -405,6 +413,7 @@ fn serve(c config.Config, plan route.Plan, path str) int
         io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
     (sh.live.get()).pool.stop.store(true)
     sh.checks.close()
+    sh.spans.close()
     for f in logs.files
         f.ch.close()
     io.exit(0)
@@ -703,6 +712,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.client_name = client
         req.local = "{live.bind}:{port.port}"
         req.start_ns = time.mono_ns()
+        begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
@@ -783,6 +793,7 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
     site := if t.site >= 0
         and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
     count(sh.metrics, site, reply.status, ms, bytes)
+    end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, bytes)
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
         req: r,
         status: reply.status,
@@ -858,6 +869,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         local: "{live.bind}:{port.port}",
         start_ns: time.mono_ns(),
     )
+    begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     body := s.read_all() else err
         return

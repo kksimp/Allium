@@ -38,7 +38,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, the [admin API](admin-api.md) | tracing, privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) | privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
@@ -445,6 +445,30 @@ authenticated, and it names every site and backend.
 `site` is the site's first address as written, or `-` for requests no site
 answered. The duration runs from the request head to the last byte of the
 reply. Counters are kept across reloads.
+
+## Tracing
+
+`tracing URL [sample F]` in the global block sends an OpenTelemetry span for
+each request to the collector at `URL`, over OTLP/HTTP with the JSON
+encoding (to `URL/v1/traces`), in batches every two seconds:
+
+```
+global
+    tracing http://otel-collector:4318 sample 0.1
+```
+
+- A request with a W3C `traceparent` header continues the caller's trace,
+  and the caller's sampled flag decides whether the span is sent. Any other
+  request starts a trace, sent with probability `sample` (1, every request,
+  by default).
+- Backends get a `traceparent` that names Allium's span, so their spans
+  join the same trace.
+- Each span is named after the method and carries the semantic-convention
+  attributes: method, path, query, scheme, host, port, client address,
+  protocol version, status, body size and user agent, plus `allium.site`.
+  Replies of 500 and above mark the span as an error.
+- If the collector falls behind, spans beyond 8,192 waiting are dropped
+  rather than slowing requests.
 
 ## Limits and timeouts
 

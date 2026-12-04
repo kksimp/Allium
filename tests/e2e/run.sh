@@ -60,6 +60,7 @@ global
     storage $work/data
     admin 127.0.0.1:$aport
     watch on
+    tracing http://127.0.0.1:$b2 sample 1
     log $work/logs/access.log format json
     grace 1s
 
@@ -197,7 +198,7 @@ localhost:$https, other.test:$https
 CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
-"$work/backend" two "127.0.0.1:$b2" & pids+=($!)
+"$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" & pids+=($!)
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
@@ -392,6 +393,17 @@ expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
 expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
+
+# Tracing: a caller's trace goes on to the backend with Allium's span, and
+# the spans reach the collector (backend two).
+T=4bf92f3577b34da6a3ce929d0e0e4736
+tp="$(curl_ -H "traceparent: 00-$T-00f067aa0ba902b7-01" "$H/one/tp")"
+expect "trace continues" "$(echo "$tp" | cut -d- -f1,2,4)" "00-$T-01"
+expect "trace new span" "$([ "$(echo "$tp" | cut -d- -f3)" != 00f067aa0ba902b7 ] && echo yes)" "yes"
+curl_ -o /dev/null -H "traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa0ba902b7-00" "$H/one/tp"
+for _ in $(seq 60); do grep -q "$T" "$work/traces.jsonl" 2>/dev/null && break; sleep 0.1; done
+expect "trace exported" "$(grep -o "\"traceId\":\"$T\",\"spanId\":\"[0-9a-f]*\",\"parentSpanId\":\"00f067aa0ba902b7\"" "$work/traces.jsonl" | wc -l | tr -d ' ')" "1"
+expect "unsampled not exported" "$(grep -c aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$work/traces.jsonl")" "0"
 
 # Connection reuse: two requests in a row reach the backend over one connection.
 c1="$(curl_ "$H/one/conn")"; c2="$(curl_ "$H/one/conn")"

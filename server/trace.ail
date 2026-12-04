@@ -1,0 +1,199 @@
+## OpenTelemetry tracing (spec 3.7): `tracing URL [sample F]` in the global
+## block. Each request becomes a server span, sent in batches to the
+## collector at `URL` over OTLP/HTTP (JSON encoding, `URL/v1/traces`).
+##
+## A request with a W3C `traceparent` header continues that trace, and its
+## sampled flag decides whether the span is kept; any other request starts a
+## trace kept with probability `sample` (1 by default). Either way the
+## request goes on to backends with a `traceparent` naming Allium's span, so
+## their spans join the same trace.
+use config
+use msg
+use version
+
+## The most spans waiting to be sent; more are dropped (counted).
+SPAN_QUEUE := 8192
+
+## The most spans in one export.
+SPAN_BATCH := 512
+
+## How often spans are sent.
+EXPORT_MS := 2000
+
+## The `tracing` setting of a plan: its endpoint and sample rate.
+struct Tracing
+    url str
+    sample float
+
+fn tracing_of(g List[config.Setting]) Tracing?
+    t := config.find(g, "tracing") else return none
+    url := t.text("url", "")
+    if url == "" or url == "off"
+        return none
+    Tracing(url: url, sample: sample_of(t))
+
+@allow("expr.match.3") fn sample_of(t config.Setting) float
+    v := t.get("sample") else return 1.0
+    match v
+        config.Value.Float(x) => x
+        config.Value.Int(n) => n.to_float()
+        _ => 1.0
+
+## Starts the request's span: sets its `traceparent` (sent on to backends)
+## and remembers the caller's span as the parent.
+fn begin_trace(mut req msg.Request, g List[config.Setting])
+    tr := tracing_of(g) else return
+    mut trace := ""
+    mut parent := ""
+    mut sampled := false
+    if tp := req.header("traceparent")
+        p := parse_traceparent(tp)
+        if p.len() == 3
+            trace = p[0]
+            parent = p[1]
+            sampled = p[2] == "01"
+    if trace == ""
+        trace = crypto.random_bytes(16).hex()
+        sampled = random.float() < tr.sample
+    span := crypto.random_bytes(8).hex()
+    flags := if sampled then "01" else "00"
+    req.headers = [h for h in req.headers if h.name != "traceparent"]
+    req.headers.push(msg.Header(name: "traceparent", value: "00-{trace}-{span}-{flags}"))
+    req.trace = "{trace}-{span}-{flags}"
+    req.trace_parent = parent
+
+## The trace id, parent span id and flags of a `traceparent` value
+## (version 00, W3C Trace Context), or an empty list when it is not one.
+fn parse_traceparent(v str) List[str]
+    parts := v.trim().split("-")
+    if parts.len() < 4 or parts[0].len() != 2 or parts[0] == "ff"
+        return []
+    if parts[1].len() != 32 or parts[2].len() != 16 or parts[3].len() != 2
+        return []
+    if not is_hex(parts[1]) or not is_hex(parts[2]) or not is_hex(parts[3])
+        return []
+    if parts[1] == "0".repeat(32) or parts[2] == "0".repeat(16)
+        return []
+    flags := (bytes.from_hex(parts[3]) else b"\x00")[0].to_int()
+    [parts[1], parts[2], if (flags & 1) == 1 then "01" else "00"]
+
+fn is_hex(s str) bool
+    s.chars().all(|c| (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))
+
+## Queues the span of a finished request, when it is sampled.
+fn end_trace(
+    spans Channel[str],
+    dropped Atomic[int],
+    req msg.Request,
+    status int,
+    site str,
+    sent int,
+)
+    if req.trace == "" or not req.trace.ends_with("-01")
+        return
+    ids := req.trace.split("-")
+    end_ns := time.now_ms() * 1000000
+    start_ns := end_ns - (time.mono_ns() - req.start_ns)
+    mut attrs := List[Json]()
+    attrs.push(attr("http.request.method", Json.Str(req.method)))
+    attrs.push(attr("url.path", Json.Str(req.path)))
+    if req.query != ""
+        attrs.push(attr("url.query", Json.Str(req.query)))
+    attrs.push(attr("url.scheme", Json.Str(if req.tls then "https" else "http")))
+    attrs.push(attr("server.address", Json.Str(req.host)))
+    attrs.push(attr("server.port", int_value(req.port)))
+    attrs.push(attr("client.address", Json.Str(host_of(req.peer))))
+    attrs.push(attr(
+        "network.protocol.version",
+        Json.Str(req.version.strip_prefix("HTTP/") else req.version),
+    ))
+    attrs.push(attr("http.response.status_code", int_value(status)))
+    attrs.push(attr("http.response.body.size", int_value(sent)))
+    attrs.push(attr("allium.site", Json.Str(site)))
+    if ua := req.header("user-agent")
+        attrs.push(attr("user_agent.original", Json.Str(ua)))
+    mut s := Json.Obj([])
+    s.set("traceId", Json.Str(ids[0]))
+    s.set("spanId", Json.Str(ids[1]))
+    if req.trace_parent != ""
+        s.set("parentSpanId", Json.Str(req.trace_parent))
+    s.set("name", Json.Str(req.method))
+    s.set("kind", Json.Num(2.0))
+    s.set("startTimeUnixNano", Json.Str("{start_ns}"))
+    s.set("endTimeUnixNano", Json.Str("{end_ns}"))
+    s.set("attributes", Json.Arr(attrs))
+    if status >= 500
+        mut st := Json.Obj([])
+        st.set("code", Json.Num(2.0))
+        s.set("status", st)
+    text := s.to_text()
+    select
+        spans.send(text) => return
+        after 0 => dropped.add(1)
+
+fn attr(key str, v Json) Json
+    mut o := Json.Obj([])
+    o.set("key", Json.Str(key))
+    o.set("value", v)
+    o
+
+fn int_value(n int) Json
+    mut o := Json.Obj([])
+    o.set("intValue", Json.Str("{n}"))
+    o
+
+fn host_of(peer str) str
+    at := peer.rfind(":") else return peer
+    h := peer.slice(0, at)
+    if h.starts_with("[") and h.ends_with("]")
+        return h.slice(1, h.len() - 1)
+    h
+
+## Sends queued spans to the collector of the plan in force, every
+## `EXPORT_MS`, until the queue closes.
+fn export_loop(spans Channel[str], sh Shared)
+    while true
+        first := spans.recv() else break
+        mut batch := [first]
+        while batch.len() < SPAN_BATCH
+            more := spans.try_recv() else break
+            batch.push(more)
+        live := sh.live.get()
+        if tr := tracing_of(live.plan.global)
+            send_spans(tr.url, batch)
+        mut waited := 0
+        while waited < EXPORT_MS and not sh.stopping.load()
+            time.sleep_ms(100)
+            waited += 100
+
+## One OTLP/HTTP export (JSON encoding).
+fn send_spans(url str, spans List[str])
+    endpoint := if url.ends_with("/v1/traces") then url else "{url.strip_suffix("/") else url}/v1/traces"
+    body := "\{\"resourceSpans\":[\{\"resource\":\{\"attributes\":[\{\"key\":\"service.name\",\"value\":\{\"stringValue\":\"allium\"}}]},\"scopeSpans\":[\{\"scope\":\{\"name\":\"allium\",\"version\":\"{version.VERSION}\"},\"spans\":[{spans.join(",")}]}]}]}"
+    mut o := net.options()
+    o.timeout_ms = 10000
+    o.headers["content-type"] = "application/json"
+    o.body = body
+    got := net.request("POST", endpoint, o) else err
+        io.eprint("allium: tracing: can't send {spans.len()} spans to {endpoint}: {err}")
+        return
+    if got.status >= 300
+        io.eprint("allium: tracing: {endpoint} answered {got.status}")
+
+@test fn reads_traceparent()
+    assert_eq(
+        parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        ["4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", "01"],
+    )
+    assert_eq(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02")[2], "00")
+    assert_eq(
+        parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01"),
+        List[str](),
+    )
+    assert_eq(
+        parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        List[str](),
+    )
+    assert_eq(parse_traceparent("garbage"), List[str]())
+    assert_eq(host_of("[::1]:443"), "::1")
+    assert_eq(host_of("10.0.0.1:5000"), "10.0.0.1")
