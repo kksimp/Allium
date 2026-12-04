@@ -1,0 +1,488 @@
+## The admin API (spec 3.8 and 3.12): JSON over HTTP on a listener of its
+## own, `admin ADDRESS [token_file PATH]` in the global block. It reads the
+## configuration in force, checks or applies a new one (with a dry run that
+## shows the difference), rolls back to any of the last ten, and reports
+## status and metrics. Off unless `admin` is set.
+##
+## | Method and path | Does |
+## |---|---|
+## | `GET /config` | the configuration in force, as JSON |
+## | `GET /config/text` | the text it was loaded from |
+## | `POST /config` | checks and applies the `allium.conf` text in the body; `?dry_run=1` only checks and diffs |
+## | `POST /reload` | loads the configuration file again |
+## | `GET /history` | the last ten configurations applied |
+## | `POST /rollback/ID` | applies configuration `ID` of the history again |
+## | `GET /status` | version, uptime, ports, backends and certificates |
+## | `POST /cache/purge` | removes cached replies: `{"key": K}` or `{"prefix": P}` |
+## | `GET /metrics` | the Prometheus metrics |
+##
+## Requests from a browser page are refused (an `Origin` header that is not
+## the admin address), and so are host names other than the admin address,
+## so a web page can't reach the API through DNS rebinding.
+use acme
+use config
+use mw
+use proxy
+use route
+use version
+use std.net.acme as stdacme
+
+## How many applied configurations are kept for rollback.
+HISTORY := 10
+
+## The largest request body the admin API reads.
+ADMIN_BODY_MAX := 4194304
+
+## One configuration that was put in force.
+pub struct Applied
+    id int
+    ## Unix milliseconds.
+    at_ms int
+    ## `start`, `reload` (the file), `api` or `rollback ID`.
+    source str
+    text str
+    ## The configuration as JSON (rollback applies this).
+    json str
+
+## Records a configuration put in force; its id.
+fn remember(sh Shared, source str, text str, c config.Config) int
+    id := sh.applied.add(1) + 1
+    with sh.history as mut h
+        h.push(Applied(
+            id: id,
+            at_ms: time.now_ms(),
+            source: source,
+            text: text,
+            json: c.to_json().to_text(),
+        ))
+        while h.len() > HISTORY
+            _ := h.remove_at(0)
+    id
+
+## The admin listener's address and token, from the global `admin`
+## setting; none when it is off.
+fn admin_of(c config.Config) Admin?
+    a := c.setting("admin") else return none
+    at := a.text("at", "off")
+    if at == "off"
+        return none
+    Admin(at: at, token_file: a.text("token_file", ""))
+
+struct Admin
+    at str
+    token_file str
+    token str = ""
+
+## Why the admin setting can't be used, or "".
+fn admin_problem(c config.Config) str
+    a := admin_of(c) else return ""
+    if a.token_file == "" and not loopback(a.at)
+        return "admin {a.at}: an admin API on a public address needs a token_file"
+    ""
+
+fn loopback(at str) bool
+    at.starts_with("127.") or at.starts_with("localhost:") or at.starts_with("[::1]:")
+
+## An open admin listener and its settings.
+struct AdminListen
+    l net.Listener
+    a Admin
+
+## Opens the admin listener, reading its token; empty when `admin` is off.
+fn open_admin(c config.Config) List[AdminListen] ! str
+    mut a := admin_of(c) else return List[AdminListen]()
+    if a.token_file != ""
+        t := fs.read_text(a.token_file) else err
+            return "admin: can't read the token file {a.token_file}: {err.kind}"
+        a.token = t.trim()
+        if a.token.len() < 16
+            return "admin: the token in {a.token_file} is shorter than 16 characters"
+    l := net.listen(a.at) else err
+        return "admin: can't listen on {a.at}: {err}"
+    [AdminListen(l: l, a: a)]
+
+## Answers admin requests until the listener closes.
+fn admin_loop(al AdminListen, path str, started route.Plan, sh Shared)
+    g := TaskGroup()
+    while true
+        conn := al.l.accept() else err
+            if sh.stopping.load() or err.kind == net.NetKind.Closed
+                break
+            continue
+        g.add(spawn admin_conn(conn, al.a, path, started, sh))
+    g.wait_all() else return
+
+## One admin request.
+struct AdminReq
+    method str
+    path str
+    query str
+    headers Map[str, str]
+    body str
+
+## The reply to one admin request.
+struct AdminReply
+    status int
+    body str
+    ctype str = "application/json"
+
+fn admin_conn(conn net.Conn, a Admin, path str, started route.Plan, sh Shared)
+    conn.set_timeout(30000)
+    r := read_admin(conn) else err
+        send_admin(conn, AdminReply(status: 400, body: json_error([err])))
+        return
+    send_admin(conn, admin_answer(r, a, path, started, sh))
+
+fn send_admin(conn net.Conn, r AdminReply)
+    conn.write("HTTP/1.1 {r.status} {reason(r.status)}\r\ncontent-type: {r.ctype}\r\ncontent-length: {r.body.byte_len()}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{r.body}") else
+        conn.close()
+        return
+    conn.close()
+
+fn reason(status int) str
+    match status
+        200 => "OK"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        _ => "Error"
+
+## Reads one request (head and a `content-length` body).
+fn read_admin(conn net.Conn) AdminReq ! str
+    mut buf := List[u8]()
+    mut end := -1
+    while end < 0
+        got := conn.read_bytes(16384) else err
+            return "reading the request: {err}"
+        if got.len() == 0
+            return "the connection closed before the request ended"
+        buf.push_bytes(got)
+        if at := bytes.from_list(buf).find(b"\r\n\r\n")
+            end = at
+        elif buf.len() > 65536
+            return "the request head is too long"
+    all := bytes.from_list(buf)
+    lines := all[0..end].text().split("\r\n")
+    parts := lines[0].split(" ")
+    if parts.len() != 3
+        return "bad request line"
+    mut headers := Map[str, str]()
+    for line in lines[1..lines.len()]
+        colon := line.find(":") else continue
+        headers[line.slice(0, colon).trim().to_lower()] = line.slice(colon + 1, line.len()).trim()
+    n := (headers.get("content-length") else "0").to_int() else return "bad content-length"
+    if n > ADMIN_BODY_MAX
+        return "the body is larger than {ADMIN_BODY_MAX} bytes"
+    mut body := List[u8]()
+    body.push_bytes(all[end + 4..all.len()])
+    while body.len() < n
+        got := conn.read_bytes(65536) else err
+            return "reading the body: {err}"
+        if got.len() == 0
+            return "the connection closed before the body ended"
+        body.push_bytes(got)
+    target := parts[1]
+    q := target.find("?") else target.len()
+    AdminReq(
+        method: parts[0],
+        path: target.slice(0, q),
+        query: if q < target.len() then target.slice(q + 1, target.len()) else "",
+        headers: headers,
+        body: bytes.from_list(body).text(),
+    )
+
+## Whether a request may use the API: the right host, no foreign page, and
+## the token when there is one. A refusal, or none.
+fn admin_refusal(r AdminReq, a Admin) AdminReply?
+    port := a.at.slice((a.at.rfind(":") else -1) + 1, a.at.len())
+    host := r.headers.get("host") else ""
+    hosts := [a.at, "localhost:{port}", "127.0.0.1:{port}", "[::1]:{port}"]
+    if not hosts.contains(host)
+        return AdminReply(status: 403, body: json_error(["host {host} is not the admin address"]))
+    if origin := r.headers.get("origin")
+        if origin != "http://{host}" and origin != "https://{host}"
+            return AdminReply(
+                status: 403,
+                body: json_error(["requests from web pages are refused"]),
+            )
+    if a.token != ""
+        got := r.headers.get("authorization") else ""
+        if not crypto.ct_eq(hash.sha256_bytes(got), hash.sha256_bytes("Bearer {a.token}"))
+            return AdminReply(status: 401, body: json_error(["a bearer token is needed"]))
+    none
+
+## Answers one request.
+fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) AdminReply
+    if no := admin_refusal(r, a)
+        return no
+    get := r.method == "GET" or r.method == "HEAD"
+    post := r.method == "POST"
+    if r.path == "/config" and get
+        h := sh.history.get()
+        if h.len() == 0
+            return AdminReply(status: 404, body: json_error(["no configuration yet"]))
+        return AdminReply(status: 200, body: h[h.len() - 1].json)
+    if r.path == "/config/text" and get
+        h := sh.history.get()
+        if h.len() == 0
+            return AdminReply(status: 404, body: json_error(["no configuration yet"]))
+        return AdminReply(
+            status: 200,
+            body: h[h.len() - 1].text,
+            ctype: "text/plain; charset=utf-8",
+        )
+    if r.path == "/config" and post
+        dry := r.query.split("&").contains("dry_run=1")
+            or r.query.split("&").contains("dry_run=true")
+        c := config.parse(r.body, path) else err
+            return AdminReply(status: 400, body: json_error(["{err}"]))
+        return apply_reply(c, r.body, "api", dry, started, sh)
+    if r.path == "/reload" and post
+        c := config.load(path) else err
+            return AdminReply(status: 400, body: json_error(["{err}"]))
+        text := fs.read_text(path) else ""
+        return apply_reply(c, text, "reload", false, started, sh)
+    if r.path == "/history" and get
+        mut items := List[Json]()
+        for e in sh.history.get()
+            mut o := Json.Obj([])
+            o.set("id", Json.Num(e.id.to_float()))
+            o.set("at", Json.Str(iso(e.at_ms)))
+            o.set("source", Json.Str(e.source))
+            o.set("lines", Json.Num(e.text.lines().len().to_float()))
+            items.push(o)
+        return AdminReply(status: 200, body: Json.Arr(items).to_text())
+    if r.path.starts_with("/rollback/") and post
+        id := r.path.slice(10, r.path.len()).to_int() else return AdminReply(
+            status: 404,
+            body: json_error(["no such configuration"]),
+        )
+        for e in sh.history.get()
+            if e.id == id
+                doc := parse_json(e.json) else return AdminReply(
+                    status: 500,
+                    body: json_error(["the stored configuration is not JSON"]),
+                )
+                c := config.Config.from_json(doc) else err
+                    return AdminReply(status: 500, body: json_error(["{err}"]))
+                return apply_reply(c, e.text, "rollback {id}", false, started, sh)
+        return AdminReply(status: 404, body: json_error(["no configuration {id} in the history"]))
+    if r.path == "/status" and get
+        return AdminReply(status: 200, body: status_json(sh, started))
+    if r.path == "/cache/purge" and post
+        doc := parse_json(r.body) else return AdminReply(
+            status: 400,
+            body: json_error(["the body is not JSON"]),
+        )
+        mut n := 0
+        if k := doc.str("key")
+            n = mw.purge(sh.cache, k, false)
+        elif p := doc.str("prefix")
+            n = mw.purge(sh.cache, p, true)
+        else
+            return AdminReply(status: 400, body: json_error(["give \"key\" or \"prefix\""]))
+        mut o := Json.Obj([])
+        o.set("purged", Json.Num(n.to_float()))
+        return AdminReply(status: 200, body: o.to_text())
+    if r.path == "/metrics" and get
+        live := sh.live.get()
+        return AdminReply(
+            status: 200,
+            body: render(sh.metrics, sh.inflight.load(), sh.version.load(), live.pool),
+            ctype: "text/plain; version=0.0.4; charset=utf-8",
+        )
+    known := [
+        "/config",
+        "/config/text",
+        "/reload",
+        "/history",
+        "/status",
+        "/cache/purge",
+        "/metrics",
+    ]
+    if known.contains(r.path) or r.path.starts_with("/rollback/")
+        return AdminReply(status: 405, body: json_error(["{r.method} is not allowed on {r.path}"]))
+    AdminReply(status: 404, body: json_error(["no such admin path {r.path}"]))
+
+## Checks `c` and, unless `dry`, puts it in force; the JSON answer.
+fn apply_reply(
+    c config.Config,
+    text str,
+    source str,
+    dry bool,
+    started route.Plan,
+    sh Shared,
+) AdminReply
+    h := sh.history.get()
+    before := if h.len() > 0 then h[h.len() - 1].text else ""
+    mut o := Json.Obj([])
+    if dry
+        problems := check_new(c, sh, started)
+        if problems.len() > 0
+            return AdminReply(status: 400, body: json_error(problems))
+        o.set("ok", Json.Bool(true))
+        o.set("applied", Json.Bool(false))
+    else
+        id := apply(c, text, source, sh, started) else err
+            return AdminReply(status: 409, body: json_error(err.split("\n")))
+        o.set("ok", Json.Bool(true))
+        o.set("applied", Json.Bool(true))
+        o.set("id", Json.Num(id.to_float()))
+    o.set("diff", Json.Arr([Json.Str(x) for x in line_diff(before, text)]))
+    AdminReply(status: 200, body: o.to_text())
+
+fn json_error(errors List[str]) str
+    mut o := Json.Obj([])
+    o.set("ok", Json.Bool(false))
+    o.set("errors", Json.Arr([Json.Str(e) for e in errors]))
+    o.to_text()
+
+## The lines that differ between two texts: `- ` removed, `+ ` added, in
+## order (a longest-common-subsequence diff; long files compare only their
+## changed middle).
+pub fn line_diff(a str, b str) List[str]
+    xs := a.lines()
+    ys := b.lines()
+    mut lo := 0
+    while lo < xs.len() and lo < ys.len() and xs[lo] == ys[lo]
+        lo += 1
+    mut hx := xs.len()
+    mut hy := ys.len()
+    while hx > lo and hy > lo and xs[hx - 1] == ys[hy - 1]
+        hx -= 1
+        hy -= 1
+    n := hx - lo
+    m := hy - lo
+    mut out := List[str]()
+    if n * m > 4000000
+        for i in lo..hx
+            out.push("- {xs[i]}")
+        for j in lo..hy
+            out.push("+ {ys[j]}")
+        return out
+    # lcs[i][j]: the common length of xs[lo+i..hx] and ys[lo+j..hy].
+    w := m + 1
+    mut lcs := [0 for _ in 0..(n + 1) * w]
+    mut i := n - 1
+    while i >= 0
+        mut j := m - 1
+        while j >= 0
+            lcs[i * w + j] = if xs[lo + i]
+                == ys[lo + j] then lcs[(i + 1) * w + j + 1] + 1 else lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+            j -= 1
+        i -= 1
+    mut i2 := 0
+    mut j2 := 0
+    while i2 < n and j2 < m
+        if xs[lo + i2] == ys[lo + j2]
+            i2 += 1
+            j2 += 1
+        elif lcs[(i2 + 1) * w + j2] >= lcs[i2 * w + j2 + 1]
+            out.push("- {xs[lo + i2]}")
+            i2 += 1
+        else
+            out.push("+ {ys[lo + j2]}")
+            j2 += 1
+    while i2 < n
+        out.push("- {xs[lo + i2]}")
+        i2 += 1
+    while j2 < m
+        out.push("+ {ys[lo + j2]}")
+        j2 += 1
+    out
+
+## The status report.
+fn status_json(sh Shared, started route.Plan) str
+    live := sh.live.get()
+    mut o := Json.Obj([])
+    o.set("version", Json.Str(version.VERSION))
+    o.set("ail", Json.Str(version.AIL_COMMIT))
+    o.set("uptime_seconds", Json.Num(((time.now_ms() - sh.metrics.started_ms) / 1000).to_float()))
+    o.set("reloads", Json.Num(sh.version.load().to_float()))
+    o.set("in_flight", Json.Num(sh.inflight.load().to_float()))
+    h := sh.history.get()
+    o.set("config_id", Json.Num(if h.len() > 0 then h[h.len() - 1].id.to_float() else 0.0))
+    mut ports := List[Json]()
+    for p in started.ports
+        mut po := Json.Obj([])
+        po.set("port", Json.Num(p.port.to_float()))
+        po.set("tls", Json.Bool(p.tls))
+        ports.push(po)
+    o.set("ports", Json.Arr(ports))
+    stats := live.pool.stats.get()
+    now := time.now_ms()
+    mut ups := List[Json]()
+    for k in stats.keys().sorted()
+        st := stats.get(k) else continue
+        mut u := Json.Obj([])
+        u.set("backend", Json.Str(k))
+        u.set("up", Json.Bool(st.healthy and st.down_until <= now))
+        u.set("active", Json.Num(st.active.to_float()))
+        u.set("failures", Json.Num(st.fails.to_float()))
+        ups.push(u)
+    o.set("backends", Json.Arr(ups))
+    o.set("certificates", Json.Arr(cert_status(started, h)))
+    o.to_text()
+
+## Each certificate the ports serve: its names, where it comes from, and
+## when it ends.
+fn cert_status(plan route.Plan, h List[Applied]) List[Json]
+    mut out := List[Json]()
+    mut seen := Set[str]()
+    root := if h.len() > 0 then root_of(h[h.len() - 1].json) else ""
+    for p in plan.ports
+        for c in p.certs
+            key := "{c.mode}|{c.names.join(",")}|{c.cert}"
+            if seen.contains(key)
+                continue
+            seen.add(key)
+            mut co := Json.Obj([])
+            co.set("names", Json.Arr([Json.Str(n) for n in c.names]))
+            co.set("source", Json.Str(c.mode))
+            chain := cert_text(c, root)
+            if info := stdacme.cert_info(chain)
+                co.set("not_after", Json.Str(iso(info.not_after * 1000)))
+            else err
+                _ := err
+                co.set("not_after", Json.Null)
+            out.push(co)
+    out
+
+## The storage root of a configuration stored as JSON.
+fn root_of(json str) str
+    doc := parse_json(json) else return ""
+    c := config.Config.from_json(doc) else return ""
+    storage_root(c)
+
+## The certificate chain a port serves for `c`, or "" when there is none
+## yet.
+fn cert_text(c route.Cert, root str) str
+    if c.mode == "files"
+        return fs.read_text(c.cert) else ""
+    local := internal_names(c)
+    if local.len() > 0 and c.mode == "internal"
+        return fs.read_text("{ca_dir(root)}/certs/{acme.safe_name(local[0])}.crt") else ""
+    ""
+
+@test fn diffs_lines()
+    assert_eq(line_diff("a\nb\nc\n", "a\nB\nc\nd\n"), ["- b", "+ B", "+ d"])
+    assert_eq(line_diff("same\n", "same\n"), List[str]())
+    assert_eq(line_diff("", "x\n"), ["+ x"])
+
+@test fn refuses_strangers()
+    a := Admin(at: "127.0.0.1:2019", token_file: "")
+    mut r := AdminReq(method: "GET", path: "/status", query: "", headers: Map[str, str](), body: "")
+    r.headers["host"] = "evil.example:2019"
+    assert_eq((admin_refusal(r, a) else AdminReply(status: 0, body: "")).status, 403)
+    r.headers["host"] = "localhost:2019"
+    assert_eq((admin_refusal(r, a) else AdminReply(status: 0, body: "")).status, 0)
+    r.headers["origin"] = "http://evil.example"
+    assert_eq((admin_refusal(r, a) else AdminReply(status: 0, body: "")).status, 403)
+    _ := r.headers.remove("origin")
+    t := Admin(at: "127.0.0.1:2019", token_file: "/t", token: "0123456789abcdef")
+    assert_eq((admin_refusal(r, t) else AdminReply(status: 0, body: "")).status, 401)
+    r.headers["authorization"] = "Bearer 0123456789abcdef"
+    assert_eq((admin_refusal(r, t) else AdminReply(status: 0, body: "")).status, 0)

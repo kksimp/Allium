@@ -26,7 +26,7 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
@@ -58,6 +58,7 @@ global
     bind 127.0.0.1
     metrics 127.0.0.1:$mport
     storage $work/data
+    admin 127.0.0.1:$aport
     log $work/logs/access.log format json
     grace 1s
 
@@ -426,6 +427,24 @@ expect "metrics 404" "$(code "http://127.0.0.1:$mport/other")" "404"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"
+
+# The admin API.
+A="http://127.0.0.1:$aport"
+expect "admin status" "$(curl_ "$A/status" | grep -o '"config_id":1')" '"config_id":1'
+expect "admin config json" "$(curl_ "$A/config" | grep -c '"sites"')" "1"
+expect "admin host check" "$(code -H 'Host: evil.example' "$A/status")" "403"
+expect "admin origin check" "$(code -H 'Origin: http://evil.example' "$A/status")" "403"
+sed 's/short and stout/tall and wide/' "$work/allium.conf" > "$work/new.conf"
+expect "admin dry run" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config?dry_run=1" | grep -o '"applied":false.*"+ *respond 418 \\"tall and wide\\""' | wc -l | tr -d ' ')" "1"
+expect "admin dry run changes nothing" "$(curl_ "$H/teapot")" "short and stout"
+expect "admin apply" "$(curl_ -X POST --data-binary @"$work/new.conf" "$A/config" | grep -o '"id":2')" '"id":2'
+expect "admin applied" "$(curl_ "$H/teapot")" "tall and wide"
+expect "admin bad config" "$(printf 'example.com\n    nonsense 1\n' | code -X POST --data-binary @- "$A/config")" "400"
+expect "admin history" "$(curl_ "$A/history" | grep -o '"source":"[a-z]*"' | paste -sd, -)" '"source":"start","source":"api"'
+expect "admin rollback" "$(curl_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
+expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
+expect "admin purge" "$(curl_ -X POST -d '{"prefix":""}' "$A/cache/purge" | grep -c '"purged"')" "1"
+expect "admin metrics" "$(curl_ "$A/metrics" | grep -c '^allium_build_info{')" "1"
 
 echo "e2e: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi

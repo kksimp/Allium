@@ -38,13 +38,13 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `stream` blocks (TCP) | UDP streams, unix socket backends |
 | Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
-| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port), Prometheus `metrics` | the admin API, tracing, privilege drop, socket handoff |
+| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port), Prometheus `metrics`, the [admin API](admin-api.md) | tracing, privilege drop, socket handoff |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
-The settings in the "not built" column, and global settings such as `admin`,
+The settings in the "not built" column, and global settings such as
 `workers` and `user`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
@@ -62,7 +62,8 @@ with code 1 if anything is wrong. Once the listeners are open it prints
   file again; if it is valid, each connection switches to the new
   configuration at its next request, and nothing is dropped. A file with an
   error is refused and the running configuration stays. Changing which ports
-  are listened on needs a restart.
+  are listened on needs a restart. The [admin API](admin-api.md) does the
+  same over HTTP, with dry runs and rollback.
 - **Stop:** send `SIGINT` or `SIGTERM`. Allium stops accepting connections,
   lets the requests in flight finish for up to `grace` (10 seconds by
   default), and exits.
@@ -273,8 +274,8 @@ hits carry `Age`.
 
 The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
-client. The disk tier, `semantic` caching and purging through the admin API
-are not built yet.
+client. The [admin API](admin-api.md) purges entries by key or prefix. The disk
+tier and `semantic` caching are not built yet.
 
 ## Error pages
 

@@ -41,6 +41,12 @@ pub struct Shared
     pub tokens mw.Tokens
     ## Prometheus counters, kept across reloads.
     pub metrics Metrics
+    ## The configurations put in force, newest last (admin API rollback).
+    pub history Mutex[List[Applied]]
+    ## The id of the last one.
+    pub applied Atomic[int]
+    ## Health checks of reloaded configurations, for `check_runner`.
+    checks Channel[CheckJob]
 
 struct Live
     plan route.Plan
@@ -75,6 +81,7 @@ pub BUILT := {
     "storage",
     "email",
     "acme_ca",
+    "admin",
     "challenge",
     "tls",
     "http2",
@@ -157,6 +164,9 @@ pub BUILT := {
 pub fn not_built(c config.Config) List[str]
     mut out := List[str]()
     unbuilt(c.global, mut out)
+    bad := admin_problem(c)
+    if bad != ""
+        out.push(bad)
     for s in c.sites
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
@@ -284,7 +294,11 @@ fn serve(c config.Config, plan route.Plan, path str) int
         cache: mw.new_cache(),
         tokens: mw.new_tokens(),
         metrics: new_metrics(),
+        history: Mutex(List[Applied]()),
+        applied: Atomic(0),
+        checks: Channel[CheckJob](64),
     )
+    _ := remember(sh, "start", fs.read_text(path) else "", c)
     mut opened := List[Open]()
     mut waiting := List[int]()
     auto := auto_certs(c, plan)
@@ -320,6 +334,14 @@ fn serve(c config.Config, plan route.Plan, path str) int
             scrape_at.push(ml)
             with sh.late as mut late
                 late.push(ml)
+    admins := open_admin(c) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
+    with sh.late as mut late
+        for al in admins
+            late.push(al.l)
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
@@ -327,6 +349,9 @@ fn serve(c config.Config, plan route.Plan, path str) int
             g.add(spawn stream_accept_loop(s, sh))
     for ml in scrape_at
         g.add(spawn metrics_loop(ml, sh))
+    for al in admins
+        g.add(spawn admin_loop(al, path, plan, sh))
+    g.add(spawn check_runner(sh.checks))
     for f in logs.files
         g.add(spawn writer(f.path, f.ch))
     for o in opened
@@ -372,42 +397,56 @@ fn serve(c config.Config, plan route.Plan, path str) int
     if sh.inflight.load() > 0
         io.eprint("allium: {sh.inflight.load()} requests still running after {waited} ms; exiting")
     (sh.live.get()).pool.stop.store(true)
+    sh.checks.close()
     for f in logs.files
         f.ch.close()
     io.exit(0)
     g.wait_all() else return 0
     0
 
-## Loads the configuration again and, if it is valid and needs no new
-## listener, puts it in force. Connections pick it up at their next request.
+## Loads the configuration file again and puts it in force (SIGHUP).
+## Connections pick it up at their next request.
 fn reload(path str, sh Shared, started route.Plan)
     c := config.load(path) else err
         io.eprint("allium: reload refused: {err}")
         return
-    problems := not_built(c)
+    text := fs.read_text(path) else ""
+    _ := apply(c, text, "reload", sh, started) else err
+        io.eprint("allium: reload refused:\n{err}")
+        return
+    io.eprint("allium: reloaded {path}")
+
+## Why `c` can't replace the configuration in force without a restart;
+## empty when it can.
+fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
+    mut problems := not_built(c)
     if problems.len() > 0
-        for p in problems
-            io.eprint(p)
-        io.eprint("allium: reload refused")
-        return
+        return problems
     plan := route.build_plan(c) else err
-        io.eprint("allium: reload refused: {err}")
-        return
+        return [err]
     want := ["{p.port}/{p.tls}" for p in plan.ports].sorted()
     have := ["{p.port}/{p.tls}" for p in started.ports].sorted()
     if want != have
-        io.eprint("allium: reload refused: the listening ports changed; restart Allium to change them")
-        return
+        problems.push("the listening ports changed; restart Allium to change them")
     want_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in plan.ports].sorted()
     have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
     if want_ca != have_ca
-        io.eprint("allium: reload refused: client_ca changed; restart Allium to change it")
-        return
+        problems.push("client_ca changed; restart Allium to change it")
+    old := sh.live.get()
+    if live_of(c, plan).streams != old.streams
+        problems.push("stream blocks changed; restart Allium to change them")
+    problems
+
+## Puts `c` in force if `check_new` finds nothing, and records it in the
+## history; its history id, or the problems one per line.
+fn apply(c config.Config, text str, source str, sh Shared, started route.Plan) int ! str
+    problems := check_new(c, sh, started)
+    if problems.len() > 0
+        return problems.join("\n")
+    plan := route.build_plan(c) else err
+        return err
     old := sh.live.get()
     mut nl := live_of(c, plan)
-    if nl.streams != old.streams
-        io.eprint("allium: reload refused: stream blocks changed; restart Allium to change them")
-        return
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         stats: old.pool.stats,
@@ -418,13 +457,22 @@ fn reload(path str, sh Shared, started route.Plan)
     sh.live.set(nl)
     sh.version.add(1)
     for chk in proxy.checks_of(nl.plan, nl.pool)
-        spawn_check(nl.pool, chk)
-    io.eprint("allium: reloaded {path}")
+        sh.checks.send(CheckJob(pool: nl.pool, chk: chk))
+    remember(sh, source, text, c)
 
-## Health checks started by a reload run in a group of their own, which
-## ends when the pool they check is stopped.
-fn spawn_check(pool proxy.Pool, chk proxy.Check)
-    proxy.run_check(pool, chk)
+## A health check for the check runner to start.
+struct CheckJob
+    pool proxy.Pool
+    chk proxy.Check
+
+## Starts the health checks of reloaded configurations, in a group of its
+## own; each ends when the pool it checks is stopped.
+fn check_runner(ch Channel[CheckJob])
+    g := TaskGroup()
+    while true
+        job := ch.recv() else break
+        g.add(spawn proxy.run_check(job.pool, job.chk))
+    g.wait_all() else return
 
 ## Opens the listener for one port: plain, or TLS with every certificate
 ## its sites have.

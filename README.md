@@ -31,7 +31,8 @@ and none of them is a release.
 | M4 Proxy | load balancing, health checks, retries, connection reuse | in review, with WebSocket and FastCGI (PHP-FPM); h2c and gRPC backends to come |
 | M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | in review; on-demand TLS and cluster storage to come |
 | M5 Middleware | rate limits, CORS, error pages, compression | in progress |
-| M7 to M9 | dynamic config, HTTP/3, migration | not started |
+| M7 Dynamic config | admin API, metrics | in review: the admin API (dry run, rollback, status, purge) and Prometheus metrics; file watch, providers, dashboard and tracing to come |
+| M8 to M9 | HTTP/3, migration | not started |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every
@@ -68,6 +69,7 @@ printf ':8080\n    files .\n' > allium.conf
 - [docs/config.md](docs/config.md): the configuration format and every setting.
 - [docs/serving.md](docs/serving.md): running Allium: sites, static files, HTTPS, logs and reloads.
 - [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway and FastCGI.
+- [docs/admin-api.md](docs/admin-api.md): changing a running server's configuration, with dry runs and rollback.
 - [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
 - [docs/development.md](docs/development.md): building, testing and the layout of the code.

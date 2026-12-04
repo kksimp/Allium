@@ -49,6 +49,18 @@ pub fn new_cache() Cache
         filling: Mutex(Set[str]()),
     )
 
+## Removes the entry stored under `key`, or with `prefix` every entry whose
+## key starts with it (the admin API's purge); how many went.
+pub fn purge(cache Cache, key str, prefix bool) int
+    mut n := 0
+    with cache.entries as mut m
+        for k in m.keys()
+            if k == key or (prefix and k.starts_with(key))
+                if e := m.remove(k)
+                    cache.used.add(-e.size)
+                    n += 1
+    n
+
 ## What the cache has for a request.
 pub enum Found
     ## Not cached here (method, or `cache off`): go on as usual.
