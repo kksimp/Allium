@@ -4,6 +4,6 @@ local body = '{"model":"mock","max_tokens":8,"messages":[{"role":"user","content
 request = function()
     local headers = {}
     headers["Content-Type"] = "application/json"
-    headers["Authorization"] = "Bearer sk-bench-" .. math.random(0, 9999)
+    headers["Authorization"] = string.format("Bearer sk-bench-key-%05d", math.random(0, 9999))
     return wrk.format("POST", nil, headers, body)
 end

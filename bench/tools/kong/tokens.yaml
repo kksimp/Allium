@@ -1,5 +1,5 @@
 # Row 17: Kong Enterprise's ai-rate-limiting-advanced, per consumer, behind key-auth on the Authorization header.
-# bench/run.sh appends the 10,000 consumers (key "Bearer sk-bench-N").
+# bench/run.sh appends the 10,000 consumers (key "Bearer sk-bench-key-NNNNN").
 _format_version: "3.0"
 services:
   - name: mock

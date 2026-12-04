@@ -231,7 +231,7 @@ start_tool() {
             drun server "$SERVER_CPUS" ubuntu:24.04 sleep infinity ;;
         litellm:llm)
             # LiteLLM will not start without a master key; the row's requests send it.
-            drun server "$SERVER_CPUS" -v "$here/tools/litellm/llm.yaml:/bench.yaml:ro" -e LITELLM_MASTER_KEY=sk-bench-0 \
+            drun server "$SERVER_CPUS" -v "$here/tools/litellm/llm.yaml:/bench.yaml:ro" -e LITELLM_MASTER_KEY=sk-bench-key-00000 \
                 --entrypoint litellm "$LITELLM_IMAGE" \
                 --config /bench.yaml --host 127.0.0.1 --port 8080 --num_workers "$threads" ;;
         litellm:tokens)
@@ -239,7 +239,7 @@ start_tool() {
             docker run -d --name "$PREFIX-db" --network host --cpuset-cpus "$UPSTREAM_CPUS" -e POSTGRES_PASSWORD=bench \
                 -e POSTGRES_DB=litellm "$POSTGRES_IMAGE" >/dev/null
             drun server "$SERVER_CPUS" -v "$here/tools/litellm/tokens.yaml:/bench.yaml:ro" \
-                -e DATABASE_URL=postgresql://postgres:bench@127.0.0.1:5432/litellm -e LITELLM_MASTER_KEY=sk-bench-master \
+                -e DATABASE_URL=postgresql://postgres:bench@127.0.0.1:5432/litellm -e LITELLM_MASTER_KEY=sk-bench-master-key \
                 --entrypoint litellm "$LITELLM_IMAGE" --config /bench.yaml --host 127.0.0.1 --port 8080 --num_workers "$threads" ;;
         kong:llm)
             kong_env; drun server "$SERVER_CPUS" -v "$here/tools/kong/llm.yaml:/kong.yaml:ro" "${KONG_ENV[@]}" "$KONG_IMAGE" ;;
@@ -278,9 +278,8 @@ kong_env() {
 # Row 17 for Kong: the row's 10,000 keys as consumers, each with a token limit no key reaches.
 kong_tokens_conf() {
     local f="$work/conf/kong-tokens.yaml" i
-    [ -s "$f" ] && return 0
     { cat "$here/tools/kong/tokens.yaml"; echo "consumers:"
-      for i in $(seq 0 9999); do printf '  - username: k%d\n    keyauth_credentials:\n      - key: "Bearer sk-bench-%d"\n' "$i" "$i"; done
+      for i in $(seq 0 9999); do printf '  - username: k%d\n    keyauth_credentials:\n      - key: "Bearer sk-bench-key-%05d"\n' "$i" "$i"; done
     } > "$f"
 }
 
@@ -289,15 +288,16 @@ litellm_keys() {
     # The first key alone, so that a refusal is shown rather than counted.
     local code
     code="$(curl -s -o "$work/key.tmp" -w '%{http_code}' -X POST http://127.0.0.1:8080/key/generate \
-        -H 'Authorization: Bearer sk-bench-master' -H 'Content-Type: application/json' \
-        -d '{"key": "sk-bench-0", "tpm_limit": 1000000000, "models": ["mock"]}')"
+        -H 'Authorization: Bearer sk-bench-master-key' -H 'Content-Type: application/json' \
+        -d '{"key": "sk-bench-key-00000", "tpm_limit": 1000000000, "models": ["mock"]}')"
     if [ "$code" != 200 ]; then
         echo "bench: LiteLLM refused the first row key ($code): $(head -c 400 "$work/key.tmp")" >&2
         return 0
     fi
-    seq 1 9999 | xargs -P 16 -I{} curl -sf -o /dev/null -X POST http://127.0.0.1:8080/key/generate \
-        -H 'Authorization: Bearer sk-bench-master' -H 'Content-Type: application/json' \
-        -d '{"key": "sk-bench-{}", "tpm_limit": 1000000000, "models": ["mock"]}' \
+    # LiteLLM wants virtual keys of 16 characters or more: sk-bench-key-00001 and on.
+    seq -f '%05g' 1 9999 | xargs -P 16 -I{} curl -sf -o /dev/null -X POST http://127.0.0.1:8080/key/generate \
+        -H 'Authorization: Bearer sk-bench-master-key' -H 'Content-Type: application/json' \
+        -d '{"key": "sk-bench-key-{}", "tpm_limit": 1000000000, "models": ["mock"]}' \
         || echo "bench: LiteLLM refused some of the row's keys; their requests will fail and count as errors" >&2
 }
 
@@ -338,7 +338,7 @@ AI_STREAM='{"model":"mock","stream":true,"max_tokens":8,"messages":[{"role":"use
 AI_INIT='{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}'
 ai_post() { # URL BODY [KEY]: the status code; the body goes to $work/body.tmp and the head to $work/headers.tmp
     curl -s -m 10 -o "$work/body.tmp" -D "$work/headers.tmp" -w '%{http_code}' -X POST "$1" -H 'Content-Type: application/json' \
-        -H 'Accept: application/json, text/event-stream' -H "Authorization: Bearer ${3:-sk-bench-0}" -d "$2" 2>/dev/null || true
+        -H 'Accept: application/json, text/event-stream' -H "Authorization: Bearer ${3:-sk-bench-key-00000}" -d "$2" 2>/dev/null || true
 }
 ai_ready() { # ROW URL [KEY [SECONDS]]: waits up to SECONDS (60) for a 200
     local body="$AI_CHAT" i code=""
@@ -365,7 +365,7 @@ tool_ready() { # ROW KIND URL TOOL
     case "$4:$2" in
         # Its row keys are added once it answers, so until then only the master key gets in.
         # It also sets up its database first (over 200 migrations), which takes minutes.
-        litellm:tokens) ai_ready "$1" "$3" sk-bench-master 600 ;;
+        litellm:tokens) ai_ready "$1" "$3" sk-bench-master-key 600 ;;
         *:llm | *:tokens | *:mcp) ai_ready "$1" "$3" ;;
         *) wait_ready "$3" "$4" ;;
     esac
