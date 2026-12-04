@@ -37,6 +37,8 @@ pub struct Request
     pub tls_version str = ""
     ## When the request's head was complete, from `time.mono_ns()`.
     pub start_ns int = 0
+    ## The user `auth` let in, or "".
+    pub user str = ""
 
 ## The first value of header `name` (lower case), if present.
 pub fn Request.header(self, name str) str?
@@ -154,6 +156,8 @@ pub struct Reply
     ## tokens a model reply used), added by handlers; shared, so a streamed
     ## body can add to them once it ends. Empty, or one shared cell.
     pub notes List[Mutex[List[Header]]] = []
+    ## The user `auth` let in, for logs.
+    pub user str = ""
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

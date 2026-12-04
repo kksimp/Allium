@@ -104,7 +104,8 @@ pub fn line_of(st config.Setting, e Entry) str
 
 fn common(e Entry) str
     r := e.req
-    "{r.remote_ip()} - - [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {e.status} {e.bytes}"
+    user := if r.user == "" then "-" else q(r.user)
+    "{r.remote_ip()} - {user} [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {e.status} {e.bytes}"
 
 fn request_line(r msg.Request) str
     "{r.method} {r.target} {r.version}"
@@ -142,6 +143,8 @@ fn json_line(e Entry) str
     o.set("bytes", Json.Num(e.bytes.to_float()))
     o.set("duration_ms", Json.Num(e.ms))
     o.set("tls", Json.Bool(r.tls))
+    if r.user != ""
+        o.set("user", Json.Str(r.user))
     o.set("referer", Json.Str(r.header("referer") else ""))
     o.set("user_agent", Json.Str(r.header("user-agent") else ""))
     if e.upstream != ""

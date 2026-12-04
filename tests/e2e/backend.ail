@@ -4,6 +4,11 @@
 ##     /healthz     200 "ok", or 503 after /sick (until /well)
 ##     /chunked     a chunked body of three lines
 ##     /big         200,000 bytes of "x"
+##     /auth        forward auth: 200 with Remote-User for "Bearer letmein",
+##                  else a 302 to /login
+##     /llm         a model reply in JSON reporting 60 tokens of usage
+##     /sse         a model reply as Server-Sent Events reporting 25 tokens
+##     /mcp         an MCP server with the tools search and delete
 ##     /ws          a WebSocket that echoes each message with NAME in front
 ##     anything     JSON: name, method, path, host, x-forwarded-for, body length
 
@@ -59,12 +64,21 @@ fn serve(c net.Conn, name str, sick Atomic[bool])
         if path == "/ws"
             echo(c, name, method, path, hdrs)
             return
+        if path == "/auth"
+            good := (hdrs.get("authorization") else "") == "Bearer letmein"
+            reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"
+            c.write(reply) else break
+            continue
         while buf.len() < length
             more := c.read_bytes(65536) else return
             if more.len() == 0
                 return
             buf = buf + more
+        body := buf[0..length].text()
         buf = buf[length..]
+        if path == "/mcp"
+            mcp(c, body) else break
+            continue
         ok := answer(c, name, method, path, host, xff, length, sick) else break
         if not ok
             break
@@ -81,6 +95,22 @@ fn echo(c net.Conn, name str, method str, path str, hdrs Map[str, str])
         if m.kind == websocket.Kind.Text
             ws.send_text("{name}: {m.text()}") else break
     ws.close(1000, "bye")
+
+## A tiny MCP server: `tools/list` names two tools, `tools/call` echoes
+## the tool's name. The reply is an event stream when the client accepts
+## one first.
+fn mcp(c net.Conn, body str) ! net.NetError
+    req := parse_json(body) else Json.Null
+    id := (req.get("id") else Json.Null).to_text()
+    method := req.str("method") else ""
+    result := if method
+        == "tools/list" then "\{\"tools\":[\{\"name\":\"search\"},\{\"name\":\"delete\"}]}" else "\{\"called\":\"{(req.get("params") else Json.Null).str("name") else ""}\"}"
+    out := "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}"
+    if method == "tools/list"
+        ev := "event: message\ndata: {out}\n\n"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {ev.byte_len()}\r\n\r\n{ev}")?
+        return
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {out.byte_len()}\r\n\r\n{out}")?
 
 fn answer(
     c net.Conn,
@@ -113,6 +143,20 @@ fn answer(
         c.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 200000\r\n\r\n")?
         c.write("x".repeat(200000))?
         return true
+    if path.starts_with("/llm")
+        body := "\{\"id\":\"r1\",\"usage\":\{\"prompt_tokens\":20,\"completion_tokens\":40,\"total_tokens\":60}}"
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    if path.starts_with("/sse")
+        events := [
+            "event: message_start\ndata: \{\"type\":\"message_start\",\"message\":\{\"usage\":\{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: \{\"type\":\"content_block_delta\",\"delta\":\{\"text\":\"hello\"}}\n\n",
+            "data: \{\"type\":\"message_delta\",\"usage\":\{\"output_tokens\":15}}\n\n",
+        ]
+        body := events.join("")
+        c.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+        return true
+    load := if name == "one" then 9 else 0
     mut o := Json.Obj([])
     o.set("name", Json.Str(name))
     o.set("method", Json.Str(method))
@@ -121,5 +165,5 @@ fn answer(
     o.set("xff", Json.Str(xff))
     o.set("got", Json.Num(length.to_float()))
     body := o.to_text()
-    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
+    c.write("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-load: {load}\r\ncontent-length: {body.byte_len()}\r\n\r\n{body}")?
     true

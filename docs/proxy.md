@@ -2,7 +2,8 @@
 
 `proxy` sends a request to one of a group of backends and passes the reply
 back to the client. This page describes what the proxy does today: picking a
-backend, retries, health checks, connection reuse and the headers it sends.
+backend, retries, health checks, connection reuse and the headers it sends,
+then WebSocket, LLM backends, the MCP gateway and FastCGI.
 Settings are listed in [config.md](config.md#settings); serving in general is
 in [serving.md](serving.md).
 
@@ -44,6 +45,7 @@ when every other backend is down.
 | `first` | The first backend that is up, in the order written |
 | `ip-hash` | Chosen by the client's address, so a client keeps its backend |
 | `hash KEY` | Chosen by a placeholder value, such as `hash {cookie.session}` |
+| `queue-depth` | The backend with the least work: what it last reported in its `load_header`, plus the requests in flight to it since, relative to its weight. With no reports it is `least-conn` |
 
 The hash policies use rendezvous hashing: when a backend goes down, only the
 clients that were on it move.
@@ -117,9 +119,113 @@ side uses TLS, one task takes turns reading both sides, waiting from 1 to
 after a quiet spell. A tunnel is logged once it closes, with every byte sent
 to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
 
+## LLM backends
+
+```
+/v1/*
+    tokens 200000/hour per key
+    proxy -> gpu1:8000, gpu2:8000
+        balance queue-depth
+        load_header X-Queue-Depth
+        generation_timeout 10m
+        stream on
+```
+
+- **Streams pass straight through.** A reply of type `text/event-stream`,
+  or any reply on a route with `stream on`, goes to the client piece by
+  piece as it arrives, never read whole first, whatever its length.
+- **`generation_timeout`** is how long a model may take: for its reply head
+  (a non-streamed answer arrives only when it is done) and for the whole
+  reply. `read_timeout` still bounds each gap in a stream, so a stalled
+  stream is caught early while a long one runs on.
+- **`balance queue-depth`** sends each request to the backend with the
+  shortest queue, by the number each backend reports in `load_header` on
+  its replies.
+- **`tokens RATE per key|ip|header NAME`** limits tokens rather than
+  requests. Each key has a bucket of `RATE` tokens that refills over the
+  period. A request is let in while its bucket is above zero, and the
+  tokens its reply reports are then taken out, so one large answer can hold
+  the next requests back (`429` with `Retry-After`). Usage is read from the
+  reply whatever the provider: OpenAI-style `usage` (`prompt_tokens`,
+  `completion_tokens`, `total_tokens`, or the Responses API's
+  `input_tokens` and `output_tokens`), Anthropic-style `usage` (`input_tokens`,
+  `output_tokens`), at the top of the reply or under `message` or
+  `response`, and in streamed events (Anthropic's `message_start` and
+  `message_delta`, OpenAI's final usage chunk and `response.completed`).
+  `per key` counts by `X-API-Key` or the bearer token, else the client's
+  address. The buckets live in memory and are kept across reloads.
+
+## MCP gateway
+
+```
+mcp.example.com
+    auth keys /etc/allium/agent-keys
+    limit 60/min per key
+    mcp /tools -> 10.0.0.5:3000
+        allow_tools search, read_file
+        deny_tools delete_file
+```
+
+`mcp` proxies Model Context Protocol servers over Streamable HTTP, the
+JSON-RPC transport where each message is a `POST` and replies come as JSON
+or Server-Sent Events. It is a `proxy` in every other way (balancing, health
+checks, retries, headers, streaming), and the middleware of its route
+applies, so agents are authenticated, rate-limited and logged like any
+client.
+
+`allow_tools` and `deny_tools` limit the tools agents may use. A
+`tools/call` for a tool not allowed never reaches the server: it is answered
+with a JSON-RPC error (`-32602`, the code MCP uses for an unknown tool), and
+in a batch one refused call refuses the batch. Every `tools/list` reply has
+those tools taken out, in a JSON body or in each event of a stream, so
+agents are not offered what they can't call.
+
+## FastCGI (PHP-FPM)
+
+```
+blog.example.com
+    root /var/www/blog
+    try {path} {path}/ /index.php
+    fastcgi -> 127.0.0.1:9000
+        split .php
+        param APP_ENV production
+```
+
+`fastcgi` sends requests to a FastCGI server such as PHP-FPM. It balances,
+retries, marks servers down and reuses connections like `proxy` (FastCGI's
+keep-connection flag), and streams the reply back as it arrives.
+
+With `split .php`, the request path names a script under `root`:
+
+| Request | What happens |
+|---|---|
+| `/info.php/extra?x=1` | runs `info.php`, with `PATH_INFO` `/extra` and `QUERY_STRING` `x=1` |
+| `/` or `/blog/` | runs the directory's `index` file (`index.php` unless `index` says otherwise) |
+| `/style.css` | a file that doesn't end in `.php` is served as a static file |
+| `/nope.php` | a script that doesn't exist is answered `404` without asking PHP |
+| `/.env`, `/.git/config` | hidden files are never run or served |
+
+`try` picks the first path that exists, so the line above sends every
+request that names no file to `/index.php`, the front controller of most PHP
+frameworks; `REQUEST_URI` keeps the path the client asked for. Without
+`split`, nothing is checked on disk and every request goes to the server as
+it is, for FastCGI applications that are not script files.
+
+The server gets the CGI/1.1 variables (`SCRIPT_FILENAME`, `SCRIPT_NAME`,
+`PATH_INFO`, `QUERY_STRING`, `REQUEST_METHOD`, `REQUEST_URI`,
+`DOCUMENT_ROOT`, `REMOTE_ADDR`, `REMOTE_USER`, `HTTPS` and the rest) and
+every request header as `HTTP_*`, except `Proxy` (httpoxy) and names with an
+underscore, which could pose as another header. `param NAME VALUE` sets or
+replaces a variable; the value may use placeholders. The script's `Status`
+header sets the status, and a `Location` with no `Status` is a `302`.
+Lines the server writes to its error stream go to Allium's standard error.
+
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `stream`, `tls_verify`, `load_header`, `proxy_protocol`,
-`generation_timeout`, the `queue-depth` policy, and backends with a scheme
-other than `http` or `https` (`unix:`, `h2c://`, `grpc://`, `ws://` and the
-like). Request bodies are not yet streamed to the backend.
+`allium run` refuses these with the line that uses them: `tls_verify`,
+`proxy_protocol`, and backends with a scheme other than `http` or `https`
+(`unix:`, `h2c://`, `grpc://`, `ws://` and the like). A FastCGI server is
+reached over TCP; Unix sockets wait on the AIL standard library
+([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
+PHP-FPM's `listen` to `127.0.0.1:9000`. Request bodies are not
+yet streamed to the backend.

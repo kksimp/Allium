@@ -68,6 +68,7 @@ msg/                  the request and reply every protocol shares, HTTP dates
 http1/                HTTP/1.1: the strict request parser, the connection reader and writer, backend replies
 route/                the serving plan: ports, certificates, sites, the route tree, conditions, placeholders, IP ranges
 files/                static files: path safety, validators, ranges, listings, media types
+mw/                   middleware: rate limits, CORS, error pages
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool
 server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS, reload
 config/               configuration (docs/config.md): read in this order
@@ -103,8 +104,8 @@ docs/                 the documentation (docs/README.md)
 ```
 
 Each later milestone adds its modules as directories (v1 spec, section
-5.2). HTTP/2 comes from AIL's `std.net.http2`; `h3`, `mw`, `cache`,
-`provider` and `admin` are still to come. Each module has its
+5.2). HTTP/2 comes from AIL's `std.net.http2`; `h3`, `cache`, `provider`
+and `admin` are still to come. Each module has its
 own `@test` functions; protocol modules are also tested against reference
 clients such as curl and h2load.
 

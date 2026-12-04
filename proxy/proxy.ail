@@ -171,11 +171,13 @@ fn attempt_one(
     conn := connect(pool, b, g.opts)?
     begin(pool, b)
     mut rd := http1.reader(conn)
-    # An LLM route (`generation_timeout`) may wait that long for its first
-    # token; `read_timeout`, when set, still bounds each wait.
+    # A model may think for minutes before its reply head: on a route with
+    # `generation_timeout`, that is how long the head may take, and the
+    # whole reply too; `read_timeout` still bounds each gap in a stream.
+    gap := dur_opt(g.opts, "read_timeout", READ_MS)
     gen := dur_opt(g.opts, "generation_timeout", 0)
     deadline := if gen > 0 then time.now_ms() + gen else 0
-    rd.read_ms = dur_opt(g.opts, "read_timeout", if gen > 0 then gen else READ_MS)
+    rd.read_ms = if gen > 0 then gen else gap
     conn.set_timeout(rd.read_ms)
     head := http1.request_head(
         req.method,
@@ -193,6 +195,8 @@ fn attempt_one(
         return err
     if rh.status == 101
         return tunnel_of(pool, g, b, conn, mut rd, rh, v)
+    rd.read_ms = gap
+    conn.set_timeout(gap)
     note_load(pool, g, b, rh.headers)
     # Server-Sent Events and token streams pass through piece by piece
     # (spec 3.12), as does any reply on a route with `stream on`.

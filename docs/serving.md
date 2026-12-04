@@ -35,10 +35,14 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge), WebSocket proxying | h2c by `Upgrade`, HTTP/3, h2c and gRPC backends, WebSocket over HTTP/2 |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01) | `tls internal`, wildcard certificates (DNS-01), on-demand certificates, client certificates, OCSP stapling settings |
-| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes | `rewrite`, `use` and `chain` blocks |
-| Handlers | `files`, `respond`, `redirect`, `proxy` | `fastcgi`, `mcp`, `stream` blocks |
-| Middleware | `allow`, `deny`, `header`, `expires`, `hsts`, `compress` | `limit`, `auth`, `cors`, `cache`, `errors`, `crawlers`, `tokens` |
-| Operations | access logs, reload on `SIGHUP`, graceful stop | the admin API, metrics, privilege drop, socket handoff |
+| Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi` | `stream` blocks, unix socket backends |
+| Middleware | `allow`, `deny`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory), `errors`, `header`, `expires`, `hsts`, `compress` | `cache` on disk and `semantic` |
+| Operations | access logs, reload on `SIGHUP`, graceful stop, `bind` (one local address for every port) | the admin API, metrics, privilege drop, socket handoff |
+
+A `use NAME` line is replaced, where it stands, by the settings of chain
+`NAME` (and of the chains that one uses), so a chain's middleware applies as
+if it were written in place.
 
 The settings in the "not built" column, and global settings such as `admin`,
 `metrics`, `workers` and `user`, stop `allium run` with the message above.
@@ -85,17 +89,206 @@ Inside the site, the route is chosen by the rules in
 [config.md](config.md#which-route-wins), and its settings (its own, then its
 parents') decide what happens.
 
+A `rewrite` in force for that route changes the path first, and the route
+is chosen again for the new one, as nginx's `rewrite ... last` does:
+
+```
+rewrite /blog/* -> /posts/{1}
+rewrite ~ ^/u/(\d+)$ -> /user?id={1}
+```
+
+`{1}` to `{9}` are a pattern's groups, or for a prefix the rest of the path
+after it. A target with a `?` replaces the query; otherwise the query is
+kept. The first matching line applies; more than ten rewrites for one
+request is a loop and gets `500`.
+
 ## The order of work for one request
 
 1. **Access rules.** `deny` ranges get `403`; once any `allow` is set, only
    its ranges get in.
-2. **Host and path redirects** (`redirect www.example.com -> example.com`,
+2. **AI crawlers** are let through, refused (`403`) or asked to pay (`402`).
+3. **CORS preflights** from an allowed origin are answered (`204`).
+4. **Authentication** lets the request in as a user, or refuses it (`401`).
+5. **Rate limits** delay or refuse the request (`429`), and so do token
+   limits ([proxy.md](proxy.md#llm-backends)).
+6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
-3. **The handler** produces the reply: `files`, `respond`, a `redirect` with
-   no `from`, or `proxy`. A route with no handler of its own uses its
-   parent's; with none at all, the reply is `404`.
-4. **On the way out:** `expires`, `hsts` (HTTPS only), `header` (set, or
-   remove with `-Name`), then `compress`.
+7. **The cache** answers, or **the handler** produces the reply: `files`,
+   `respond`, a `redirect` with no `from`, `proxy` or `mcp`. A route with
+   no handler of its own uses its parent's; with none at all, the reply is
+   `404`.
+8. **On the way out:** an `errors` page replaces a listed error, the CORS
+   headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
+   or remove with `-Name`), and `compress`.
+
+## AI crawlers
+
+```
+example.com
+    crawlers block
+        allow OAI-SearchBot, Claude-SearchBot
+        pay CCBot
+        price "USD 0.01"
+        robots on
+        llms_txt /srv/site/llms.txt
+```
+
+Allium knows the user-agent tokens that AI crawlers and agents publish:
+those of OpenAI, Anthropic, Google, Apple, Perplexity, Common Crawl,
+ByteDance, Amazon, Meta, Cohere, Mistral, DuckDuckGo and others (the list is
+`CRAWLERS` in `mw/crawlers.ail`). The value after `crawlers` is what they
+all get by default; `allow`, `block` and `pay` set it for crawlers by name
+(`*` for all). A blocked crawler gets `403`. One that must pay gets
+`402 Payment Required`, with the `price` in a `crawler-price` header. Other
+clients are not affected.
+
+`robots on` serves a generated `/robots.txt` that disallows every crawler
+that is blocked or must pay, so well-behaved crawlers stop before they are
+refused. `llms_txt FILE` serves that file as `/llms.txt`.
+
+A user agent can be forged. This stops the crawlers that say who they are;
+checking requests against the address ranges that operators publish is
+still to come.
+
+## Authentication
+
+```
+/admin/*
+    auth basic /etc/allium/users realm Admin
+/api/*
+    auth keys /etc/allium/api-keys
+/app/*
+    auth jwt /etc/allium/jwt-public.pem issuer https://login.example.com
+/internal/*
+    auth forward http://127.0.0.1:9091/verify
+```
+
+A request that passes goes on as its user: `{remote_user}` in placeholders,
+and the user field of the access log. Credential files are read again when
+they change, so editing one needs no reload.
+
+- **`basic FILE`** (RFC 7617) checks `USER:HASH` lines. `HASH` is
+  `$pbkdf2-sha256$ROUNDS$SALT$KEY`, the format Python's passlib writes;
+  `allium hash-password` makes one from a password on standard input. A
+  successful check is remembered for five minutes, so a browser that sends
+  the password with every request pays for the slow hash once. A refusal is
+  `401` with `WWW-Authenticate: Basic realm="..."`.
+- **`keys FILE`** checks the `X-API-Key` header (or `header NAME`), or a
+  `Bearer` token, against `NAME:KEY` lines, or `NAME:sha256:HEX` to keep
+  only the key's SHA-256. Every line is compared in constant time.
+- **`jwt KEY`** checks a `Bearer` token. A PEM public key in `KEY` means
+  ES256 (P-256) or EdDSA (Ed25519); any other file is an HMAC secret
+  (HS256, HS384, HS512). The algorithm is fixed by the key, never by the
+  token. `exp` and `nbf` are checked with 30 seconds of leeway, and `iss`
+  when `issuer` is set. The user is the `sub` claim.
+- **`forward URL`** asks another service. It gets a `GET` with
+  `X-Forwarded-Method`, `-Proto`, `-Host`, `-Uri` and `-For`, and the
+  client's `Authorization` and `Cookie`. A `2xx` lets the request in (as
+  its `Remote-User` header, when it sends one); anything else, such as a
+  `302` to a login page, goes to the client as the service wrote it, with
+  its `Location`, `WWW-Authenticate` and `Set-Cookie`.
+
+Password hashes use PBKDF2-SHA256 with 20,000 rounds by default. That is
+fewer than OWASP's advice of 600,000, because AIL's PBKDF2 is not yet fast
+enough for that many on each new login
+([kksimp/ail#2265](https://github.com/kksimp/ail/issues/2265)); pass
+`--rounds` to choose more. The cryptography is AIL's own and unaudited.
+
+## Rate limits
+
+```
+api.example.com
+    limit 100/min per ip burst 20
+    limit 10/s per key nodelay
+    limit 1000/hour per header X-Tenant
+```
+
+Each `limit` line counts requests per key: the client's address (`ip`), the
+`host`, a header's value, or the API key (`key`: `X-API-Key`, or a
+`Bearer` token, else the client's address). A request without the header a
+line counts by is not limited by that line.
+
+A line allows `RATE`, plus `burst` more at once (none by default). Requests
+are spaced out at the rate: one that comes early, but within the burst,
+waits for its turn, as nginx's `limit_req` does, unless `nodelay` lets it
+through at once. One beyond the burst gets `429 Too Many Requests` with
+`Retry-After`. Several lines all apply; the first refusal wins. The counts
+live in memory, are kept across reloads, and are not shared between
+machines.
+
+## CORS
+
+```
+/api/*
+    cors https://app.example.com, https://admin.example.com
+        methods GET, POST, DELETE
+        headers Content-Type, Authorization
+        credentials on
+        max_age 1h
+```
+
+`cors` lists the origins whose pages may call the route (`*` for any).
+A preflight (`OPTIONS` with `Access-Control-Request-Method`) from one of
+them is answered `204` with the allowed `methods` (`GET, HEAD, PUT, PATCH,
+POST, DELETE` by default), `headers` (by default those the browser asked
+for), `credentials` and `max_age`. Other requests from them get
+`Access-Control-Allow-Origin` on the reply. With `credentials on`, the
+origin is echoed instead of `*`, as browsers require. A request from any
+other origin is served as usual, without CORS headers, so the browser keeps
+the reply from the page. `cors off` turns off a parent's setting.
+
+## Caching
+
+```
+api.example.com
+    /v1/catalog/*
+        cache
+            size 256mb
+            ttl 1s
+            stale 1m
+        proxy -> app:8080
+```
+
+`cache` keeps replies in memory, keyed by `{method}{host}{uri}` unless
+`key` says otherwise (`key {method}{host}{path}{header.Accept-Language}`).
+Only `GET` is cached unless `methods` lists more.
+
+A reply is kept for as long as its `Cache-Control` says (`s-maxage`, then
+`max-age`), or its `Expires`, or else for `ttl` (no default: without `ttl`,
+only replies that state their freshness are kept). It is not kept when it
+says `no-store`, `no-cache` or `private`, sets a cookie, has `Vary: *`, is
+larger than an eighth of `size` (64 MiB by default), or answers a request
+with an `Authorization` header (unless it says `public` or `s-maxage`). A
+reply with `Vary` is kept for the request headers it names, and a request
+whose headers differ is a miss. When the cache is full, the least recently
+used replies are dropped.
+
+Concurrent misses on one key send one request to the handler; the others
+wait for its reply (`coalesce off` turns this off). For `stale` after an
+entry's freshness ends, one request refreshes it while the others get the
+stale reply, and it is served in place of a `5xx` from the refresh. Every
+reply through the cache has `Cache-Status` (RFC 9211): `allium; hit`,
+`allium; fwd=miss; stored`, `allium; fwd=miss` or `allium; fwd=stale`, and
+hits carry `Age`.
+
+The cache lives in memory, is kept across reloads, and is not shared between
+machines. Replies are kept uncompressed and compressed again for each
+client. The disk tier, `semantic` caching and purging through the admin API
+are not built yet.
+
+## Error pages
+
+```
+example.com
+    root /srv/site
+    errors 404 -> /404.html
+    errors 500 502 503 504 -> /50x.html
+    errors 403 -> https://example.com/denied
+```
+
+When a reply has a listed status, `PAGE` is served from `root` in its
+place, keeping the status, with `Cache-Control: no-store`. A page that
+can't be served leaves the original reply. A URL gets a `302` to it.
 
 ## Static files
 

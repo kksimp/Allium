@@ -6,6 +6,7 @@ use ai
 use config
 use files
 use msg
+use mw
 use proxy
 use route
 
@@ -14,6 +15,10 @@ pub struct Ctx
     pub plan route.Plan
     pub port route.Port
     pub ups proxy.Pool
+    pub lim mw.Limiter
+    pub auth mw.Auth
+    pub cache mw.Cache
+    ## Token quotas, the semantic cache and MCP sessions (spec 3.12).
     pub ai ai.State
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
@@ -37,8 +42,24 @@ pub fn max_body(t Target) int
 
 pub DEFAULT_MAX_BODY := 1048576
 
+## More rewrites than this for one request is a loop: `500`.
+MAX_REWRITES := 10
+
 ## The reply to `req` (body read), which arrived on `ctx.port`.
-pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
+pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
+    mut req := first
+    mut t := first_t
+    # Rewrites change the path, then the route is chosen again for it.
+    mut rounds := 0
+    while t.site >= 0
+        next := mw.rewrite(t.chosen.settings, req) else break
+        if next.target == req.target
+            break
+        rounds += 1
+        if rounds > MAX_REWRITES
+            return msg.error_page(500)
+        req = next
+        t = target_of(ctx, req)
     if t.site == route.REDIRECT
         return to_https(req)
     if t.site < 0
@@ -48,8 +69,17 @@ pub fn answer(ctx Ctx, req msg.Request, t Target) msg.Reply
         captures: t.chosen.captures,
         root: text_setting(t.chosen.settings, "root", "path", ""),
     )
-    mut r := run_chain(ctx, req, t, v)
-    finish(req, t.chosen.settings, mut r)
+    s := t.chosen.settings
+    mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
+    if _ := r.tunnel
+        return r
+    user := r.user
+    r = mw.error_pages(s, req, v, r)
+    r.user = user
+    if c := config.find(s, "cors")
+        if origin := mw.origin_allowed(c, req)
+            mw.decorate(c, origin, mut r)
+    finish(req, s, mut r)
     r
 
 ## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
@@ -58,11 +88,38 @@ fn to_https(req msg.Request) msg.Reply
         return msg.redirect(301, "https://{req.host}{req.target}")
     msg.redirect(308, "https://{req.host}{req.target}")
 
-## Access rules, host redirects, then the handler.
-fn run_chain(ctx Ctx, req msg.Request, t Target, v route.Vars) msg.Reply
-    s := t.chosen.settings
-    if not allowed(s, req)
+## Access rules, CORS preflights, authentication, rate limits, host
+## redirects, then the handler.
+fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site str) msg.Reply
+    s := ch.settings
+    if not allowed(s, first)
         return msg.error_page(403)
+    if c := config.find(s, "crawlers")
+        if r := ai.screen_crawlers(ctx.ai, c, first)
+            return r
+    if c := config.find(s, "cors")
+        if mw.is_preflight(first)
+            if origin := mw.origin_allowed(c, first)
+                return mw.preflight(c, first, origin)
+    mut req := first
+    match mw.authenticate(ctx.auth, s, first)
+        mw.Outcome.Refuse(r) => return r
+        mw.Outcome.Pass(user) => req.user = user
+    mut v := vars
+    v.req = req
+    mut r := after_auth(ctx, req, s, v, site)
+    r.user = req.user
+    r
+
+## Rate limits, host redirects and the handler, for a request let in.
+fn after_auth(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars, site str) msg.Reply
+    verdict := mw.check_all(ctx.lim, s, req)
+    if not verdict.ok
+        mut r := msg.error_page(429)
+        r.set("retry-after", "{verdict.retry_s}")
+        return r
+    if verdict.delay_ms > 0
+        time.sleep_ms(verdict.delay_ms)
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")
@@ -71,41 +128,107 @@ fn run_chain(ctx Ctx, req msg.Request, t Target, v route.Vars) msg.Reply
             if hit
                 return redirect_to(rd, req, v, from.starts_with("/"))
     handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
-    site := ctx.plan.sites[t.site].name
     # The semantic cache (spec 3.12): a hit costs no backend call and no
-    # tokens, so it comes before the quota.
-    rule := ai.rule_of(s)
-    mut look := ai.Lookup(key: "", shape: "", vec: [], hit: none, usable: false)
-    if ru := rule
-        look = ctx.ai.cache.lookup(ru, req, v, site)
+    # tokens, so it comes before the token quota.
+    if rule := ai.rule_of(s)
+        look := ctx.ai.cache.lookup(rule, req, v, site)
         if hit := look.hit
             return hit
-    # Token quotas (spec 3.12): refused before the backend is asked, counted
-    # from the reply as it streams back.
+        mut r := quota_then(ctx, req, s, v, handler, site)
+        ctx.ai.cache.store(rule, look, mut r)
+        return r
+    if c := config.find(s, "cache")
+        return cached(ctx, req, s, v, c, handler, site)
+    quota_then(ctx, req, s, v, handler, site)
+
+## Token quotas (spec 3.12): a key whose budget is spent is refused before
+## the backend is asked; otherwise the reply's usage is counted as it
+## streams back.
+fn quota_then(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+    site str,
+) msg.Reply
     charges := ai.charges(s, req, site)
     if charges.len() > 0
         if no := ai.refuse(ctx.ai.quotas, charges, time.now_ms())
             return no
-    mut r := handle_with(ctx, req, handler, s, v)
+    mut r := run_handler(ctx, req, s, v, handler)
     ai.count(ctx.ai.quotas, charges, mut r)
-    if ru := rule
-        ctx.ai.cache.store(ru, look, mut r)
     r
 
-fn handle_with(
+## The handler's reply, from the cache when it has it (spec 3.6). Only one
+## request fetches a missing key; the others wait for it (`coalesce`). A
+## stale entry is refreshed by one request while the others are given it,
+## and is given to that one too when the refresh fails with a 5xx.
+fn cached(
     ctx Ctx,
     req msg.Request,
-    handler config.Setting,
     s List[config.Setting],
     v route.Vars,
+    c config.Setting,
+    handler config.Setting,
+    site str,
+) msg.Reply
+    match mw.lookup(ctx.cache, c, req, v)
+        mw.Found.Skip => quota_then(ctx, req, s, v, handler, site)
+        mw.Found.Fresh(_, r) => r
+        mw.Found.Stale(key, old) =>
+            if not mw.begin_fill(ctx.cache, key)
+                return old
+            got := quota_then(ctx, req, s, v, handler, site)
+            out := if got.status >= 500 then old else mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+        mw.Found.Miss(key) =>
+            if not mw.begin_fill(ctx.cache, key)
+                if mw.coalesce(c)
+                    if r := mw.wait_fill(ctx.cache, key, req)
+                        return r
+                return quota_then(ctx, req, s, v, handler, site)
+            got := quota_then(ctx, req, s, v, handler, site)
+            out := mw.store(ctx.cache, c, key, req, got)
+            mw.end_fill(ctx.cache, key)
+            out
+
+fn run_handler(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
 ) msg.Reply
     match handler.name
-        "respond" => respond(handler)
+        "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)
         "files" => files.serve(req, files_options(s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
+        "fastcgi" => fastcgi(ctx, req, s, v, handler)
         _ => msg.error_page(501)
+
+## `fastcgi`: a script runs on the FastCGI server; with `split`, any other
+## file under `root` is served as a static file.
+@allow("expr.match.3")
+fn fastcgi(
+    ctx Ctx,
+    req msg.Request,
+    s List[config.Setting],
+    v route.Vars,
+    handler config.Setting,
+) msg.Reply
+    sc := proxy.script_of(req, handler, s, v)
+    match sc
+        proxy.Script.Static(p) =>
+            mut r := req
+            r.path = p
+            mut o := files_options(s, handler)
+            o.try = []
+            files.serve(r, o, v)
+        _ => proxy.fastcgi(ctx.ups, req, handler, s, v, sc)
 
 ## Whether the client may in: `deny` ranges refuse; once any `allow` is
 ## set, only its ranges get in.
@@ -130,10 +253,10 @@ fn in_ranges(st config.Setting, ip List[u8]) bool
     false
 
 ## `respond STATUS [BODY]`.
-fn respond(st config.Setting) msg.Reply
+fn respond(st config.Setting, v route.Vars) msg.Reply
     code := st.status("status", 200)
     if st.has("body")
-        return msg.text(code, st.text("body", ""))
+        return msg.text(code, route.expand(st.text("body", ""), v))
     if code >= 400
         return msg.error_page(code)
     msg.empty(code)

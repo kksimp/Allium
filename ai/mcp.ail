@@ -90,7 +90,7 @@ pub fn gateway(
     tools := tools_of(h.children)
     mut notes := List[msg.Header]()
     if req.method == "POST" and req.body.len() > 0
-        if no := screen(req, tools, mut notes)
+        if no := screen_calls(req, tools, mut notes)
             return no
     sid := session_of(req)
     mut hh := h
@@ -121,7 +121,7 @@ pub fn gateway(
 
 ## Reads the JSON-RPC messages of a POST into `notes`, and answers in the
 ## gateway's place when they call a tool it rules out.
-fn screen(req msg.Request, tools Tools, mut notes List[msg.Header]) msg.Reply?
+fn screen_calls(req msg.Request, tools Tools, mut notes List[msg.Header]) msg.Reply?
     text := req.body.to_str() else return none
     doc := parse_json(text) else return none
     calls := calls_of(doc)

@@ -29,7 +29,7 @@ pub fn checks_of(plan route.Plan, pool Pool) List[Check]
 
 fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
     for st in n.settings
-        if st.name == "proxy"
+        if st.name == "proxy" or st.name == "mcp"
             g := group_of(pool, st)
             if h := config.find(g.opts, "health")
                 for b in g.backends

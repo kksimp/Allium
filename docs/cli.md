@@ -10,6 +10,7 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium check [FILE]` | Checks the configuration and exits. Prints `ok FILE: 2 sites, 5 routes, 1 upstream`, or every problem in the file. |
 | `allium fmt [FILE...]` | Rewrites configuration files in the standard layout. `--check` changes nothing and prints the files that need it. |
 | `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
+| `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
 
 `FILE` is the configuration file, `allium.conf` in the current directory by

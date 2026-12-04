@@ -3,6 +3,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `admin` | `admin ADDRESS\|off` | the global block | Where the admin API and dashboard listen, or off. |
+| `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
 | `storage` | `storage PATH` | the global block | The directory for certificates, ACME state and config history. |
@@ -156,6 +157,7 @@
 | `block` | `block NAMES...` | a crawlers block | These crawlers get 403. |
 | `pay` | `pay NAMES...` | a crawlers block | These crawlers get 402 Payment Required. |
 | `price` | `price VALUE` | a crawlers block | The price stated in 402 answers. |
+| `ranges` | `ranges PATH` | a crawlers block | A file of crawler address ranges (a name, then its CIDR ranges, per line); a client naming a listed crawler from elsewhere gets 403. |
 | `robots` | `robots on\|off` | a crawlers block | Serve a generated robots.txt that states these rules. |
 | `llms_txt` | `llms_txt PATH` | a crawlers block | Serve this file as /llms.txt. |
 

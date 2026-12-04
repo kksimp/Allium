@@ -23,13 +23,22 @@ mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
 "$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
+"$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 
 base=$((20000 + RANDOM % 20000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5))
 mkdir -p "$work/www/sub" "$work/logs"
 echo '<h1>home</h1>' > "$work/www/index.html"
 echo sub > "$work/www/sub/index.html"
 echo secret > "$work/www/.env"
+echo 'custom not found' > "$work/www/404.html"
+echo "alice:$(echo 'open sesame' | .build/allium hash-password --rounds 1000)" > "$work/users"
+printf 'ci:key-one\nops:sha256:%s\n' "$(printf 'key-two' | openssl dgst -sha256 | sed 's/.*= //')" > "$work/keys"
+printf 'jwt-secret' > "$work/jwt.key"
+mkdir -p "$work/php/blog"
+for f in index info redirect missing big blog/index; do echo '<?php' > "$work/php/$f.php"; done
+echo 'body { }' > "$work/php/style.css"
+echo secret > "$work/php/.env"
 head -c 200000 /dev/zero | tr '\0' 'a' > "$work/www/big.txt"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj /CN=localhost \
@@ -37,18 +46,50 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 
 cat > "$work/allium.conf" <<CONF
 global
+    bind 127.0.0.1
     log $work/logs/access.log format json
     grace 1s
+
+chain hardened
+    header X-Frame-Options DENY
+    use tiny_limit
+
+chain tiny_limit
+    limit 1/min per ip burst 1 nodelay
 
 :$http
     root $work/www
     files
     http2 on
+    rewrite /legacy/* -> /sub/{1}
+    crawlers allow
+        block GPTBot
+        pay CCBot
+        price "USD 0.01"
+        robots on
     compress gzip, br, zstd
     header X-Test yes
     /api/*
         proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
             health /healthz every 1s
+    /llm/*
+        tokens 100/min per key
+        proxy -> 127.0.0.1:$b1
+            generation_timeout 5m
+    /sse/*
+        tokens 30/min per key
+        proxy -> 127.0.0.1:$b1
+    /queue/*
+        proxy -> 127.0.0.1:$b1, 127.0.0.1:$b2
+            balance queue-depth
+            load_header X-Load
+    /mcp
+        mcp -> 127.0.0.1:$b1
+            deny_tools delete
+    /cached/*
+        cache
+            ttl 1m
+        proxy -> 127.0.0.1:$b1
     /one/*
         proxy -> 127.0.0.1:$b1
             strip_prefix /one
@@ -57,6 +98,31 @@ global
         redirect -> /new 302
     /teapot
         respond 418 "short and stout"
+    /chained
+        use hardened
+        respond 200 "chained"
+    /limited
+        limit 2/min per ip burst 1 nodelay
+        respond 200 "ok"
+    /cors/*
+        cors https://app.test
+            methods GET, POST
+            max_age 10m
+        respond 200 "data"
+    /pages/*
+        errors 404 -> /404.html
+    /basic
+        auth basic $work/users realm Test
+        respond 200 "hi {remote_user}"
+    /keys
+        auth keys $work/keys
+        respond 200 "hi {remote_user}"
+    /jwt
+        auth jwt $work/jwt.key issuer allium-test
+        respond 200 "hi {remote_user}"
+    /fwd
+        auth forward http://127.0.0.1:$b1/auth
+        respond 200 "hi {remote_user}"
     /private/*
         deny all
     /ws
@@ -64,6 +130,13 @@ global
     /nows
         proxy -> 127.0.0.1:$b1
             websocket off
+
+:$php
+    root $work/php
+    try {path} {path}/ /index.php
+    fastcgi -> 127.0.0.1:$fc
+        split .php
+        param APP_ENV test
 
 localhost:$https, other.test:$https
     tls $work/cert.pem $work/key.pem
@@ -78,6 +151,7 @@ CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
 "$work/backend" two "127.0.0.1:$b2" & pids+=($!)
+"$work/fcgi" "127.0.0.1:$fc" & pids+=($!)
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & pids+=($!)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
@@ -100,6 +174,82 @@ expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' 
 expect "deny" "$(code "$H/private/x")" "403"
 expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
 expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+
+# Middleware: rate limits, CORS and error pages.
+codes="$(for i in 1 2 3; do code "$H/limited"; echo; done | tr '\n' ' ')"
+expect "limit" "$codes" "200 200 429 "
+expect "limit retry-after" "$(curl_ -I "$H/limited" | tr -d '\r' | grep -i '^retry-after:' | cut -d' ' -f2)" "30"
+pre="$(curl_ -X OPTIONS -o /dev/null -w '%{http_code}' -D "$work/cors.h" -H 'Origin: https://app.test' -H 'Access-Control-Request-Method: POST' "$H/cors/x")"
+expect "cors preflight" "$pre $(tr -d '\r' < "$work/cors.h" | grep -i '^access-control-allow-methods:' | cut -d' ' -f2-)" "204 GET, POST"
+expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr -d '\r' | grep -i '^access-control-allow-origin:' | cut -d' ' -f2)" "https://app.test"
+expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
+expect "error page" "$(curl_ -w ' %{http_code}' "$H/pages/missing")" "custom not found
+ 404"
+
+# LLM traffic: token limits from reported usage, event streams, queue depth.
+llm() { code -H "X-API-Key: $1" "$H/llm/v1/chat"; }
+expect "tokens" "$(llm a) $(llm a) $(llm a) $(llm b)" "200 200 429 200"
+expect "sse passes" "$(curl_ -H 'X-API-Key: s' "$H/sse/v1" | grep -c '^data:')" "3"
+expect "sse tokens" "$(code -H 'X-API-Key: s' "$H/sse/v1") $(code -H 'X-API-Key: s' "$H/sse/v1")" "200 429"
+# Equal backends share by chance until one reports; after that, "one"
+# (which reports a load of 9) gets nothing while "two" reports 0.
+names="$(for i in 1 2 3 4; do curl_ "$H/queue/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | tail -3 | tr '\n' ' ')"
+expect "queue depth" "$names" "two two two "
+
+# The MCP gateway: a denied tool is refused here and hidden from lists.
+rpc() { curl_ -H 'Content-Type: application/json' -d "$1" "$H/mcp"; }
+expect "mcp allowed call" "$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}')" '{"jsonrpc":"2.0","id":1,"result":{"called":"search"}}'
+expect "mcp denied call" "$(rpc '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete"}}' | grep -c 'not allowed')" "1"
+listed="$(rpc '{"jsonrpc":"2.0","id":3,"method":"tools/list"}')"
+expect "mcp list filtered" "$(echo "$listed" | grep -c '"search"') $(echo "$listed" | grep -c '"delete"')" "1 0"
+
+# The response cache.
+first="$(curl_ -D "$work/c1.h" "$H/cached/a")"
+second="$(curl_ -D "$work/c2.h" "$H/cached/a")"
+status() { tr -d '\r' < "$1" | grep -i '^cache-status:' | cut -d' ' -f2-; }
+expect "cache miss" "$(status "$work/c1.h")" "allium; fwd=miss; stored"
+expect "cache hit" "$(status "$work/c2.h")" "allium; hit"
+expect "cache same body" "$([ "$first" = "$second" ] && [ -n "$first" ] && echo same)" "same"
+expect "cache key by uri" "$(curl_ -D - -o /dev/null "$H/cached/b" | tr -d '\r' | grep -i '^cache-status:' | cut -d' ' -f2-)" "allium; fwd=miss; stored"
+
+# AI crawlers.
+expect "crawler block" "$(code -A 'Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)' "$H/")" "403"
+expect "crawler pay" "$(code -A 'CCBot/2.0 (https://commoncrawl.org/faq/)' "$H/")" "402"
+expect "crawler allowed" "$(code -A 'Mozilla/5.0 (compatible; ClaudeBot/1.0)' "$H/")" "200"
+expect "robots.txt" "$(curl_ "$H/robots.txt" | grep -A1 '^User-agent: GPTBot' | tail -1)" "Disallow: /"
+
+# Chains, one using another.
+expect "chain header" "$(curl_ -I "$H/chained" | tr -d '\r' | grep -i '^x-frame-options:' | cut -d' ' -f2)" "DENY"
+expect "chain limit" "$(code "$H/chained") $(code "$H/chained")" "200 429"
+
+# Rewrites.
+expect "rewrite" "$(curl_ "$H/legacy/")" "sub"
+
+# Authentication.
+expect "basic none" "$(code "$H/basic")" "401"
+expect "basic challenge" "$(curl_ -I "$H/basic" | tr -d '\r' | grep -i '^www-authenticate:' | cut -d' ' -f2-)" 'Basic realm="Test", charset="UTF-8"'
+expect "basic wrong" "$(code -u 'alice:nope' "$H/basic")" "401"
+expect "basic right" "$(curl_ -u 'alice:open sesame' "$H/basic")" "hi alice"
+expect "keys header" "$(curl_ -H 'X-API-Key: key-one' "$H/keys")" "hi ci"
+expect "keys hashed bearer" "$(curl_ -H 'Authorization: Bearer key-two' "$H/keys")" "hi ops"
+expect "keys wrong" "$(code -H 'X-API-Key: key-three' "$H/keys")" "401"
+if command -v python3 >/dev/null; then
+    tok="$(python3 - "$work/jwt.key" <<'PY'
+import base64, hashlib, hmac, json, sys, time
+e = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+key = open(sys.argv[1], "rb").read()
+def tok(claims):
+    body = e(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + b"." + e(json.dumps(claims).encode())
+    return (body + b"." + e(hmac.new(key, body, hashlib.sha256).digest())).decode()
+now = int(time.time())
+print(tok({"sub": "bob", "iss": "allium-test", "exp": now + 600}), tok({"sub": "bob", "iss": "other", "exp": now + 600}))
+PY
+)"
+    expect "jwt right" "$(curl_ -H "Authorization: Bearer ${tok% *}" "$H/jwt")" "hi bob"
+    expect "jwt issuer" "$(code -H "Authorization: Bearer ${tok#* }" "$H/jwt")" "401"
+fi
+expect "forward in" "$(curl_ -H 'Authorization: Bearer letmein' "$H/fwd")" "hi alice"
+expect "forward out" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/fwd")" "302 $H/login"
 
 # Compression, each algorithm round-tripped by curl.
 for enc in gzip br zstd; do
@@ -180,6 +330,23 @@ PY
 )"
     expect "websocket over tls" "$got" "HTTP/1.1 101 Switching Protocols | one: t0 | one: t1"
 fi
+
+# FastCGI: scripts, PATH_INFO, a front controller, static files.
+P="http://127.0.0.1:$php"
+fcv() { curl_ "$@" | grep -E "^$FCV=" | cut -d= -f2-; }
+expect "fastcgi index" "$(FCV=SCRIPT_NAME fcv "$P/")" "/index.php"
+expect "fastcgi path info" "$(curl_ "$P/info.php/extra?x=1" | grep -E '^(SCRIPT_NAME|PATH_INFO|QUERY_STRING)=' | tr '\n' ' ')" "SCRIPT_NAME=/info.php PATH_INFO=/extra QUERY_STRING=x=1 "
+expect "fastcgi front controller" "$(curl_ "$P/pretty/url" | grep -E '^(SCRIPT_NAME|REQUEST_URI)=' | tr '\n' ' ')" "SCRIPT_NAME=/index.php REQUEST_URI=/pretty/url "
+expect "fastcgi directory index" "$(FCV=SCRIPT_NAME fcv "$P/blog/")" "/blog/index.php"
+expect "fastcgi post" "$(curl_ -d hello "$P/info.php" | grep -E '^(REQUEST_METHOD|BODY)=' | tr '\n' ' ')" "REQUEST_METHOD=POST BODY=hello "
+expect "fastcgi script file" "$(FCV=SCRIPT_FILENAME fcv "$P/info.php")" "$work/php/info.php"
+expect "fastcgi param" "$(FCV=APP_ENV fcv "$P/")" "test"
+expect "fastcgi httpoxy" "$(FCV=HTTP_PROXY fcv -H 'Proxy: http://evil.test' "$P/")" ""
+expect "fastcgi static" "$(curl_ "$P/style.css")" "body { }"
+expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
+expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
+expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
+expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 
 # Access log.
 expect "access log" "$(grep -c '"uri":"/teapot"' "$work/logs/access.log" 2>/dev/null)" "1"
