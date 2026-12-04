@@ -1,0 +1,160 @@
+## HTTP/3 requests and replies as fields (RFC 9114 4): a request's field
+## section checked and turned into a `msg.Request`, and a reply's head
+## into a HEADERS frame. The checks are RFC 9114 4.2 and 4.3: lower-case
+## names, pseudo-header fields first and each once, the ones a request
+## needs, and none of HTTP/1.1's connection-specific fields.
+use http1
+use msg
+use std.net.http2
+
+## A request that breaks those rules (RFC 9114 8.1).
+pub H3_MESSAGE_ERROR := 270
+
+fn malformed(reason str) H3Error
+    H3Error(code: H3_MESSAGE_ERROR, reason: reason)
+
+## The request a client's field section describes, with no body yet.
+pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
+    mut method := ""
+    mut scheme := ""
+    mut target := ""
+    mut authority := ""
+    mut protocol := ""
+    mut regular := false
+    mut seen := Set[str]()
+    mut headers := List[msg.Header]()
+    for f in fields
+        if f.name != f.name.to_lower() or f.name == ""
+            return malformed("field name {f.name} is not lower case")
+        if f.name.starts_with(":")
+            if regular
+                return malformed("pseudo-header {f.name} after a regular field")
+            if not seen.add(f.name)
+                return malformed("pseudo-header {f.name} twice")
+            if f.name == ":method"
+                method = f.value
+            elif f.name == ":scheme"
+                scheme = f.value
+            elif f.name == ":path"
+                target = f.value
+            elif f.name == ":authority"
+                authority = f.value
+            elif f.name == ":protocol"
+                protocol = f.value
+            else
+                return malformed("unknown pseudo-header {f.name}")
+            continue
+        regular = true
+        if [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ].contains(f.name)
+            return malformed("connection-specific field {f.name}")
+        if f.name == "te" and f.value.to_lower() != "trailers"
+            return malformed("te other than trailers")
+        headers.push(msg.Header(name: f.name, value: f.value))
+    if method == ""
+        return malformed("no :method")
+    if method == "CONNECT" and protocol == ""
+        if scheme != "" or target != "" or authority == ""
+            return malformed("a CONNECT needs :authority and no :scheme or :path")
+        target = authority
+    elif scheme == "" or target == ""
+        return malformed("no :scheme or :path")
+    if authority != ""
+        hosts := headers.filter(|h| h.name == "host")
+        if hosts.any(|h| h.value != authority)
+            return malformed("host differs from :authority")
+        if hosts.len() == 0
+            headers.push(msg.Header(name: "host", value: authority))
+    q := target.find("?")
+    raw_path := if q == none then target else target.slice(0, q else 0)
+    mut path := "/"
+    if method != "CONNECT" or protocol != ""
+        path = http1.normalize(raw_path) else return malformed("a bad :path")
+    named := if authority
+        != "" then authority else (headers.find(|h| h.name == "host") else msg.Header(name: "", value: "")).value
+    host := http1.host_name(named) else return malformed("a bad host")
+    msg.Request(
+        method: method,
+        target: target,
+        path: path,
+        query: if q == none then "" else target.slice((q else 0) + 1, target.len()),
+        version: "HTTP/3",
+        headers: headers,
+        host: host,
+        tls: true,
+    )
+
+## The HEADERS frame of a reply with `status` and `headers` (hop-by-hop
+## fields left out, names lower case).
+pub fn reply_head(status int, headers List[msg.Header]) bytes
+    mut fields := [http2.Field(name: ":status", value: "{status}")]
+    for h in headers
+        n := h.name.to_lower()
+        if [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ].contains(n)
+            continue
+        fields.push(http2.Field(name: n, value: h.value))
+    frame_bytes(H3Frame.Headers(encode(fields)))
+
+@test fn h3_requests()
+    got := request_of([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "https"),
+        http2.Field(name: ":authority", value: "example.com:443"),
+        http2.Field(name: ":path", value: "/a/../b?x=1"),
+        http2.Field(name: "accept", value: "*/*"),
+    ]) else err
+        unreachable("{err}")
+    assert_eq((got.method, got.path, got.query, got.host), ("GET", "/b", "x=1", "example.com"))
+    assert_eq(got.header("host") else "", "example.com:443")
+
+@test fn h3_malformed_requests()
+    base := [
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "https"),
+        http2.Field(name: ":path", value: "/"),
+        http2.Field(name: ":authority", value: "a.test"),
+    ]
+    for extra in [
+        [http2.Field(name: "Accept", value: "x")],
+        [http2.Field(name: "connection", value: "close")],
+        [http2.Field(name: "te", value: "gzip")],
+        [http2.Field(name: "x", value: "1"), http2.Field(name: ":path", value: "/2")],
+        [http2.Field(name: "host", value: "b.test")],
+    ]
+        got := request_of(base.concat(extra)) else continue
+        unreachable("accepted a malformed request for {got.path}")
+    got := request_of([http2.Field(name: ":method", value: "GET")]) else err
+        assert_eq(err.code, H3_MESSAGE_ERROR)
+        return
+    unreachable("accepted a request with no :path ({got.path})")
+
+@test fn h3_reply_head()
+    b := reply_head(200, [
+        msg.Header(name: "Content-Type", value: "text/plain"),
+        msg.Header(name: "connection", value: "close"),
+    ])
+    got := next_frame(b) else err
+        unreachable("{err}")
+    pair := got else unreachable("incomplete")
+    match pair.0
+        H3Frame.Headers(s) =>
+            fields := decode(s) else err
+                unreachable("{err}")
+            assert_eq(fields.len(), 2)
+            assert_eq((fields[1].name, fields[1].value), ("content-type", "text/plain"))
+        H3Frame.Data(_) | H3Frame.CancelPush(_) | H3Frame.Settings(_) | H3Frame.PushPromise(
+            _,
+            _,
+        ) | H3Frame.Goaway(_) | H3Frame.MaxPushId(_) | H3Frame.Unknown(_) =>
+            unreachable("not HEADERS")
