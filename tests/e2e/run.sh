@@ -26,7 +26,9 @@ mkdir -p .build
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 "$ail" build tests/e2e/grpc.ail -o "$work/grpc" || { echo "e2e: the gRPC server does not build"; exit 1; }
 
-base=$((20000 + RANDOM % 20000))
+# Below the kernel's ephemeral ports (32768 and up on Linux), so an outgoing
+# connection never holds a port the test is about to listen on.
+base=$((20000 + RANDOM % 12000))
 http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
@@ -684,6 +686,17 @@ expect "admin bad config" "$(printf 'example.com\n    nonsense 1\n' | code -X PO
 expect "admin history" "$(curl_ "$A/history" | grep -o '"source":"[a-z]*"' | paste -sd, -)" '"source":"start","source":"api"'
 expect "admin rollback" "$(curl_ -X POST "$A/rollback/1" | grep -o '"id":3')" '"id":3'
 expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
+# The configuration as JSON: the whole model, sent back as a dry run, is
+# written out and read again without a problem.
+curl_ "$A/config" > "$work/model.json"
+expect "admin json config" "$(curl_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
+# One block at a time: a site added, read back, changed and removed.
+expect "admin put site" "$(printf 'http://patched.test:%s\n    respond 200 "patched"\n' "$http" | curl_ -X PUT --data-binary @- "$A/config/sites/patched.test" | grep -o '"applied":true')" '"applied":true'
+expect "admin put served" "$(curl_ -H 'Host: patched.test' "$H/")" "patched"
+expect "admin get block" "$(curl_ "$A/config/sites/patched.test" | grep -o '"respond"')" '"respond"'
+expect "admin put wrong key" "$(printf 'http://other.test:%s\n    respond 200\n' "$http" | code -X PUT --data-binary @- "$A/config/sites/patched.test")" "400"
+expect "admin delete site" "$(code -X DELETE "$A/config/sites/patched.test") $(code -X DELETE "$A/config/sites/patched.test")" "200 404"
+expect "admin deleted" "$(curl_ -H 'Host: patched.test' "$H/" | grep -c patched)" "0"
 expect "admin purge" "$(curl_ -X POST -d '{"prefix":""}' "$A/cache/purge" | grep -c '"purged"')" "1"
 expect "admin dashboard" "$(curl_ "$A/" | grep -c '<title>Allium</title>') $(curl_ -D - -o /dev/null "$A/" | grep -ic '^x-frame-options: DENY')" "1 1"
 expect "admin metrics" "$(curl_ "$A/metrics" | grep -c '^allium_build_info{')" "1"
