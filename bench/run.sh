@@ -230,7 +230,9 @@ start_tool() {
             # No gateway: the load goes straight to the mock model (row_url), for the baseline.
             drun server "$SERVER_CPUS" ubuntu:24.04 sleep infinity ;;
         litellm:llm)
-            drun server "$SERVER_CPUS" -v "$here/tools/litellm/llm.yaml:/bench.yaml:ro" --entrypoint litellm "$LITELLM_IMAGE" \
+            # LiteLLM will not start without a master key; the row's requests send it.
+            drun server "$SERVER_CPUS" -v "$here/tools/litellm/llm.yaml:/bench.yaml:ro" -e LITELLM_MASTER_KEY=sk-bench-0 \
+                --entrypoint litellm "$LITELLM_IMAGE" \
                 --config /bench.yaml --host 127.0.0.1 --port 8080 --num_workers "$threads" ;;
         litellm:tokens)
             # LiteLLM keeps per-key limits in PostgreSQL; litellm_keys adds the 10,000 keys once it answers.
@@ -325,15 +327,15 @@ tool_url() {
 AI_CHAT='{"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}'
 AI_STREAM='{"model":"mock","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}'
 AI_INIT='{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}'
-ai_post() { # URL BODY: the status code; the body goes to $work/body.tmp and the head to $work/headers.tmp
+ai_post() { # URL BODY [KEY]: the status code; the body goes to $work/body.tmp and the head to $work/headers.tmp
     curl -s -m 10 -o "$work/body.tmp" -D "$work/headers.tmp" -w '%{http_code}' -X POST "$1" -H 'Content-Type: application/json' \
-        -H 'Accept: application/json, text/event-stream' -H 'Authorization: Bearer sk-bench-0' -d "$2" 2>/dev/null || true
+        -H 'Accept: application/json, text/event-stream' -H "Authorization: Bearer ${3:-sk-bench-0}" -d "$2" 2>/dev/null || true
 }
-ai_ready() { # ROW URL
+ai_ready() { # ROW URL [KEY]
     local body="$AI_CHAT" i code=""
     [ "$1" = 18 ] && body="$AI_INIT"
     for i in $(seq 1 120); do
-        code="$(ai_post "$2" "$body")"
+        code="$(ai_post "$2" "$body" "${3:-}")"
         [ "$code" = 200 ] && return 0
         sleep 0.5
     done
@@ -351,7 +353,12 @@ ai_check() { # ROW URL
 }
 
 tool_ready() { # ROW KIND URL TOOL
-    case "$2" in llm | tokens | mcp) ai_ready "$1" "$3" ;; *) wait_ready "$3" "$4" ;; esac
+    case "$4:$2" in
+        # Its row keys are added once it answers, so until then only the master key gets in.
+        litellm:tokens) ai_ready "$1" "$3" sk-bench-master ;;
+        *:llm | *:tokens | *:mcp) ai_ready "$1" "$3" ;;
+        *) wait_ready "$3" "$4" ;;
+    esac
 }
 tool_check() { # ROW KIND URL
     case "$2" in llm | tokens | mcp) ai_check "$1" "$3" ;; *) check_response "$1" "$3" ;; esac
@@ -456,6 +463,7 @@ for row in $rows; do
         load "$row" "$warmup" /dev/null "$turl"
         for i in $(seq 1 "$runs"); do load "$row" "$duration" "$dir/run$i.txt" "$turl"; done
         echo "ok" > "$dir/status.txt"
+        docker logs "$PREFIX-server" > "$dir/log.txt" 2>&1 || true
         docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect --format '{{.Config.Image}}' "$PREFIX-server")" > "$dir/image.txt" 2>/dev/null || true
         echo "   $tool: done" >&2
         stop_server

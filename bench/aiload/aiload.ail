@@ -102,7 +102,9 @@ fn main() !
         else
             g.add(spawn mcp_calls(t, end, total))
     g.wait_all()?
-    took := (time.mono_ns() - start).to_float() / 1000000000.0
+    # Per second of the run as asked for, as wrk counts; calls still in
+    # flight at the end may finish late.
+    took := secs.to_float()
     all := total.get()
     if a[0] == "stream"
         print("streams: {all.firsts.len()}")
@@ -141,9 +143,12 @@ fn pct(xs List[int], p int) float
 fn now_us() int
     time.mono_ns() / 1000
 
-fn dial(t Target) Wire?
+## A connection whose reads give up 10 seconds after the run ends, so a
+## server that stops answering ends the run instead of holding it.
+fn dial(t Target, end int) Wire?
     c := net.connect_within(t.host, t.port, 5000) else return none
-    c.set_timeout(60000)
+    left := (end - time.mono_ns()) / 1000000
+    c.set_timeout(if left > 0 then left + 10000 else 10000)
     Wire(conn: c, buf: b"", at: now_us())
 
 ## Reads once more; false when the peer closed or the read failed.
@@ -260,21 +265,21 @@ fn streams(t Target, tokens int, end int, total Mutex[Tally])
     mut errors := 0
     body := "\{\"model\":\"mock\",\"stream\":true,\"max_tokens\":{tokens},\"messages\":[\{\"role\":\"user\",\"content\":\"Write a short poem about load balancers.\"}]}"
     req := post(t, body, "accept: text/event-stream\r\nauthorization: Bearer sk-bench-0\r\n")
-    mut w := dial(t)
+    mut w := dial(t, end)
     while time.mono_ns() < end
         mut wire := w else
             errors += 1
             time.sleep_ms(100)
-            w = dial(t)
+            w = dial(t, end)
             continue
         sent := now_us()
         wire.conn.write(req) else
             errors += 1
-            w = dial(t)
+            w = dial(t, end)
             continue
         h := wire.head() else
             errors += 1
-            w = dial(t)
+            w = dial(t, end)
             continue
         # Events end with a blank line; they are timed as their bytes arrive.
         mut got := sink(false)
@@ -282,7 +287,7 @@ fn streams(t Target, tokens int, end int, total Mutex[Tally])
         times := got.times
         if not ok or h.status != 200 or times.is_empty()
             errors += 1
-            w = dial(t)
+            w = dial(t, end)
             continue
         firsts.push(times[0] - sent)
         for i in 1..times.len()
@@ -303,7 +308,7 @@ fn mcp_calls(t Target, end int, total Mutex[Tally])
     mut id := 0
     while time.mono_ns() < end
         if w.is_empty()
-            fresh := dial(t) else
+            fresh := dial(t, end) else
                 errors += 1
                 time.sleep_ms(100)
                 continue

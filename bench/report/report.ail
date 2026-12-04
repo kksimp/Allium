@@ -61,7 +61,7 @@ fn render_row(dir str, n int) str ! fs.IoError
         for i in 1..100
             r := fs.read_text(path.join(tdir, "run{i}.txt")) else break
             runs.push(parse_run(r, n == 2))
-        entries.push(Entry(tool: tool, status: status.trim(), runs: runs))
+        entries.push(entry_of(tool, status.trim(), runs))
     if n == 16
         return render_streams(title, entries)
     mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---|\n"
@@ -86,6 +86,14 @@ fn render_row(dir str, n int) str ! fs.IoError
     if best != ""
         out = "{out}\nLeads the row: **{best}** ({best_rate:,.0} {unit}).\n"
     out
+
+## A tool whose every run has nothing succeeded failed, whatever the load
+## generator's exit said: its runs are left out, so it has no numbers and
+## can't lead.
+fn entry_of(tool str, status str, runs List[Run]) Entry
+    if status == "ok" and not runs.is_empty() and runs.fold(true, |acc, r| acc and r.rate <= 0.0)
+        return Entry(tool: tool, status: "failed: no request succeeded in any run", runs: [])
+    Entry(tool: tool, status: status, runs: runs)
 
 ## Row 16: what each gateway adds to a token stream, against `direct` (the
 ## mock model with no gateway). Lower is better.
@@ -304,3 +312,9 @@ fn median(xs List[float]) float
     ])
     assert(t.contains("| b | 1.50 | 0.50 | 20.20 | 0.20 |"))
     assert(t.contains("Leads the row: **b**"))
+
+@test fn nothing_succeeded_is_a_failure()
+    e := entry_of("x", "ok", [Run(rate: 0.0, p99_ms: -1.0, errors: 124)])
+    assert_eq(e.status, "failed: no request succeeded in any run")
+    assert(e.runs.is_empty())
+    assert_eq(entry_of("y", "ok", [Run(rate: 5.0, p99_ms: 1.0, errors: 0)]).status, "ok")

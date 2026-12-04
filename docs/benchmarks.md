@@ -113,6 +113,12 @@ Notes on method:
 - **Row 18** opens one MCP session per connection and calls a tool in a loop.
   The spec compares the fastest open-source MCP gateway at M10; agentgateway
   is the candidate today, and others can join the row.
+- **Allium and concurrency.** Until AIL tasks can wait on the network
+  without holding a thread ([kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224);
+  see [serving.md](serving.md#concurrency)), Allium serves only as many
+  connections at once as AIL's thread pool holds. Rows 16 and 18, at 1,000
+  and 256 connections, stall for Allium, and the report lists it as failed;
+  row 17's wide spread for Allium has the same cause.
 - **Unconfirmed setups.** The Envoy AI Gateway, Kong and agentgateway
   configurations follow those projects' documentation but have not yet run
   on a benchmark host; the first run may need small corrections, which the

@@ -1,4 +1,5 @@
-# Row 16: LiteLLM in front of the mock model, as an OpenAI-compatible provider. No keys, no database.
+# Row 16: LiteLLM in front of the mock model, as an OpenAI-compatible provider. One master key (it refuses to
+# start without one), no database.
 model_list:
   - model_name: mock
     litellm_params:
@@ -8,4 +9,5 @@ model_list:
 litellm_settings:
   drop_params: true
 general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
   disable_spend_logs: true
