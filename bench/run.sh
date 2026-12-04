@@ -251,11 +251,41 @@ check_response() {
 }
 
 # Runs the row's load for SECONDS, writing the tool's output to FILE.
+cpu_list() { # a taskset list such as 0-1,4 -> 0 1 4
+    local part
+    for part in ${1//,/ }; do
+        if [[ "$part" == *-* ]]; then seq "${part%-*}" "${part#*-}"; else echo "$part"; fi
+    done | tr '\n' ' '
+}
+
+# How busy the cores in LIST were between two /proc/stat snapshots: "MEAN% MAX%" (busy = not idle, not iowait).
+cpu_busy() {
+    awk -v want=" $(cpu_list "$3") " '
+        FNR == 1 { f++ }
+        /^cpu[0-9]/ { c = substr($1, 4); if (index(want, " " c " ") == 0) next
+            t = 0; for (i = 2; i <= NF; i++) t += $i; idle = $5 + $6
+            if (f == 1) { t0[c] = t; i0[c] = idle } else { dt = t - t0[c]; b = dt > 0 ? 100 * (dt - (idle - i0[c])) / dt : 0
+                sum += b; n++; if (b > max) max = b } }
+        END { if (n) printf "%.0f%% %.0f%%\n", sum / n, max }' "$1" "$2"
+}
+
 load() {
     local row="$1" secs="$2" file="$3" url cpus n
     url="$(row_url "$row")"
     case "$(row_kind "$row")" in proxy | balance | cache) cpus="$LOAD_CPUS_PROXY" ;; *) cpus="$LOAD_CPUS_DIRECT" ;; esac
     n="$(cpu_count "$cpus")"
+    grep '^cpu[0-9]' /proc/stat > "$work/stat.0"
+    run_load "$row" "$secs" "$file" "$url" "$cpus" "$n"
+    grep '^cpu[0-9]' /proc/stat > "$work/stat.1"
+    if [ "$file" != /dev/null ]; then
+        # The core use the report checks: a load generator near its limit makes the run invalid (v1 spec 7.3).
+        echo "server_cpu_busy: $(cpu_busy "$work/stat.0" "$work/stat.1" "$SERVER_CPUS")" >> "$file"
+        echo "load_cpu_busy: $(cpu_busy "$work/stat.0" "$work/stat.1" "$cpus")" >> "$file"
+    fi
+}
+
+run_load() {
+    local row="$1" secs="$2" file="$3" url="$4" cpus="$5" n="$6"
     case "$row" in
         2) taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
         4) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Connection: close' "$url" > "$file" 2>&1 ;;

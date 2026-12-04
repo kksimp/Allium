@@ -1,0 +1,6 @@
+HTTP/2 200 
+content-length: 1024
+content-type: text/plain
+date: Fri, 04 Dec 2026 08:24:56 GMT
+server: envoy
+
