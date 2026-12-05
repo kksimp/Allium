@@ -276,10 +276,8 @@ side closes, or nothing moves either way for `read_timeout` (one hour by
 default for a tunnel). `websocket off` in a proxy block drops the upgrade
 headers, so the backend sees a plain request.
 
-Over plain HTTP each direction of a tunnel has a task of its own. When either
-side uses TLS, one task takes turns reading both sides, waiting from 1 to
-50 ms while nothing moves, which can add up to 50 ms to the first message
-after a quiet spell. A tunnel is logged once it closes, with every byte sent
+One task carries both directions of a tunnel, plain or TLS, and passes
+bytes on as soon as they arrive. A tunnel is logged once it closes, with every byte sent
 to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
 
 ## LLM backends and the MCP gateway
@@ -312,9 +310,8 @@ mail server or another proxy, sees the client's address without trusting a
 header. `proxy_protocol v2` sends the binary version 2 header instead
 (TCP over IPv4 or IPv6), which most load balancers and mail servers also
 read. Such a connection carries that one client's requests, so it is
-never put back in the pool. Allium's own address is the `bind` address and
-the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
-local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
+never put back in the pool. Allium's own address in the header is the one
+the client reached, even when Allium listens on every address.
 Stream blocks can also read it from their clients (below).
 
 ## Stream blocks (TCP and UDP)

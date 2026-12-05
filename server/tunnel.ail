@@ -3,15 +3,8 @@
 ## unchanged, until either side closes or the tunnel is idle too long.
 use msg
 
-## How long one read waits before the tunnel checks whether it should end.
-## A tunnel stops at most this long after its other direction ended.
-CHECK_MS := 2000
-
 ## Writes may wait this long for a slow reader before the tunnel gives up.
 WRITE_MS := 60000
-
-## The longest wait between reads of a polled tunnel when nothing moves.
-POLL_MAX_MS := 50
 
 ## Runs the tunnel of `t` for `client`, whose reader had `early` buffered
 ## past the request head. Returns the bytes sent to the client. Closes the
@@ -28,87 +21,13 @@ pub fn run_tunnel(client net.Conn, early bytes, t msg.Tunnel) int
             ok = false
         sent += t.early.len()
     if ok
-        if client.tls_version() == "" and backend.tls_version() == ""
-            sent += threaded(client, backend, t.idle_ms)
-        else
-            sent += polled(client, backend, t.idle_ms)
+        # net.relay (std.net.111) copies both ways from this task, plain or
+        # TLS, and ends on a close or after `idle_ms` with nothing moving.
+        client.set_timeout(WRITE_MS)
+        backend.set_timeout(WRITE_MS)
+        moved := net.relay(client, backend, t.idle_ms) else (0, 0)
+        sent += moved.1
     backend.close()
     done := t.done
     done()
     sent
-
-## Plain TCP on both sides: one task per direction. A connection may be
-## read by one task while another writes to it.
-fn threaded(client net.Conn, backend net.Conn, idle_ms int) int
-    stop := Atomic(false)
-    last := Atomic(now_ms())
-    up := Atomic(0)
-    client.set_timeout(CHECK_MS)
-    backend.set_timeout(CHECK_MS)
-    g := TaskGroup()
-    g.add(spawn pump(client, backend, stop, last, idle_ms, up))
-    down := Atomic(0)
-    pump(backend, client, stop, last, idle_ms, down)
-    g.wait_all() else return down.load()
-    down.load()
-
-## Copies `from` to `to` until either ends, `stop` is set, or nothing has
-## moved either way for `idle_ms`. Counts the bytes in `count`.
-fn pump(
-    from net.Conn,
-    to net.Conn,
-    stop Atomic[bool],
-    last Atomic[int],
-    idle_ms int,
-    count Atomic[int],
-)
-    while not stop.load()
-        got := from.read_bytes(65536) else err
-            if err.kind == net.NetKind.TimedOut and now_ms() - last.load() < idle_ms
-                continue
-            break
-        if got.len() == 0
-            break
-        to.write_bytes(got) else break
-        last.store(now_ms())
-        count.add(got.len())
-    stop.store(true)
-
-## TLS on either side: a TLS connection is read and written by one task
-## only, so a single task takes turns reading each side with a short wait
-## that grows while nothing moves.
-fn polled(client net.Conn, backend net.Conn, idle_ms int) int
-    mut sent := 0
-    mut wait := 1
-    mut last := now_ms()
-    while true
-        moved := step(client, backend, wait) else break
-        back := step(backend, client, wait) else break
-        sent += back
-        now := now_ms()
-        if moved + back > 0
-            wait = 1
-            last = now
-        else
-            if now - last >= idle_ms
-                break
-            wait = if wait * 2 > POLL_MAX_MS then POLL_MAX_MS else wait * 2
-    sent
-
-## One read of `from`, waiting up to `wait` ms, and the write of what came
-## to `to`. Returns the bytes moved, or fails when the tunnel must end.
-fn step(from net.Conn, to net.Conn, wait int) int ! str
-    from.set_timeout(wait)
-    got := from.read_bytes(65536) else err
-        if err.kind == net.NetKind.TimedOut
-            return 0
-        return "read: {err}"
-    if got.len() == 0
-        return "closed"
-    to.set_timeout(WRITE_MS)
-    to.write_bytes(got) else err
-        return "write: {err}"
-    got.len()
-
-fn now_ms() int
-    time.mono_ns() / 1000000

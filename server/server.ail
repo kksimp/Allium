@@ -937,6 +937,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    here := conn.local()
     # The body being streamed for the request in hand (`stream_requests`).
     mut uploads := List[ref Uploading]()
     while not sh.stopping.load()
@@ -963,7 +964,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.port = port.port
         req.tls_version = tls_ver
         req.client_name = client
-        req.local = "{live.bind}:{port.port}"
+        req.local = local_addr(here, live.bind, port.port)
         req.start_ns = time.mono_ns()
         real_client(mut req, live.plan.global)
         req.country = mw.country_of(live.geo, req.remote_ip())
@@ -1082,6 +1083,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    here := conn.local()
     http2.serve_streams_after(conn, early, |s| h2_stream(
         s,
         index,
@@ -1089,10 +1091,26 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
         peer,
         tls_ver,
         client,
+        here,
     )) else err
         return
 
-fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str)
+## The address a client reached: the connection's own (std.net.108), or
+## the `bind` address and the port when the system gives none.
+fn local_addr(here str, bind str, port int) str
+    if here != ""
+        return here
+    "{bind}:{port}"
+
+fn h2_stream(
+    s http2.Stream,
+    index int,
+    sh Shared,
+    peer str,
+    tls_ver str,
+    client str,
+    here str,
+)
     live := sh.live.get()
     port := live.plan.ports[index]
     ctx := Ctx(
@@ -1140,7 +1158,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         port: port.port,
         tls_version: tls_ver,
         client_name: client,
-        local: "{live.bind}:{port.port}",
+        local: local_addr(here, live.bind, port.port),
         start_ns: time.mono_ns(),
     )
     real_client(mut req, live.plan.global)

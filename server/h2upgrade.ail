@@ -57,13 +57,14 @@ fn serve_upgraded(conn net.Conn, early bytes, index int, sh Shared, req msg.Requ
         conn.close()
         return
     peer := conn.peer()
+    here := conn.local()
     http2.serve_streams_upgraded(
         conn,
         early,
         h2_fields(req),
         req.body,
         settings,
-        |s| h2_stream(s, index, sh, peer, "", ""),
+        |s| h2_stream(s, index, sh, peer, "", "", here),
     ) else err
         return
 

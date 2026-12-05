@@ -902,6 +902,10 @@ upstream good
             tls_ca $work/cert.pem
             tls_server_name localhost
             header_up Host localhost
+    /pp/*
+        proxy -> 127.0.0.1:$b1
+            proxy_protocol on
+            strip_prefix /pp
 BTLS
 .build/allium run "$work/btls.conf" 2>>"$work/allium.err" & tpid=$!; pids+=($tpid)
 TH="Host: localhost:$https"
@@ -909,6 +913,8 @@ for _ in $(seq 100); do code -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | grep 
 expect "backend tls with tls_ca" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/good/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/good/x"
 expect "backend tls verified" "$(code -H "$TH" "http://127.0.0.1:$tb/api/strict/x")" "502"
 expect "backend tls_verify off" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/loose/x"
+# With no `bind`, the PROXY header names the address the client reached.
+expect "proxy protocol local address" "$(curl_ "http://127.0.0.1:$tb/pp/proxied" | cut -d' ' -f1-4,6)" "PROXY TCP4 127.0.0.1 127.0.0.1 $tb"
 expect "grpcs backend" "$("$work/grpc" call "127.0.0.1:$tb" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 kill "$tpid"
 
