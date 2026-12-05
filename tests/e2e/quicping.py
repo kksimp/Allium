@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A QUIC smoke test for the e2e suite, with no QUIC library: sends RFC 9001
 Appendix A.2's client Initial (whose ClientHello offers the ALPN protocol
-"alpn") and a packet of an unknown version to PORT, and prints what came
-back: "initial" for a version 1 Initial packet, "vn" for a version
-negotiation packet that offers version 1."""
+"alpn"), the same packet followed by zeros (as aioquic pads a datagram),
+and a packet of an unknown version to PORT, and prints what came back:
+"initial" for a version 1 Initial packet, "vn" for a version negotiation
+packet that offers version 1."""
 import socket, sys
 
 CLIENT_INITIAL = bytes.fromhex(
@@ -50,5 +51,8 @@ def ask(port, data):
 
 port = int(sys.argv[1])
 print(ask(port, CLIENT_INITIAL))
+# The first connection was refused and is gone, so this is a new one; the
+# zeros after the packet are not a packet.
+print(ask(port, CLIENT_INITIAL + bytes(100)))
 unknown = bytes([0xc0]) + bytes.fromhex("1a2a3a4a") + bytes([8]) + b"12345678" + bytes([0]) + bytes(1200)
 print(ask(port, unknown))
