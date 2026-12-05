@@ -34,10 +34,12 @@ pub fn local_name(name str) bool
 ## The names of `c` the local CA signs: all of them with `tls internal`;
 ## the local ones of an automatic certificate.
 pub fn internal_names(c route.Cert) List[str]
+    # A site for any host ("") has no name to sign: with `on_demand` each
+    # name gets its own certificate at its first handshake.
     if c.mode == "internal"
-        return c.names
+        return c.names.filter(|n| n != "")
     if c.mode == "auto"
-        return c.names.filter(|n| local_name(n))
+        return c.names.filter(|n| n != "" and local_name(n))
     []
 
 ## The directory of the local CA under storage root `root`.

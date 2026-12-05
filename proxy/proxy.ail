@@ -46,6 +46,9 @@ pub struct Backend
     ## Failures in a row that mark it down (`server ... max_fails`), or 0
     ## for the group's `fail_after`.
     pub max_fails int = 0
+    ## The idle-pool key: `key`, plus the TLS settings for a TLS backend, so
+    ## two proxies to one address with different checks share no connection.
+    pub pool str = ""
 
 ## The live state of one backend, shared by every connection.
 pub struct Stat
@@ -155,8 +158,10 @@ pub struct Group
     if name == ""
         name = [b.target.text() for b in backends].join(",")
     keep := int_opt(opts, "keepalive", "int", 32)
+    tk := tls_key(opts)
     for mut b in backends
         b.keep = keep
+        b.pool = if tls_scheme(b.target) then "{b.key}#{tk}" else b.key
     Group(name: name, backends: backends, opts: opts)
 
 ## Sends `req` to the backends of proxy setting `h`, with `s` the settings
@@ -180,8 +185,7 @@ pub fn forward(
     # HTTP/2 and extension backends take a streamed body whole: read it once, here, so
     # any backend of the group may be tried with it.
     mut sent := req
-    if has_upload(req)
-        and g.backends.any(|x| x.target.scheme == "h2c" or x.target.scheme == "grpc" or is_ext_scheme(x.target))
+    if has_upload(req) and g.backends.any(|x| h2_scheme(x.target) or is_ext_scheme(x.target))
         sent = whole_body(req) else err
             return proxy_error(req, err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
@@ -230,7 +234,7 @@ fn attempt_one(
     s List[config.Setting],
     v route.Vars,
 ) msg.Reply ! Failed
-    if b.target.scheme == "h2c" or b.target.scheme == "grpc"
+    if h2_scheme(b.target)
         return h2_attempt(pool, g, b, req, v)
     if is_ext_scheme(b.target)
         return ext_attempt(pool, g, b, req)
@@ -451,7 +455,8 @@ fn upstream_target(req msg.Request, opts List[config.Setting], b Backend) str
             path = if rest.starts_with("/") then rest else "/{rest}"
     if ap := config.find(opts, "add_prefix")
         path = "{no_slash_end(ap.text("path", ""))}{path}"
-    base := b.target.path
+    # A Unix socket's path is where the socket is, not part of the URL.
+    base := if b.target.scheme == "unix" then "" else b.target.path
     if base != "" and base != "/"
         path = "{no_slash_end(base)}{path}"
     q := if req.query == "" then "" else "?{req.query}"
@@ -544,7 +549,9 @@ fn host_header(req msg.Request) str
     req.header("host") else req.host
 
 fn backend_host(t config.Target) str
-    default_port := if t.scheme == "https" then 443 else 80
+    if t.scheme == "unix"
+        return "localhost"
+    default_port := if tls_scheme(t) then 443 else 80
     if t.port == default_port or t.port == 0
         return t.host
     "{t.host}:{t.port}"
@@ -574,12 +581,13 @@ fn tokens_of(hs List[msg.Header], name str) List[str]
 ## A connection to `b`: an idle one from the pool, or a new one.
 fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
     mut got := List[net.Conn]()
-    with idle_shard(pool, b.key) as mut idle
-        if list := idle.get(b.key)
+    k := pool_key(b)
+    with idle_shard(pool, k) as mut idle
+        if list := idle.get(k)
             if list.len() > 0
                 mut l := list
                 c := l.pop() else unreachable("checked")
-                idle[b.key] = l
+                idle[k] = l
                 got.push(c)
     if got.len() > 0
         return got[0]
@@ -588,17 +596,25 @@ fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
 ## A new connection to `b`, never one from the pool.
 fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
     t := b.target
-    if t.scheme == "unix"
-        return failed(502, "unix sockets are not supported yet", true)
     ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
-    port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
-    if t.scheme == "https"
-        c := net.connect_tls_within(t.host, port, ms) else err
+    if t.scheme == "unix"
+        c := net.connect_unix_within(t.path, ms) else err
+            return failed(502, "connect to {b.key}: {err}", true)
+        return c
+    port := port_of(t)
+    if tls_scheme(t)
+        c := dial_tls(t, opts, ms) else err
             return failed(502, "connect to {b.key}: {err}", true)
         return c
     c := net.connect_within(t.host, port, ms) else err
         return failed(502, "connect to {b.key}: {err}", true)
     c
+
+## The key `b`'s idle connections are kept under.
+fn pool_key(b Backend) str
+    if b.pool == ""
+        return b.key
+    b.pool
 
 ## Puts a finished connection back in the pool, or closes it.
 fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
@@ -606,11 +622,12 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
         conn.close()
         return
     mut kept := false
-    with idle_shard(pool, b.key) as mut idle
-        mut l := idle.get(b.key) else List[net.Conn]()
+    k := pool_key(b)
+    with idle_shard(pool, k) as mut idle
+        mut l := idle.get(k) else List[net.Conn]()
         if l.len() < b.keep
             l.push(conn)
-            idle[b.key] = l
+            idle[k] = l
             kept = true
     if not kept
         conn.close()

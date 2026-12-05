@@ -1,7 +1,6 @@
 ## QUIC's wire format (RFC 9000), the parts that need no keys: variable-
 ## length integers (section 16), frames (section 19) and transport
-## parameters (section 18). Packet protection waits on AIL
-## (kksimp/ail#2291); these are written and fuzzed ahead of it.
+## parameters (section 18). Packet protection is in protect.ail.
 
 ## A QUIC transport error (RFC 9000 20.1): its code and why.
 pub error struct QuicError "{self.reason} (QUIC error {self.code})"
@@ -14,6 +13,10 @@ pub PROTOCOL_VIOLATION := 10
 pub TRANSPORT_PARAMETER_ERROR := 8
 pub FLOW_CONTROL_ERROR := 3
 pub FINAL_SIZE_ERROR := 6
+pub INTERNAL_ERROR := 1
+pub STREAM_LIMIT_ERROR := 4
+pub STREAM_STATE_ERROR := 5
+pub APPLICATION_ERROR := 12
 
 ## The largest value a variable-length integer holds (2^62 - 1).
 pub VARINT_MAX := 4611686018427387903

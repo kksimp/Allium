@@ -1,0 +1,346 @@
+## HTTP/3 (spec 3.1, RFC 9114): with `http3 on`, a TLS port also listens
+## for QUIC on the same UDP port and answers HTTP/3 there, with the TLS
+## port's certificates. One task owns the UDP socket and every QUIC
+## connection on it (quic/conn.ail); each request is answered in a task of
+## its own, which hands the reply back to the loop in pieces.
+##
+## Not built yet: server push (never needed), WebSocket and extended
+## CONNECT over HTTP/3, a QPACK dynamic table, and connection migration.
+use config
+use h3
+use msg
+use mw
+use quic
+use route
+use std.net.http2
+
+## The longest the loop waits for a datagram before it looks at its timers
+## and the replies of request tasks.
+H3_TICK_MS := 5
+
+## A piece of a reply, from a request task to the loop.
+struct H3Out
+    conn str
+    id int
+    data bytes
+    fin bool
+
+## A request stream being read.
+struct H3Req
+    buf bytes = b""
+    fields List[http2.Field]? = none
+    body bytes = b""
+    sent bool = false
+
+## One HTTP/3 connection.
+struct H3Conn
+    q quic.Conn
+    ## Allium's control stream, opened once the handshake is done.
+    control int = -1
+    reqs Map[int, H3Req] = {}
+    ## The client's unidirectional streams, by type once known.
+    uni Map[int, int] = {}
+    uni_buf Map[int, bytes] = {}
+
+## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
+## the same port (RFC 7838), when it has `http3 on`.
+fn alt_svc(port route.Port) msg.Header?
+    if not port.http3
+        return none
+    msg.Header(name: "alt-svc", value: "h3=\":{port.port}\"; ma=86400")
+
+## Opens the UDP sockets of the ports with `http3 on`, beside their TLS
+## listeners `opened`.
+fn open_h3(c config.Config, plan route.Plan, opened List[Open]) List[(net.Udp, Open)] ! str
+    mut out := List[(net.Udp, Open)]()
+    for o in opened
+        port := plan.ports[o.index]
+        if port.http3
+            addr := "{bind_host(c)}:{port.port}"
+            u := net.udp(addr) else err
+                for x in out
+                    x.0.close()
+                return "http3: can't open UDP {addr}: {err}"
+            out.push((u, o))
+    out
+
+## Serves HTTP/3 on `u`, the UDP socket of TLS port `index` whose
+## listener `l` holds the certificates, until the server stops.
+fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
+    mut conns := Map[str, H3Conn]()
+    # A client's retransmitted first Initial still carries the id it chose.
+    mut first_ids := Map[str, str]()
+    out := Channel[H3Out](1024)
+    g := TaskGroup()
+    while not sh.stopping.load()
+        got := u.recv(H3_TICK_MS) else err
+            io.eprint("allium: http3: {err}")
+            break
+        now := time.mono_ns() / 1000
+        if d := got
+            h3_datagram(u, l, index, sh, d, now, mut conns, mut first_ids, out, g)
+        # Replies from request tasks.
+        while true
+            piece := out.try_recv() else break
+            if got_c := conns.get(piece.conn)
+                mut hc := got_c
+                hc.q.send(piece.id, piece.data, piece.fin)
+                conns[piece.conn] = hc
+        mut gone := List[str]()
+        for key in conns.keys()
+            mut hc := conns.get(key) else continue
+            if hc.q.timeout() <= now
+                hc.q.on_timer(now)
+            for dg in hc.q.poll(now)
+                u.send_to(hc.q.peer, dg) else break
+            if hc.q.closed
+                gone.push(key)
+            conns[key] = hc
+        for key in gone
+            if hc := conns.get(key)
+                first_ids.remove(hc.q.odcid.hex())
+            conns.remove(key)
+    u.close()
+    g.wait_all() else return
+
+## Handles one datagram: to its connection, or a new connection for a
+## client's first Initial.
+fn h3_datagram(
+    u net.Udp,
+    l net.Listener,
+    index int,
+    sh Shared,
+    d net.Datagram,
+    now int,
+    mut conns Map[str, H3Conn],
+    mut first_ids Map[str, str],
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    hs := quic.split_datagram(d.data, quic.CID_LEN) else return
+    if hs.len() == 0
+        return
+    h := hs[0]
+    mut key := h.dcid.hex()
+    if not conns.contains(key)
+        if k := first_ids.get(key)
+            key = k
+    if not conns.contains(key)
+        if h.version != quic.VERSION_1
+            # Another version: say which one Allium speaks (RFC 9000 6).
+            if d.data.len() >= 1200
+                u.send_to(d.from, quic.version_negotiation(h.dcid, h.scid)) else return
+            return
+        # Only a client's first Initial, padded to 1200 bytes, opens one.
+        if h.kind != quic.Kind.Initial or d.data.len() < 1200
+            return
+        q := quic.accept(l, h, d.from, ["h3"], now) else err
+            io.eprint("allium: http3: {err.reason}")
+            return
+        key = q.scid.hex()
+        first_ids[h.dcid.hex()] = key
+        conns[key] = H3Conn(q: q)
+    mut hc := conns.get(key) else return
+    was_done := hc.q.done
+    hc.q.on_datagram(d.data, now)
+    if hc.q.done and not was_done
+        # Every endpoint opens a control stream and sends SETTINGS first
+        # (RFC 9114 6.2.1).
+        hc.control = hc.q.open_uni()
+        mut first := List[u8]()
+        quic.put_varint(mut first, h3.STREAM_CONTROL)
+        first.push_bytes(h3.frame_bytes(h3.our_settings()))
+        hc.q.send(hc.control, bytes.from_list(first), false)
+    for ev in hc.q.take_events()
+        h3_event(mut hc, ev, key, index, sh, out, g)
+    conns[key] = hc
+
+## Stream data for HTTP/3: a request stream's frames, or a client's
+## unidirectional stream (control, QPACK), whose contents need no answer
+## with no dynamic table.
+@allow("expr.match.3")
+fn h3_event(
+    mut hc H3Conn,
+    ev quic.Event,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    if (ev.id & 2) == 2
+        h3_uni(mut hc, ev)
+        return
+    if ev.reset
+        hc.reqs.remove(ev.id)
+        return
+    mut r := hc.reqs.get(ev.id) else H3Req()
+    if r.sent
+        return
+    r.buf = r.buf.concat(ev.data)
+    while true
+        next := h3.next_frame(r.buf) else err
+            hc.q.close(err.code, err.reason)
+            return
+        f, n := next else break
+        r.buf = r.buf[n..r.buf.len()]
+        match f
+            h3.H3Frame.Headers(section) =>
+                if r.fields == none
+                    fields := h3.decode(section) else err
+                        hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
+                        return
+                    r.fields = fields
+            h3.H3Frame.Data(p) => r.body = r.body.concat(p)
+            _ => continue
+    if ev.fin
+        fields := r.fields else
+            hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
+            return
+        r.sent = true
+        g.add(spawn h3_answer(fields, r.body, key, ev.id, hc.q.peer, index, sh, out))
+    hc.reqs[ev.id] = r
+
+## A client's unidirectional stream: its type is read and its contents
+## are not needed (SETTINGS with no dynamic table, QPACK instructions that
+## can't refer to one).
+fn h3_uni(mut hc H3Conn, ev quic.Event)
+    if hc.uni.contains(ev.id)
+        return
+    buf := (hc.uni_buf.get(ev.id) else b"").concat(ev.data)
+    mut c := quic.cursor(buf)
+    kind := c.varint() else
+        hc.uni_buf[ev.id] = buf
+        return
+    hc.uni[ev.id] = kind
+    hc.uni_buf.remove(ev.id)
+
+## Answers one request and hands the reply to the loop.
+fn h3_answer(
+    fields List[http2.Field],
+    body bytes,
+    key str,
+    id int,
+    peer str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+)
+    live := sh.live.get()
+    port := live.plan.ports[index]
+    mut req := h3.request_of(fields) else err
+        h3_reply(out, key, id, "GET", msg.error_page(400))
+        return
+    ctx := Ctx(
+        plan: live.plan,
+        port: port,
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+        ai: sh.ai,
+    )
+    req.peer = peer
+    req.tls = true
+    req.port = port.port
+    req.tls_version = "TLSv1.3"
+    req.local = "{live.bind}:{port.port}"
+    req.start_ns = time.mono_ns()
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    begin_trace(mut req, live.plan.global)
+    t := target_of(ctx, req)
+    if body.len() > max_body(t)
+        h3_reply(out, key, id, req.method, msg.error_page(413))
+        return
+    req.body = body
+    sh.inflight.add(1)
+    reply := answer(ctx, req, t)
+    sent := h3_reply(out, key, id, req.method, reply)
+    sh.inflight.add(-1)
+    log_one(sh, live, t, req, reply, sent)
+
+## Sends `r` on stream `id` in HEADERS and DATA frames; returns the body
+## bytes sent.
+fn h3_reply(out Channel[H3Out], key str, id int, method str, r msg.Reply) int
+    mut hs := [
+        msg.Header(name: "server", value: "allium"),
+        msg.Header(name: "date", value: msg.http_date(time.now_ms())),
+    ]
+    for h in r.headers
+        if h.name != "server" and h.name != "date"
+            hs.push(h)
+    skip := msg.bodiless(method, r.status)
+    if r.length >= 0 and not skip
+        hs.push(msg.Header(name: "content-length", value: "{r.length}"))
+    out.send(H3Out(conn: key, id: id, data: h3.reply_head(r.status, hs), fin: false))
+    sent := h3_body(out, key, id, r.body, skip)
+    out.send(H3Out(conn: key, id: id, data: b"", fin: true))
+    sent
+
+fn h3_data(out Channel[H3Out], key str, id int, b bytes)
+    if b.len() > 0
+        out.send(H3Out(conn: key, id: id, data: h3.frame_bytes(h3.H3Frame.Data(b)), fin: false))
+
+fn h3_body(out Channel[H3Out], key str, id int, body msg.Body, skip bool) int
+    match body
+        msg.Body.Empty => return 0
+        msg.Body.Data(b) =>
+            if skip
+                return 0
+            h3_data(out, key, id, b)
+            return b.len()
+        msg.Body.File(fd, p, off, n) =>
+            defer fs.fd_close(fd)
+            if skip
+                return 0
+            return h3_copy(out, key, id, fd, p, off, n)
+        msg.Body.Ranges(fd, p, parts, tail) =>
+            defer fs.fd_close(fd)
+            if skip
+                return 0
+            mut sent := 0
+            for part in parts
+                h3_data(out, key, id, part.head.to_bytes())
+                sent += part.head.byte_len() + h3_copy(
+                    out,
+                    key,
+                    id,
+                    fd,
+                    p,
+                    part.offset,
+                    part.length,
+                )
+            h3_data(out, key, id, tail.to_bytes())
+            return sent + tail.byte_len()
+        msg.Body.Stream(src) =>
+            next := src.next
+            done := src.done
+            if skip
+                done(false)
+                return 0
+            mut sent := 0
+            while true
+                piece := next() else err
+                    done(false)
+                    return sent
+                if piece.len() == 0
+                    break
+                h3_data(out, key, id, piece)
+                sent += piece.len()
+            done(true)
+            return sent
+    0
+
+fn h3_copy(out Channel[H3Out], key str, id int, fd int, p str, off int, n int) int
+    mut at := off
+    mut left := n
+    while left > 0
+        want := if left < 65536 then left else 65536
+        b := fs.fd_read(fd, p, at, want) else return n - left
+        if b.len() == 0
+            break
+        h3_data(out, key, id, b)
+        at += b.len()
+        left -= b.len()
+    n - left

@@ -27,7 +27,7 @@ fn kube_value(base str) str ! Fail
     mut o := net.options()
     o.timeout_ms = 10000
     url := "{base.strip_suffix("/") else base}/apis/networking.k8s.io/v1/ingresses"
-    got := net.request("GET", url, o) else err
+    got := web_request("GET", url, o) else err
         return Fail(msg: "can't reach kubernetes at {base}: {err}")
     if got.status != 200
         return Fail(msg: "kubernetes at {base} answered {got.status}")

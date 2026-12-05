@@ -1,0 +1,162 @@
+## On-demand certificates (spec 3.4): with `on_demand on` in a site's tls
+## block, a name the site answers gets a certificate of its own at its first
+## handshake. The TLS listener queues names it has no certificate for and
+## holds those handshakes (std.net.115-116); this module asks the `ask` URL
+## whether the name is allowed, gets the certificate (ACME, or the local CA
+## for `tls internal` and local names), and loads it into the listener while
+## the handshake still waits.
+use acme
+use config
+use route
+
+## How long a handshake for a new name waits for its certificate.
+DEMAND_WAIT_MS := 20000
+
+## How long a refused name, or one whose certificate failed, waits before it
+## is tried again.
+DEMAND_RETRY_MS := 60000
+
+## How long the `ask` URL has to answer.
+ASK_MS := 5000
+
+## A name that got a certificate on demand.
+pub struct Demand
+    ## The port it was asked for on.
+    pub port int
+    pub name str
+    ## Its ACME certificate, or none for one from the local CA.
+    pub auto AutoCert?
+
+## Whether `port` gets certificates on demand.
+pub fn wants_demand(port route.Port) bool
+    port.tls and port.certs.any(|c| c.on_demand)
+
+## The certificates got on demand for `port` so far.
+pub fn demand_pairs(sh Shared, port int, root str) List[net.TlsCert]
+    mut out := List[net.TlsCert]()
+    for d in sh.demand.get()
+        if d.port != port
+            continue
+        if a := d.auto
+            if got := a.load()
+                out.push(got)
+        else
+            got := internal_cert(root, [d.name]) else continue
+            out.push(got)
+    out
+
+## Turns on-demand certificates on for `l`, the listener of `port`.
+pub fn start_demand(l net.Listener, port route.Port) ! Fail
+    if wants_demand(port)
+        l.on_demand(DEMAND_WAIT_MS) else err
+            return Fail(msg: "port {port.port}: on_demand: {err}")
+
+## Takes the names the handshakes of `l` (plan port `idx`) queue, and gets
+## each one's certificate in a task of its own, until the server stops.
+pub fn demand_loop(l net.Listener, idx int, c config.Config, sh Shared)
+    g := TaskGroup()
+    while not sh.stopping.load()
+        got := l.unknown_name(1000) else break
+        name := got else continue
+        if claim(sh, name)
+            g.add(spawn demand_one(l, idx, c, sh, name))
+    g.wait_all() else return
+
+## Whether `name` should be worked on now: not already being worked on, and
+## not refused or failed within DEMAND_RETRY_MS.
+fn claim(sh Shared, name str) bool
+    now := time.now_ms()
+    with sh.asking as mut m
+        if until := m.get(name)
+            if now < until
+                return false
+        m[name] = now + 600000
+    true
+
+fn demand_one(l net.Listener, idx int, c config.Config, sh Shared, name str)
+    obtain(l, idx, c, sh, name) else err
+        io.eprint("allium: on-demand certificate for {name}: {err.msg}")
+        with sh.asking as mut m
+            m[name] = time.now_ms() + DEMAND_RETRY_MS
+        return
+    with sh.asking as mut m
+        m.remove(name)
+
+## Gets the certificate for `name` and loads it into `l`.
+fn obtain(l net.Listener, idx int, c config.Config, sh Shared, name str) ! Fail
+    plan := sh.live.get().plan
+    if idx >= plan.ports.len()
+        return Fail(msg: "its port is no longer served")
+    port := plan.ports[idx]
+    if not host_name(name)
+        return Fail(msg: "not a host name")
+    cert := port.demand_cert(name) else return Fail(msg: "no site with on_demand answers it on port {port.port}")
+    if cert.ask != ""
+        ask_allows(cert.ask, name)?
+    root := storage_root(c)
+    mut d := Demand(port: port.port, name: name, auto: none)
+    if cert.mode == "internal" or local_name(name)
+        _ := internal_cert(root, [name]) else err
+            return Fail(msg: err)
+    else
+        a := auto_cert_for(c, [name], cert)
+        w := Certs(c: c, plan: plan, auto: auto_certs(c, plan), ls: [l], idx: [idx])
+        _ := acme.ensure(
+            acme.open(root),
+            issuer_of(a),
+            [name],
+            solver_for(a, w, sh),
+            time.now_ms() / 1000,
+        ) else err
+            return Fail(msg: "{err}")
+        d.auto = a
+    with sh.demand as mut ds
+        if not ds.any(|x| x.port == d.port and x.name == name)
+            ds.push(d)
+    refresh(l, port, c, sh)?
+    note(sh, "allium: on-demand certificate for {name} ready")
+
+## Loads every certificate of `port` into `l`: its own, those got on demand,
+## and any TLS-ALPN-01 challenge being answered.
+fn refresh(l net.Listener, port route.Port, c config.Config, sh Shared) ! Fail
+    root := storage_root(c)
+    mut certs := tls_certs(port, auto_certs(c, sh.live.get().plan), root) else err
+        return Fail(msg: err)
+    certs.extend(demand_pairs(sh, port.port, root))
+    certs.extend(sh.alpn.get())
+    if certs.len() == 0
+        return Fail(msg: "no certificate to load")
+    l.set_certs(certs) else err
+        return Fail(msg: "can't load it: {err}")
+
+## Asks `ask` whether `name` may have a certificate: a 2xx answer to
+## `ask?domain=NAME` allows it.
+fn ask_allows(ask str, name str) ! Fail
+    sep := if ask.contains("?") then "&" else "?"
+    mut o := net.options()
+    o.timeout_ms = ASK_MS
+    got := web_request("GET", "{ask}{sep}domain={name}", o) else err
+        return Fail(msg: "can't reach {ask}: {err}")
+    if got.status < 200 or got.status > 299
+        return Fail(msg: "{ask} refused it ({got.status})")
+
+## Whether `name` is a plain DNS name: lower-case letters, digits, `-` and
+## dots, 253 bytes at most, no empty label.
+fn host_name(name str) bool
+    if name == ""
+        or name.len() > 253
+        or name.starts_with(".")
+        or name.ends_with(".")
+        or name.contains("..")
+        return false
+    name
+        .chars()
+        .all(|ch| (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-' or ch == '.')
+
+@test fn checks_demand_names()
+    assert(host_name("shop.example.com"))
+    assert(host_name("a-1.test"))
+    assert(not host_name("Shop.example.com"))
+    assert(not host_name("a..b"))
+    assert(not host_name("a b.test"))
+    assert(not host_name(""))

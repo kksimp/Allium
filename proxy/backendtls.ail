@@ -1,0 +1,84 @@
+## TLS to backends (spec 3.4): `https://` and `grpcs://` backends are
+## reached with AIL's TLS client (`net.connect_tls_with`, std.net.112-113),
+## with the settings of the proxy or upstream block:
+##
+##     tls_verify on|off          check the backend's certificate (on)
+##     tls_ca FILE                trust these PEM certificates instead of the system's
+##     tls_server_name NAME       the name sent (SNI) and checked, instead of the host
+##     tls_client CERT KEY        present this certificate when the backend asks (mTLS)
+##
+## `grpcs://` offers ALPN `h2` and speaks HTTP/2; `https://` speaks HTTP/1.1.
+## Files are read when a connection is made, so a renewed client certificate
+## is used without a reload.
+use config
+
+## Whether `t` is reached over TLS.
+pub fn tls_scheme(t config.Target) bool
+    t.scheme == "https" or t.scheme == "grpcs"
+
+## Whether `t` speaks HTTP/2.
+pub fn h2_scheme(t config.Target) bool
+    t.scheme == "h2c" or t.scheme == "grpc" or t.scheme == "grpcs"
+
+## The port of `t`: its own, or the scheme's default.
+pub fn port_of(t config.Target) int
+    if t.port > 0
+        return t.port
+    if tls_scheme(t)
+        return 443
+    80
+
+## The TLS client options `opts` ask for, offering `alpn`.
+pub fn tls_options(opts List[config.Setting], alpn List[str]) net.TlsOptions ! str
+    mut o := net.tls_options()
+    o.alpn = alpn
+    if v := config.find(opts, "tls_verify")
+        o.verify = v.on("bool", true)
+    if ca := config.find(opts, "tls_ca")
+        path := ca.text("path", "")
+        o.roots = fs.read_text(path) else err
+            return "tls_ca {path}: {err.kind}"
+    if sn := config.find(opts, "tls_server_name")
+        o.server_name = sn.text("name", "")
+    if cl := config.find(opts, "tls_client")
+        cert := cl.text("cert", "")
+        key := cl.text("key", "")
+        cpem := fs.read_text(cert) else err
+            return "tls_client {cert}: {err.kind}"
+        kpem := fs.read_text(key) else err
+            return "tls_client {key}: {err.kind}"
+        o.client = net.TlsCert(cert: cpem, key: kpem)
+    o
+
+## The TLS settings of `opts` as one string, for telling pools apart.
+pub fn tls_key(opts List[config.Setting]) str
+    mut out := List[str]()
+    for name in ["tls_verify", "tls_ca", "tls_server_name", "tls_client"]
+        if st := config.find(opts, name)
+            out.push("{name}={st}")
+    out.join(";")
+
+## A TLS connection to `t` with the options of `opts`.
+pub fn dial_tls(t config.Target, opts List[config.Setting], ms int) net.Conn ! str
+    alpn := if t.scheme == "grpcs" then ["h2"] else ["http/1.1"]
+    o := tls_options(opts, alpn)?
+    c := net.connect_tls_with(t.host, port_of(t), ms, o) else err
+        return "{err}"
+    if t.scheme == "grpcs" and c.alpn() != "h2"
+        c.close()
+        return "the backend did not agree to HTTP/2 (ALPN h2)"
+    c
+
+@test fn reads_backend_tls_settings()
+    c := config.parse(
+        "upstream api\n    server https://10.0.0.1\n    tls_verify off\n    tls_server_name api.internal\n",
+        "t",
+    ) else err
+        unreachable("{err}")
+    o := tls_options(c.upstreams[0].settings, ["h2"]) else err
+        unreachable(err)
+    assert(not o.verify)
+    assert_eq(o.server_name, "api.internal")
+    assert_eq(o.alpn, ["h2"])
+    assert_eq(port_of(config.Target(scheme: "grpcs", host: "a")), 443)
+    assert(h2_scheme(config.Target(scheme: "grpcs", host: "a")))

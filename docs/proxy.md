@@ -183,9 +183,41 @@ Both work for `fastcgi`, `scgi` and `uwsgi` blocks too.
 
 ## Connections to backends
 
+A backend may be a Unix socket: `server unix:/run/app.sock` in an upstream,
+or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
+`Host` as the client gave it (or `localhost` with `pass_host off`), and
+checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
+TCP stream backends may be Unix sockets the same way.
+
+A backend may be reached over TLS: `https://` speaks HTTP/1.1 and
+`grpcs://` speaks HTTP/2 (gRPC) after agreeing on it by ALPN. The
+certificate is checked against the system's trusted roots and the target's
+host name. Four settings of the proxy or upstream block change that:
+
+| Setting | Effect |
+|---|---|
+| `tls_verify off` | Accept any certificate. Use it only on a network you trust. |
+| `tls_ca FILE` | Trust the PEM certificates in FILE instead of the system's roots (a private CA, or a backend's own self-signed certificate). |
+| `tls_server_name NAME` | Send NAME by SNI and check the certificate against it, instead of the target's host. Useful when the target is an IP address. |
+| `tls_client CERT KEY` | Present this certificate when the backend asks for one (mutual TLS). |
+
+```
+upstream billing
+    server https://10.0.4.7:8443
+    tls_ca /etc/allium/internal-ca.pem
+    tls_server_name billing.internal
+    tls_client /etc/allium/proxy.pem /etc/allium/proxy.key
+```
+
+The files are read when a connection is opened, so a renewed client
+certificate is used without a reload. Health checks to a TLS backend use the
+same settings. TLS 1.3 and TLS 1.2 are offered, with session resumption.
+
 Connections are reused: after a complete reply the connection goes back to a
 pool, which keeps up to `keepalive` idle connections per backend (32 by
-default). A pooled connection that the backend has closed is replaced
+default). Two proxies to the same TLS backend with different TLS settings
+keep separate pools, so a connection opened with `tls_verify off` never
+serves a proxy that checks certificates. A pooled connection that the backend has closed is replaced
 without failing the request. A reload keeps the pool.
 
 ## The request sent
@@ -244,10 +276,8 @@ side closes, or nothing moves either way for `read_timeout` (one hour by
 default for a tunnel). `websocket off` in a proxy block drops the upgrade
 headers, so the backend sees a plain request.
 
-Over plain HTTP each direction of a tunnel has a task of its own. When either
-side uses TLS, one task takes turns reading both sides, waiting from 1 to
-50 ms while nothing moves, which can add up to 50 ms to the first message
-after a quiet spell. A tunnel is logged once it closes, with every byte sent
+One task carries both directions of a tunnel, plain or TLS, and passes
+bytes on as soon as they arrive. A tunnel is logged once it closes, with every byte sent
 to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
 
 ## LLM backends and the MCP gateway
@@ -280,9 +310,8 @@ mail server or another proxy, sees the client's address without trusting a
 header. `proxy_protocol v2` sends the binary version 2 header instead
 (TCP over IPv4 or IPv6), which most load balancers and mail servers also
 read. Such a connection carries that one client's requests, so it is
-never put back in the pool. Allium's own address is the `bind` address and
-the port; with no `bind` it is `0.0.0.0`, until AIL can tell a connection's
-local address ([kksimp/ail#2276](https://github.com/kksimp/ail/issues/2276)).
+never put back in the pool. Allium's own address in the header is the one
+the client reached, even when Allium listens on every address.
 Stream blocks can also read it from their clients (below).
 
 ## Stream blocks (TCP and UDP)
@@ -373,7 +402,8 @@ blog.example.com
         param APP_ENV production
 ```
 
-`fastcgi` sends requests to a FastCGI server such as PHP-FPM. It balances,
+`fastcgi` sends requests to a FastCGI server such as PHP-FPM, at
+`host:port` or on a Unix socket (`fastcgi -> unix:/run/php/php-fpm.sock`). It balances,
 retries, marks servers down and reuses connections like `proxy` (FastCGI's
 keep-connection flag), and streams the reply back as it arrives.
 
@@ -463,7 +493,8 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 - The request body is read whole before it is sent, so a bidirectional
   call whose client waits for a reply before it finishes sending does not
   work yet; unary, server-streaming and client-streaming calls do.
-- `grpcs://` (gRPC over TLS) waits on ALPN in AIL's TLS client.
+- `grpcs://` backends are gRPC over TLS, with the TLS settings of
+  [Connections to backends](#connections-to-backends).
 - Health checks to these backends speak HTTP/2: `health PATH` sends `GET
   PATH`, and `health grpc` calls the standard gRPC health service
   (`grpc.health.v1.Health/Check`), which must answer SERVING;
@@ -471,11 +502,7 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `tls_verify` (it
-waits on TLS client options in AIL,
-[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
-`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like) that is not an
-extension's protocol ([extensions.md](extensions.md#backend-protocols)). A FastCGI, SCGI or uwsgi server is
-reached over TCP; Unix sockets wait on the AIL standard library
-([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
-PHP-FPM's `listen` to `127.0.0.1:9000`.
+`allium run` refuses backends with a scheme other than `http`, `https`,
+`h2c`, `grpc`, `grpcs` or `unix` (`ws://` and the like) that is not an
+extension's protocol ([extensions.md](extensions.md#backend-protocols)). HTTP/2 to a backend on a Unix
+socket is not built: `unix:` backends speak HTTP/1.1.

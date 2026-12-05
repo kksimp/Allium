@@ -28,6 +28,8 @@ pub struct Header
     ## packet ends in the datagram.
     pub pn_at int
     pub end int
+    ## Where the packet starts in the datagram.
+    pub start int = 0
 
 ## Reads the header of the packet at `start` in `d`. A short header's
 ## destination id is `short_cid` bytes long, as this server chose them.
@@ -100,7 +102,8 @@ pub fn split_datagram(d bytes, short_cid int) List[Header] ! QuicError
     mut out := List[Header]()
     mut at := 0
     while at < d.len()
-        h := parse_header(d, at, short_cid)?
+        mut h := parse_header(d, at, short_cid)?
+        h.start = at
         out.push(h)
         if h.end <= at
             break

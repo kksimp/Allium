@@ -1,0 +1,653 @@
+## A QUIC server connection (RFC 9000, RFC 9001, RFC 9002), with no
+## sockets: the server loop hands it each datagram from its client and
+## sends the datagrams it gives back. It runs the TLS handshake in CRYPTO
+## frames (`net.quic_tls`, std.net.105-107), protects packets
+## (protect.ail), acknowledges, resends what is lost (recovery.ail) and
+## carries stream data both ways within flow control. The application
+## reads what arrives with `take_events` and writes with `send`.
+##
+## Not built yet: connection migration and more than one connection id,
+## key updates by the client, Retry, 0-RTT and stateless resets.
+use std.crypto
+
+## The number spaces (RFC 9000 12.3), and their TLS levels.
+pub INITIAL := 0
+pub HANDSHAKE := 1
+pub APP := 2
+
+## The length of the connection ids Allium chooses.
+pub CID_LEN := 8
+
+## What Allium lets a client send before it reads more: per stream, in all,
+## and how many request streams at once.
+STREAM_WINDOW := 1048576
+CONN_WINDOW := 16777216
+BIDI_STREAMS := 100
+
+## The idle timeout Allium announces (RFC 9000 10.1).
+IDLE_MS := 30000
+
+## Datagrams sent per `poll` at most.
+POLL_MAX := 64
+
+## One number space.
+struct Space
+    recv Received
+    rec Recovery
+    next_pn int = 0
+    rx Keys? = none
+    tx Keys? = none
+    crypto_in Reassembly
+    ## The offset of the next CRYPTO byte sent.
+    crypto_off int = 0
+    ## Frames waiting to be sent (CRYPTO, control frames, resends).
+    queue List[Frame] = []
+    ## An ack-eliciting packet arrived since the last ACK went out.
+    ack_due bool = false
+    discarded bool = false
+
+fn space() Space
+    Space(recv: Received(), rec: recovery(), crypto_in: reassembly(16777216))
+
+## One stream.
+struct Stream
+    id int
+    recv Reassembly
+    ## Bytes the application wrote and that have not been sent, and the
+    ## stream offset of the first of them.
+    out bytes = b""
+    out_off int = 0
+    ## Whether the end is queued, and whether it went out.
+    fin bool = false
+    fin_sent bool = false
+    ## How far the peer lets Allium send (MAX_STREAM_DATA).
+    max_send int = 0
+    ## How much of it the application read, and the limit announced.
+    read int = 0
+    max_recv int = 1048576
+    closed bool = false
+
+## Stream data for the application: `reset` when the peer gave the stream
+## up (RESET_STREAM).
+pub struct Event
+    pub id int
+    pub data bytes
+    pub fin bool
+    pub reset bool = false
+
+## A server connection.
+pub struct Conn
+    ## The id Allium chose (the destination of the client's packets) and the
+    ## client's own.
+    pub scid bytes
+    pub dcid bytes
+    ## The id of the client's first Initial, which keys the Initials.
+    pub odcid bytes
+    ## The client's address.
+    pub peer str
+    tls net.QuicTls
+    spaces List[Space]
+    streams Map[int, Stream] = {}
+    events List[Event] = []
+    peer_params Params
+    ## Flow control: the peer's limit on all stream data Allium sends and
+    ## how much went; Allium's limit and how much the application read.
+    max_data_peer int = 0
+    data_sent int = 0
+    max_data_local int = 16777216
+    data_read int = 0
+    ## Client request streams opened (the highest id / 4 + 1), and the limit.
+    bidi_opened int = 0
+    max_bidi int = 100
+    ## Server unidirectional streams: the next id.
+    next_uni int = 3
+    ## Anti-amplification (RFC 9000 8.1): until the client's address is
+    ## validated, at most three times what it sent.
+    validated bool = false
+    bytes_in int = 0
+    bytes_out int = 0
+    ## The handshake finished (Finished verified), and HANDSHAKE_DONE sent.
+    pub done bool = false
+    ## Closed: nothing more is sent after the CONNECTION_CLOSE.
+    pub closed bool = false
+    closing Frame? = none
+    last_active int = 0
+    ## Why the connection failed, for the log.
+    pub error str = ""
+
+## A connection for the client whose first Initial is `h`, from `peer`,
+## answered with the certificates of TLS listener `l` and offering the
+## application `protocols` (`["h3"]`).
+pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) Conn ! QuicError
+    scid := crypto.random_bytes(CID_LEN)
+    p := Params(
+        original_dcid: h.dcid,
+        initial_scid: scid,
+        max_idle_timeout_ms: IDLE_MS,
+        max_udp_payload: 1500,
+        initial_max_data: CONN_WINDOW,
+        stream_data_bidi_local: STREAM_WINDOW,
+        stream_data_bidi_remote: STREAM_WINDOW,
+        stream_data_uni: STREAM_WINDOW,
+        max_streams_bidi: BIDI_STREAMS,
+        max_streams_uni: 16,
+        disable_migration: true,
+    )
+    tls := net.quic_tls(l, protocols, params_bytes(p)) else err
+        return qerr(INTERNAL_ERROR, "{err}")
+    mut spaces := [space(), space(), space()]
+    client, server := initial_keys(h.dcid)
+    spaces[INITIAL].rx = client
+    spaces[INITIAL].tx = server
+    Conn(
+        scid: scid,
+        dcid: h.scid,
+        odcid: h.dcid,
+        peer: peer,
+        tls: tls,
+        spaces: spaces,
+        peer_params: Params(),
+        last_active: now,
+    )
+
+## Handles one datagram from the client at `now` (microseconds).
+@allow("expr.match.3") pub fn Conn.on_datagram(mut self, d bytes, now int)
+    if self.closed
+        return
+    self.bytes_in += d.len()
+    hs := split_datagram(d, CID_LEN) else return
+    for h in hs
+        sp := space_of(h.kind)
+        if sp < 0 or h.version != VERSION_1
+            continue
+        if self.spaces[sp].discarded
+            continue
+        keys := self.spaces[sp].rx else continue
+        o := unprotect(d, h, keys, self.spaces[sp].recv.largest()) else continue
+        if not self.spaces[sp].recv.add(o.pn)
+            continue
+        self.last_active = now
+        if sp == HANDSHAKE and not self.validated
+            # A Handshake packet proves the address, and ends Initial
+            # (RFC 9000 8.1, RFC 9001 4.9.1).
+            self.validated = true
+            self.discard(INITIAL)
+        frames := parse_frames(o.payload) else err
+            self.fail(err)
+            return
+        mut eliciting := false
+        for f in frames
+            match f
+                Frame.Padding(_) => continue
+                Frame.Ack(_, _, _, _, _, _) => continue
+                Frame.ConnectionClose(_, _, _, _) => continue
+                _ => eliciting = true
+        if eliciting
+            self.spaces[sp].ack_due = true
+        for f in frames
+            _ := self.on_frame(sp, f, now) else err
+                self.fail(err)
+                return
+            if self.closed
+                return
+
+@allow("expr.match.3") fn space_of(k Kind) int
+    match k
+        Kind.Initial => INITIAL
+        Kind.Handshake => HANDSHAKE
+        Kind.OneRtt => APP
+        _ => -1
+
+fn Conn.discard(mut self, sp int)
+    self.spaces[sp].discarded = true
+    self.spaces[sp].queue = []
+    self.spaces[sp].rec = recovery()
+    self.spaces[sp].ack_due = false
+
+## Fails the connection with `err` (a CONNECTION_CLOSE goes out next).
+fn Conn.fail(mut self, err QuicError)
+    self.error = err.reason
+    self.closing = Frame.ConnectionClose(
+        app: false,
+        code: err.code,
+        frame_type: 0,
+        reason: err.reason,
+    )
+
+## Closes the connection from the application's side (an HTTP/3 error).
+pub fn Conn.close(mut self, code int, reason str)
+    if self.closing == none
+        self.error = reason
+        self.closing = Frame.ConnectionClose(app: true, code: code, frame_type: 0, reason: reason)
+
+@allow("expr.match.3") fn Conn.on_frame(mut self, sp int, f Frame, now int) bool ! QuicError
+    match f
+        Frame.Ack(ranges, delay, _, _, _, _) =>
+            exp := self.peer_params.ack_delay_exponent
+            r := self.spaces[sp].rec.on_ack(
+                ranges,
+                delay * (1 << exp),
+                self.peer_params.max_ack_delay_ms * 1000,
+                self.done,
+                now,
+            )
+            self.requeue(sp, r.lost)
+        Frame.Crypto(off, data) =>
+            if sp == APP
+                return true
+            got := self.spaces[sp].crypto_in.add(off, data, false)?
+            if got.len() > 0
+                self.feed(sp, got)?
+        Frame.Stream(id, off, data, fin) => self.on_stream(sp, id, off, data, fin)?
+        Frame.ResetStream(id, _, _) =>
+            if got := self.streams.get(id)
+                mut st := got
+                st.closed = true
+                self.streams[id] = st
+                self.events.push(Event(id: id, data: b"", fin: true, reset: true))
+        Frame.StopSending(id, code) =>
+            if got := self.streams.get(id)
+                mut st := got
+                if not st.fin_sent
+                    self.spaces[APP].queue.push(Frame.ResetStream(
+                        id: id,
+                        code: code,
+                        final_size: st.out_off,
+                    ))
+                st.out = b""
+                st.fin = true
+                st.fin_sent = true
+                self.streams[id] = st
+        Frame.MaxData(n) =>
+            if n > self.max_data_peer
+                self.max_data_peer = n
+        Frame.MaxStreamData(id, n) =>
+            if got := self.streams.get(id)
+                mut st := got
+                if n > st.max_send
+                    st.max_send = n
+                    self.streams[id] = st
+        Frame.PathChallenge(data) => self.spaces[sp].queue.push(Frame.PathResponse(data))
+        Frame.ConnectionClose(_, _, _, reason) =>
+            self.error = "the client closed the connection: {reason}"
+            self.closed = true
+        Frame.HandshakeDone => return qerr(PROTOCOL_VIOLATION, "HANDSHAKE_DONE from a client")
+        Frame.NewToken(_) => return qerr(PROTOCOL_VIOLATION, "NEW_TOKEN from a client")
+        _ => return true
+    true
+
+## Gives the TLS handshake the CRYPTO bytes of space `sp`, and queues what
+## it answers, the keys it makes, and HANDSHAKE_DONE once it is done.
+fn Conn.feed(mut self, sp int, data bytes) ! QuicError
+    level := if sp == INITIAL then 0 else 2
+    q := self.tls
+    q.feed(level, data) else err
+        return qerr(0x100 + q.alert(), "TLS: {err.message}")
+    for pair in [(0, INITIAL), (2, HANDSHAKE)]
+        out := q.take(pair.0)
+        if out.len() > 0
+            s := pair.1
+            self.spaces[s].queue.push(Frame.Crypto(offset: self.spaces[s].crypto_off, data: out))
+            self.spaces[s].crypto_off += out.len()
+    suite := q.suite()
+    for pair in [(2, HANDSHAKE), (3, APP)]
+        s := pair.1
+        if self.spaces[s].tx == none
+            w := q.secret(pair.0, true)
+            if w.len() > 0
+                self.spaces[s].tx = keys_from(suite, w)
+        if self.spaces[s].rx == none
+            r := q.secret(pair.0, false)
+            if r.len() > 0
+                self.spaces[s].rx = keys_from(suite, r)
+    if q.done() and not self.done
+        self.done = true
+        self.peer_params = parse_client_params(q.peer_params())?
+        self.max_data_peer = self.peer_params.initial_max_data
+        self.spaces[APP].queue.push(Frame.HandshakeDone)
+        # The handshake is confirmed: Handshake keys go (RFC 9001 4.9.2).
+        self.discard(HANDSHAKE)
+
+## Stream data from the client.
+fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! QuicError
+    if sp != APP
+        return qerr(PROTOCOL_VIOLATION, "stream data before 1-RTT")
+    if (id & 1) == 1 and (id & 2) == 2
+        return qerr(STREAM_STATE_ERROR, "data on a stream only Allium sends on")
+    mut st := self.streams.get(id) else self.open_peer(id)?
+    if st.closed
+        return
+    got := st.recv.add(off, data, fin)?
+    st.read += got.len()
+    self.data_read += got.len()
+    done := st.recv.done()
+    if got.len() > 0 or done
+        self.events.push(Event(id: id, data: got, fin: done))
+    # Let the client send more once half of a window is used.
+    if not done and st.read > st.max_recv - STREAM_WINDOW / 2
+        st.max_recv = st.read + STREAM_WINDOW
+        st.recv.limit = st.max_recv
+        self.spaces[APP].queue.push(Frame.MaxStreamData(id: id, max: st.max_recv))
+    if self.data_read > self.max_data_local - CONN_WINDOW / 2
+        self.max_data_local = self.data_read + CONN_WINDOW
+        self.spaces[APP].queue.push(Frame.MaxData(self.max_data_local))
+    self.streams[id] = st
+
+## A stream the client opens by sending on it.
+fn Conn.open_peer(mut self, id int) Stream ! QuicError
+    bidi := (id & 2) == 0
+    if bidi
+        n := id / 4 + 1
+        if n > self.max_bidi
+            return qerr(STREAM_LIMIT_ERROR, "stream {id} past the limit")
+        if n > self.bidi_opened
+            self.bidi_opened = n
+        # Allow more request streams as these are used.
+        if self.bidi_opened > self.max_bidi - BIDI_STREAMS / 2
+            self.max_bidi = self.bidi_opened + BIDI_STREAMS
+            self.spaces[APP].queue.push(Frame.MaxStreams(bidi: true, max: self.max_bidi))
+    Stream(
+        id: id,
+        recv: reassembly(STREAM_WINDOW),
+        max_send: if bidi then self.peer_params.stream_data_bidi_local else 0,
+    )
+
+## Opens a stream from Allium to the client (unidirectional), for the
+## HTTP/3 control stream.
+pub fn Conn.open_uni(mut self) int
+    id := self.next_uni
+    self.next_uni += 4
+    self.streams[id] = Stream(
+        id: id,
+        recv: reassembly(0),
+        max_send: self.peer_params.stream_data_uni,
+    )
+    id
+
+## Queues `data` on stream `id`, and its end with `fin`.
+pub fn Conn.send(mut self, id int, data bytes, fin bool)
+    mut st := self.streams.get(id) else return
+    if st.fin
+        return
+    st.out = st.out.concat(data)
+    st.fin = fin
+    self.streams[id] = st
+
+## Bytes queued and not yet sent on stream `id`.
+pub fn Conn.unsent(self, id int) int
+    st := self.streams.get(id) else return 0
+    st.out.len()
+
+## Forgets a stream both sides are done with.
+pub fn Conn.forget(mut self, id int)
+    if st := self.streams.get(id)
+        if st.out.len() == 0 and (st.fin_sent or st.closed)
+            self.streams.remove(id)
+
+## The stream data that arrived since the last call.
+pub fn Conn.take_events(mut self) List[Event]
+    out := self.events
+    self.events = []
+    out
+
+## Puts the frames of lost packets back to be sent again.
+fn Conn.requeue(mut self, sp int, lost List[Sent])
+    for p in lost
+        for f in p.frames
+            self.spaces[sp].queue.push(f)
+
+## When something must happen next (a loss or probe timer, or the idle
+## timeout), in microseconds; -1 for nothing.
+pub fn Conn.timeout(self) int
+    mut t := self.last_active + IDLE_MS * 1000
+    for sp in 0..3
+        s := self.spaces[sp]
+        if s.discarded or s.tx == none
+            continue
+        lt := s.rec.loss_time()
+        if lt >= 0 and lt < t
+            t = lt
+        pt := s.rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
+        if pt >= 0 and pt < t
+            t = pt
+    t
+
+## Runs the timers that are due at `now`.
+pub fn Conn.on_timer(mut self, now int)
+    if now >= self.last_active + IDLE_MS * 1000
+        self.error = "idle"
+        self.closed = true
+        return
+    for sp in 0..3
+        if self.spaces[sp].discarded or self.spaces[sp].tx == none
+            continue
+        lt := self.spaces[sp].rec.loss_time()
+        if lt >= 0 and lt <= now
+            lost := self.spaces[sp].rec.detect_lost(now)
+            self.requeue(sp, lost)
+            continue
+        pt := self.spaces[sp].rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
+        if pt >= 0 and pt <= now
+            # A probe (RFC 9002 6.2.4): what is unacknowledged goes again.
+            self.spaces[sp].rec.pto_count += 1
+            mut again := List[Frame]()
+            for p in self.spaces[sp].rec.sent
+                if p.ack_eliciting
+                    again.extend(p.frames)
+            if again.len() == 0
+                again.push(Frame.Ping)
+            self.spaces[sp].queue.extend(again)
+
+## The datagrams to send now.
+pub fn Conn.poll(mut self, now int) List[bytes]
+    mut out := List[bytes]()
+    if self.closed
+        return out
+    if close := self.closing
+        out.push(self.close_datagram(close, now))
+        self.closed = true
+        return out
+    while out.len() < POLL_MAX
+        d := self.datagram(now)
+        if d.len() == 0
+            break
+        out.push(d)
+        self.bytes_out += d.len()
+    out
+
+## One datagram with a CONNECTION_CLOSE in the highest space with keys.
+fn Conn.close_datagram(mut self, close Frame, now int) bytes
+    mut sp := APP
+    while sp > 0 and (self.spaces[sp].tx == none or self.spaces[sp].discarded)
+        sp -= 1
+    mut f := close
+    # Before 1-RTT an application close is sent as a transport one
+    # (RFC 9000 10.2.3).
+    if sp != APP and is_app_close(close)
+        f = Frame.ConnectionClose(app: false, code: APPLICATION_ERROR, frame_type: 0, reason: "")
+    self.packet(sp, [f], 0, now)
+
+## The next datagram: a packet from each space that has something to send,
+## coalesced (RFC 9000 12.2). Empty when nothing is due.
+fn Conn.datagram(mut self, now int) bytes
+    mut room := MAX_DATAGRAM
+    if not self.validated
+        allowed := 3 * self.bytes_in - self.bytes_out
+        if allowed < room
+            room = allowed
+    if room < 64
+        return b""
+    mut parts := List[(int, List[Frame])]()
+    mut used := 0
+    mut initial_eliciting := false
+    for sp in 0..3
+        s := self.spaces[sp]
+        if s.discarded or s.tx == none
+            continue
+        overhead := self.overhead(sp)
+        left := room - used - overhead
+        if left < 32
+            continue
+        frames := self.collect(sp, left)
+        if frames.len() == 0
+            continue
+        if sp == INITIAL and frames.any(|f| eliciting(f))
+            initial_eliciting = true
+        used += overhead + frames_bytes(frames).len()
+        parts.push((sp, frames))
+    if parts.len() == 0
+        return b""
+    # A datagram with an ack-eliciting Initial is padded to 1200 bytes
+    # (RFC 9000 14.1).
+    if initial_eliciting and used < MAX_DATAGRAM and room >= MAX_DATAGRAM
+        last := parts.len() - 1
+        mut fs := parts[last].1
+        fs.push(Frame.Padding(MAX_DATAGRAM - used))
+        parts[last] = (parts[last].0, fs)
+    mut d := List[u8]()
+    for p in parts
+        d.push_bytes(self.packet(p.0, p.1, 0, now))
+    bytes.from_list(d)
+
+## The bytes a packet of space `sp` adds around its frames: the header, a
+## 4-byte packet number and the 16-byte tag.
+fn Conn.overhead(self, sp int) int
+    if sp == APP
+        return 1 + self.dcid.len() + 4 + 16
+    tok := if sp == INITIAL then 1 else 0
+    1 + 4 + 1 + self.dcid.len() + 1 + self.scid.len() + tok + 2 + 4 + 16
+
+@allow("expr.match.3") fn is_app_close(f Frame) bool
+    match f
+        Frame.ConnectionClose(app, _, _, _) => app
+        _ => false
+
+@allow("expr.match.3") fn eliciting(f Frame) bool
+    match f
+        Frame.Ack(_, _, _, _, _, _) => false
+        Frame.Padding(_) => false
+        Frame.ConnectionClose(_, _, _, _) => false
+        _ => true
+
+## The frames of space `sp` that fit in `left` bytes: an ACK when one is
+## due, queued frames, then stream data (1-RTT only) within flow control
+## and the congestion window.
+fn Conn.collect(mut self, sp int, left int) List[Frame]
+    mut out := List[Frame]()
+    mut size := 0
+    if self.spaces[sp].ack_due
+        if a := self.spaces[sp].recv.ack(0)
+            n := frames_bytes([a]).len()
+            if n <= left
+                out.push(a)
+                size += n
+                self.spaces[sp].ack_due = false
+    if not self.spaces[sp].rec.can_send(MAX_DATAGRAM) and self.spaces[sp].rec.pto_count == 0
+        return out
+    mut rest := List[Frame]()
+    for f in self.spaces[sp].queue
+        if size >= left - 24
+            rest.push(f)
+            continue
+        n := frames_bytes([f]).len()
+        if size + n <= left
+            out.push(f)
+            size += n
+            continue
+        # Split CRYPTO and STREAM frames across packets.
+        parts := split(f, left - size)
+        if p := parts.0
+            out.push(p)
+            size += frames_bytes([p]).len()
+        if r := parts.1
+            rest.push(r)
+    self.spaces[sp].queue = rest
+    if sp == APP and self.done
+        self.stream_frames(mut out, mut size, left)
+    out
+
+## `f` cut so that its first part fits in `room` bytes: the part that fits
+## (or none), and the rest (or none).
+@allow("expr.match.3") fn split(f Frame, room int)(Frame?, Frame?)
+    match f
+        Frame.Crypto(off, data) =>
+            n := room - 1 - 8 - 4
+            if n <= 0
+                return (none, f)
+            return (Frame.Crypto(offset: off, data: data[0..n]), Frame.Crypto(offset: off + n, data: data[n..data.len()]))
+        Frame.Stream(id, off, data, fin) =>
+            n := room - 1 - 8 - 8 - 4
+            if n <= 0
+                return (none, f)
+            return (Frame.Stream(id: id, offset: off, data: data[0..n], fin: false), Frame.Stream(id: id, offset: off + n, data: data[n..data.len()], fin: fin))
+        _ => (none, f)
+
+## Adds new stream data, round the streams, within `left` bytes.
+fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
+    for id in self.streams.keys()
+        if size >= left - 32
+            return
+        mut st := self.streams.get(id) else continue
+        if st.fin_sent or (st.out.len() == 0 and not st.fin)
+            continue
+        mut n := st.out.len()
+        stream_room := st.max_send - st.out_off
+        conn_room := self.max_data_peer - self.data_sent
+        if n > stream_room
+            n = stream_room
+        if n > conn_room
+            n = conn_room
+        fit := left - size - 1 - 8 - 8 - 4
+        if n > fit
+            n = fit
+        if n < 0
+            n = 0
+        if n == 0 and (st.out.len() > 0 or not st.fin)
+            continue
+        all := n == st.out.len()
+        f := Frame.Stream(id: id, offset: st.out_off, data: st.out[0..n], fin: all and st.fin)
+        out.push(f)
+        size += frames_bytes([f]).len()
+        st.out = st.out[n..st.out.len()]
+        st.out_off += n
+        self.data_sent += n
+        if all and st.fin
+            st.fin_sent = true
+        self.streams[id] = st
+
+## One protected packet of space `sp` carrying `frames`.
+fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
+    keys := self.spaces[sp].tx else return b""
+    pn := self.spaces[sp].next_pn
+    self.spaces[sp].next_pn += 1
+    payload := frames_bytes(frames)
+    mut head := List[u8]()
+    if sp == APP
+        head.push((64 | 3).to_u8())
+        head.push_bytes(self.dcid)
+    else
+        t := if sp == INITIAL then 0 else 2
+        head.push((128 | 64 | (t << 4) | 3).to_u8())
+        for b in [0, 0, 0, 1]
+            head.push(b.to_u8())
+        head.push(self.dcid.len().to_u8())
+        head.push_bytes(self.dcid)
+        head.push(self.scid.len().to_u8())
+        head.push_bytes(self.scid)
+        if sp == INITIAL
+            head.push(0.to_u8())
+        n := 4 + payload.len() + 16
+        head.push((64 | (n >> 8)).to_u8())
+        head.push((n & 255).to_u8())
+    for s in [24, 16, 8, 0]
+        head.push(((pn >> s) & 255).to_u8())
+    pkt := protect(bytes.from_list(head), 4, pn, payload, keys)
+    kept := frames.filter(|f| eliciting(f))
+    self.spaces[sp].rec.on_sent(Sent(
+        pn: pn,
+        at_us: now,
+        size: pkt.len(),
+        ack_eliciting: kept.len() > 0,
+        frames: kept,
+    ))
+    pkt

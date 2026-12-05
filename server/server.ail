@@ -77,6 +77,14 @@ pub struct Shared
     base Mutex[config.Config]
     base_text Mutex[str]
     provided Mutex[List[config.Config]]
+    ## Where standard error goes now (`error_log`: `stderr`, `off` or a
+    ## path), and whether notes are left out of it (server/errlog.ail).
+    errlog Mutex[str]
+    quiet Atomic[bool]
+    ## Names that got certificates on demand, and when each name being
+    ## worked on, refused or failed may be tried again (ondemand.ail).
+    demand Mutex[List[Demand]]
+    asking Mutex[Map[str, int]]
 
 struct Live
     plan route.Plan
@@ -104,6 +112,7 @@ ACCEPTORS := 4
 ## anti-goals).
 pub BUILT := {
     "log",
+    "error_log",
     "read_timeout",
     "write_timeout",
     "idle_timeout",
@@ -128,6 +137,7 @@ pub BUILT := {
     "challenge",
     "tls",
     "http2",
+    "http3",
     "hsts",
     "cert",
     "key",
@@ -164,6 +174,11 @@ pub BUILT := {
     "deny_tools",
     "dns",
     "client_ca",
+    "ciphers",
+    "tls_verify",
+    "tls_ca",
+    "tls_server_name",
+    "tls_client",
     "proxy_protocol",
     "protocol",
     "workers",
@@ -211,6 +226,10 @@ pub BUILT := {
     "websocket",
     "pass_host",
     "ocsp",
+    "on_demand",
+    "backlog",
+    "reuse_port",
+    "ask",
     "forwarded",
     "fail_after",
     "fail_timeout",
@@ -238,12 +257,13 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
         wild_needs_dns(s, mut out)
+        demand_needs_ask(s, mut out)
     for u in c.upstreams
         unbuilt(u.settings, mut out)
         for sv in u.servers
             sc := sv.target.scheme
             if not BACKEND_SCHEMES.contains(sc) and not proxy.is_ext_scheme(sv.target)
-                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c or grpc")
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c, grpc, grpcs or unix")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
@@ -270,10 +290,23 @@ fn wild_needs_dns(s config.Site, mut out List[str])
             return
         if config.find(tt.children, "cert") != none or config.find(tt.children, "dns") != none
             return
+        if od := config.find(tt.children, "on_demand")
+            if od.on("bool", false)
+                return
     for a in s.addresses
         if a.https and a.host.starts_with("*.") and not local_name(a.host)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: {a.host} needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`")
             return
+
+## Automatic certificates on demand need an `ask` URL, so that only names
+## you allow make Allium go to the CA.
+fn demand_needs_ask(s config.Site, mut out List[str])
+    t := s.setting("tls") else return
+    od := config.find(t.children, "on_demand") else return
+    if not od.on("bool", false) or t.text("mode", "") == "internal"
+        return
+    if config.find(t.children, "ask") == none
+        out.push("{od.at.file}:{od.at.line}:{od.at.col}: on_demand needs `ask URL` in the same tls block, so only names you allow get certificates")
 
 fn unbuilt_routes(rs List[config.Route], mut out List[str])
     for r in rs
@@ -284,24 +317,25 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
-        elif s.name == "provider" and s.text("endpoint", "").starts_with("unix:")
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: providers over Unix sockets are not built yet; use an http:// address")
+        elif s.name == "ciphers" and s.texts("names").any(|n| not config.CIPHERS.contains(n))
+            bad := s.texts("names").filter(|n| not config.CIPHERS.contains(n))
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: unknown cipher suite {bad[0]}; Allium accepts {config.CIPHERS.slice(0, 9).join(", ")}, and the OpenSSL names of the TLS 1.2 ones")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c or grpc")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c, grpc, grpcs or unix")
         elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
-        elif [
-            "fastcgi",
-            "scgi",
-            "uwsgi",
-        ].contains(s.name) and bad_scheme(s, ["http", "https"]) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" {s.name} servers are not built yet; use host:port")
+        elif ["fastcgi", "scgi", "uwsgi"].contains(s.name) and bad_scheme(s, [
+            "http",
+            "https",
+            "unix",
+        ]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https", "unix"])}\" {s.name} servers are not built yet; use host:port or unix:/path")
         unbuilt(s.children, mut out)
 
 ## The backend schemes `proxy` serves.
-BACKEND_SCHEMES := ["http", "https", "h2c", "grpc"]
+BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "unix"]
 
 ## The first backend scheme of setting `s` that is not in `allowed`, or "".
 @allow("expr.match.3") fn bad_scheme(s config.Setting, allowed List[str]) str
@@ -365,6 +399,16 @@ fn geo_problem(c config.Config) str
     ""
 
 ## The `bind` address, or every IPv4 address.
+## The options every port opens with (std.net.103): `backlog` and
+## `reuse_port`.
+fn listen_opts(c config.Config) net.ListenOptions
+    mut o := net.listen_options()
+    if b := c.setting("backlog")
+        o.backlog = b.int("int", o.backlog)
+    if r := c.setting("reuse_port")
+        o.reuse_port = r.on("bool", false)
+    o
+
 fn bind_host(c config.Config) str
     b := c.setting("bind") else return "0.0.0.0"
     b.text("host", "0.0.0.0")
@@ -419,7 +463,15 @@ fn serve(
         base: Mutex(base),
         base_text: Mutex(fs.read_text(path) else ""),
         provided: Mutex(provided),
+        errlog: Mutex("stderr"),
+        quiet: Atomic(false),
+        demand: Mutex(List[Demand]()),
+        asking: Mutex(Map[str, int]()),
     )
+    # First, so every later message reaches the error log.
+    open_error_log(c, sh, false) else err
+        io.eprint("allium: {err.msg}")
+        return 1
     sh.ai.cache.configure(c)
     limits_of(c, sh)
     _ := remember(sh, "start", fs.read_text(path) else "", base)
@@ -441,6 +493,11 @@ fn serve(
                 o.l.close()
             return 1
         opened.push(Open(l: l, index: i))
+    h3s := open_h3(c, plan, opened) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
     streams := open_streams(c) else err
         io.eprint("allium: {err}")
         for o in opened
@@ -507,6 +564,10 @@ fn serve(
     for o in opened
         for _ in 0..ACCEPTORS
             g.add(spawn accept_loop(o.l, o.index, sh))
+        if wants_demand(plan.ports[o.index])
+            g.add(spawn demand_loop(o.l, o.index, c, sh))
+    for x in h3s
+        g.add(spawn h3_loop(x.0, x.1.l, x.1.index, sh))
     first := sh.live.get()
     g.add(spawn proxy.mirror_runner(first.pool.mirror))
     for chk in proxy
@@ -515,7 +576,7 @@ fn serve(
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0
         or sources.len() > 0
-        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
+        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0) or wants_demand(p))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -532,9 +593,9 @@ fn serve(
     addrs.extend(["{s.u.addr()}/udp" for s in udps])
     ports := addrs.join(", ")
     if ports == ""
-        io.eprint("allium: serving {path}; no port is open until its certificate arrives")
+        note(sh, "allium: serving {path}; no port is open until its certificate arrives")
     else
-        io.eprint("allium: serving {path} on {ports}")
+        note(sh, "allium: serving {path} on {ports}")
     while true
         mut sig := ""
         select
@@ -548,7 +609,7 @@ fn serve(
             reload(path, sh, plan)
             continue
         break
-    io.eprint("allium: stopping")
+    note(sh, "allium: stopping")
     sh.stopping.store(true)
     for o in opened
         o.l.close()
@@ -586,7 +647,7 @@ fn reload_files(path str, sh Shared, started route.Plan) List[str]?
     _ := apply(c, text, "reload", sh, started) else err
         io.eprint("allium: reload refused:\n{err}")
         return c.files
-    io.eprint("allium: reloaded {path}")
+    note(sh, "allium: reloaded {path}")
     c.files
 
 ## `watch on`: reloads when the configuration file or one it includes
@@ -639,6 +700,10 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
     have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
     if want_ca != have_ca
         problems.push("client_ca changed; restart Allium to change it")
+    want_ci := ["{p.port}/{p.ciphers.join(":")}" for p in plan.ports].sorted()
+    have_ci := ["{p.port}/{p.ciphers.join(":")}" for p in started.ports].sorted()
+    if want_ci != have_ci
+        problems.push("ciphers changed; restart Allium to change them")
     old := sh.live.get()
     if live_of(c, plan).streams != old.streams
         problems.push("stream blocks changed; restart Allium to change them")
@@ -678,6 +743,9 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         found: old.pool.found,
     )
     sh.ai.cache.configure(c)
+    # A reload reopens the error log, so a rotated file is let go.
+    open_error_log(c, sh, source == "reload") else err
+        io.eprint("allium: {err.msg}")
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)
@@ -729,7 +797,7 @@ fn check_runner(ch Channel[CheckJob])
 fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool) net.Listener ! str
     addr := "{bind_host(c)}:{port.port}"
     if not port.tls
-        l := net.listen(addr) else err
+        l := net.listen_with(addr, listen_opts(c)) else err
             return "can't listen on {addr}: {err}"
         return l
     mut certs := tls_certs(port, auto, storage_root(c))?
@@ -739,25 +807,39 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
             names.extend(auto_names(x))
         if names.len() > 0
             certs.push(internal_cert(storage_root(c), names)?)
+    # A port with on-demand names and no other certificate opens with a
+    # local-CA stand-in, for handshakes that send no name.
+    if certs.len() == 0 and wants_demand(port)
+        certs.push(internal_cert(storage_root(c), ["localhost"])?)
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
-    l := net.listen_tls_certs(addr, certs, alpn) else err
+    # A plain listener with the port options, then TLS (std.net.114).
+    l := net.listen_with(addr, listen_opts(c)) else err
+        return "can't listen on {addr}: {err}"
+    l.start_tls(certs, alpn) else err
+        l.close()
         return "can't listen with TLS on {addr}: {err}"
     if wants_tls12(c)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
+    if port.ciphers.len() > 0
+        l.tls_suites(port.ciphers) else err
+            return "port {port.port}: ciphers: {err}"
     if port.client_ca != ""
         roots := fs.read_text(port.client_ca) else err
             return "can't read the client CA {port.client_ca}: {err.kind}"
         l.verify_clients(roots, not port.client_optional) else err
             return "port {port.port}: client_ca {port.client_ca}: {err}"
+    start_demand(l, port) else err
+        return err.msg
     l
 
 ## Whether TLS port `port` has only automatic certificates and none of
 ## them has been obtained yet, so it can't open until one arrives.
 fn awaits_cert(port route.Port, auto List[AutoCert]) bool
     if not port.tls
+        or wants_demand(port)
         or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0 or c.challenge == "tls-alpn-01")
         return false
     certs := tls_certs(port, auto, "") else return false
@@ -910,6 +992,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    here := conn.local()
     # The body being streamed for the request in hand (`stream_requests`).
     mut uploads := List[ref Uploading]()
     while not sh.stopping.load()
@@ -936,7 +1019,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
         req.port = port.port
         req.tls_version = tls_ver
         req.client_name = client
-        req.local = "{live.bind}:{port.port}"
+        req.local = local_addr(here, live.bind, port.port)
         req.start_ns = time.mono_ns()
         real_client(mut req, live.plan.global)
         req.country = mw.country_of(live.geo, req.remote_ip())
@@ -961,7 +1044,9 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
                 serve_upgraded(conn, rd.take(), index, sh, req, settings)
                 return
         sh.inflight.add(1)
-        reply := challenge(sh, req) else answer(ctx, req, t)
+        mut reply := challenge(sh, req) else answer(ctx, req, t)
+        if alt := alt_svc(port)
+            reply.headers.push(alt)
         mut keep := h.keep_alive and not sh.stopping.load()
         for st in uploads
             # The connection goes on only if the body was read to its end.
@@ -1055,6 +1140,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
+    here := conn.local()
     http2.serve_streams_after(conn, early, |s| h2_stream(
         s,
         index,
@@ -1062,10 +1148,18 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
         peer,
         tls_ver,
         client,
+        here,
     )) else err
         return
 
-fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str)
+## The address a client reached: the connection's own (std.net.108), or
+## the `bind` address and the port when the system gives none.
+fn local_addr(here str, bind str, port int) str
+    if here != ""
+        return here
+    "{bind}:{port}"
+
+fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str, here str)
     live := sh.live.get()
     port := live.plan.ports[index]
     ctx := Ctx(
@@ -1113,7 +1207,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         port: port.port,
         tls_version: tls_ver,
         client_name: client,
-        local: "{live.bind}:{port.port}",
+        local: local_addr(here, live.bind, port.port),
         start_ns: time.mono_ns(),
     )
     real_client(mut req, live.plan.global)
@@ -1127,7 +1221,9 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         return
     req.body = body
     sh.inflight.add(1)
-    reply := answer(ctx, req, t)
+    mut reply := answer(ctx, req, t)
+    if alt := alt_svc(port)
+        reply.headers.push(alt)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)

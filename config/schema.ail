@@ -88,6 +88,8 @@ fn all_specs() List[Spec]
         s("max_connections", "GT", ["int [per_ip int]"], "The most client connections open at once, in all and (global only) from one address."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
+        s("backlog", "G", ["int"], "How many new connections each site port queues before Allium accepts them (511 by default)."),
+        s("reuse_port", "G", ["bool"], "Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS)."),
         s("grace", "G", ["duration"], "How long a reload or shutdown waits for requests in flight."),
         # Timeouts and limits.
         s("read_timeout", "GSPUM", ["duration"], "How long to wait for the client's request body, or for a backend's response."),
@@ -99,7 +101,7 @@ fn all_specs() List[Spec]
         # Sites.
         blk("tls", "ST", "X", ["mode:off|on|internal", "cert:path key:path", "[]"], "HTTPS: off, automatic (on), a local CA (internal), or a certificate and key."),
         s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),
-        s("http3", "S", ["bool"], "Whether HTTP/3 is offered (on by default with TLS)."),
+        s("http3", "S", ["bool"], "Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new)."),
         s("hsts", "S", ["max_age:duration|off"], "Send Strict-Transport-Security with this max-age."),
         # Handlers.
         s("root", "SRA", ["path"], "The directory files are served from."),
@@ -159,6 +161,9 @@ fn all_specs() List[Spec]
         many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
         s("keepalive", "PUM", ["int"], "Idle connections kept open to each backend."),
         s("tls_verify", "PU", ["bool"], "Whether backend certificates are verified (on by default)."),
+        s("tls_ca", "PU", ["path"], "Trust the PEM certificates in this file for backends, instead of the system's."),
+        s("tls_server_name", "PU", ["name:word"], "The name sent to TLS backends (SNI) and checked in their certificates, instead of the host."),
+        s("tls_client", "PU", ["cert:path key:path"], "A certificate and key to present to TLS backends that ask for one."),
         s("pass_host", "PUM", ["bool"], "Send the client's Host header to the backend (on by default)."),
         s("forwarded", "PUM", ["bool"], "Also send the standard Forwarded header (RFC 7239) to the backend (off by default)."),
         s("fail_after", "PUM", ["int"], "Mark a backend down after this many failed requests in a row."),
@@ -174,7 +179,7 @@ fn all_specs() List[Spec]
         s("cert", "X", ["path"], "The certificate chain file (PEM)."),
         s("key", "X", ["path"], "The private key file (PEM)."),
         s("protocols", "X", ["versions:tls1.2|tls1.3..."], "The TLS versions offered; both by default."),
-        s("ciphers", "X", ["names:any..."], "The TLS 1.2 cipher suites offered, in order."),
+        s("ciphers", "X", ["names:any..."], "The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference."),
         s("client_ca", "X", ["path [optional]"], "Require (or with optional, request) client certificates signed by this CA."),
         s("ocsp", "X", ["bool"], "Staple OCSP responses (on by default)."),
         s(
@@ -183,7 +188,8 @@ fn all_specs() List[Spec]
             ["kind:http-01|tls-alpn-01"],
             "The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443.",
         ),
-        s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
+        s("on_demand", "X", ["bool"], "Get a certificate for each host name at its first handshake."),
+        s("ask", "X", ["url"], "With on_demand: allow a name only when this URL answers 2xx to ?domain=NAME."),
         s(
             "dns",
             "X",

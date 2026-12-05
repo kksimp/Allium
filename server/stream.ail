@@ -120,7 +120,7 @@ fn stream_conn(conn net.Conn, s StreamListen, sh Shared)
         query: "",
         version: "",
         peer: conn.peer(),
-        local: "{live.bind}:{s.port}",
+        local: local_addr(conn.local(), live.bind, s.port),
         port: s.port,
     )
     mut early := b""

@@ -315,6 +315,8 @@ localhost:$https, other.test:$https
         proxy -> 127.0.0.1:$b1
     /ws
         proxy -> 127.0.0.1:$b1
+    /echo.Echo/*
+        proxy -> grpc://127.0.0.1:$gr
 CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
@@ -838,9 +840,131 @@ names=""; for _ in 1 2 3 4; do names="$names$(curl_ "http://127.0.0.1:$dq/srv/x"
 expect "discover srv" "$(echo "$names" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " one two "
 expect "discover dns" "$(curl_ "http://127.0.0.1:$dq/byname/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 
+# error_log: a second server writes its notes to a file, and a reload
+# after the file is renamed (log rotation) starts a new one.
+eq=$((base + 33))
+# It also has a TLS port with `ciphers`: the server's order wins.
+ec=$((base + 34))
+errconf() { printf 'global\n    error_log %s/%s level %s\n\n127.0.0.1:%s\n    respond 200 "logged"\n\nhttps://localhost:%s\n    tls\n        cert %s/cert.pem\n        key %s/key.pem\n        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256\n    respond 200 "ciphered"\n' "$work" "$1" "$2" "$eq" "$ec" "$work" "$work" > "$work/errlog.conf"; }
+errconf error.log info
+.build/allium run "$work/errlog.conf" 2>>"$work/allium.err" & epid=$!; pids+=($epid)
+for _ in $(seq 100); do code "http://127.0.0.1:$eq/" | grep -q 200 && break; sleep 0.1; done
+expect "ciphers order" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384 2>/dev/null | grep -o 'Cipher is [A-Z0-9_]*' | head -1)" "Cipher is TLS_AES_256_GCM_SHA384"
+expect "ciphers refuse" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 2>&1 | grep -c 'Cipher is TLS_CHACHA20')" "0"
+expect "error_log file" "$(grep -c 'allium: serving' "$work/error.log")" "1"
+mv "$work/error.log" "$work/error.log.1"
+kill -HUP "$epid"
+for _ in $(seq 50); do [ -s "$work/error.log" ] && break; sleep 0.1; done
+expect "error_log reopened" "$(grep -c 'allium: reloaded' "$work/error.log") $(grep -c reloaded "$work/error.log.1")" "1 0"
+errconf quiet.log warn
+kill -HUP "$epid"
+for _ in $(seq 50); do [ -e "$work/quiet.log" ] && break; sleep 0.1; done
+sleep 0.3
+expect "error_log level" "$(wc -c < "$work/quiet.log" | tr -d ' ')" "0"
+kill "$epid"
+
+# Unix sockets: a backend, a health check and the Docker provider reach a
+# server on a socket file.
+us=$((base + 35)); sockdir="$work"
+python3 tests/e2e/unixhttp.py "$sockdir/api.sock" "http://dock.test:$us" "$b1" & pids+=($!)
+for _ in $(seq 50); do [ -S "$sockdir/api.sock" ] && break; sleep 0.1; done
+printf 'global\n    admin unix:%s/admin.sock\n    provider docker unix:%s/api.sock every 1s\n\nupstream sock\n    server unix:%s/api.sock\n    health /up every 1s\n\nhttp://127.0.0.1:%s\n    /sock/*\n        proxy -> sock\n' "$sockdir" "$sockdir" "$sockdir" "$us" > "$work/unix.conf"
+.build/allium run "$work/unix.conf" 2>>"$work/allium.err" & upid=$!; pids+=($upid)
+for _ in $(seq 100); do code "http://127.0.0.1:$us/sock/x" | grep -q 200 && break; sleep 0.1; done
+expect "unix backend" "$(curl_ "http://127.0.0.1:$us/sock/x?y=1" | grep -o '"path": "[^"]*"')" '"path": "/sock/x?y=1"'
+for _ in $(seq 100); do code -H 'Host: dock.test' "http://127.0.0.1:$us/" | grep -q 200 && break; sleep 0.1; done
+expect "docker over its socket" "$(curl_ -H 'Host: dock.test' "http://127.0.0.1:$us/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+expect "admin over a socket" "$(curl_ --unix-socket "$sockdir/admin.sock" http://localhost/history | grep -c '"source":"start"') $(code --unix-socket "$sockdir/admin.sock" http://evil.test/history)" "1 403"
+expect "allium reload over a socket" "$(.build/allium reload "$work/unix.conf")" "allium: reloaded $work/unix.conf"
+kill "$upid"
+
+# TLS to backends: an upstream that trusts the test CA and checks the name
+# `localhost`, a proxy that checks against the system's roots (and fails),
+# one with `tls_verify off`, and gRPC over TLS (grpcs).
+tb=$((base + 36))
+cat > "$work/btls.conf" <<BTLS
+upstream good
+    server https://127.0.0.1:$https
+    tls_ca $work/cert.pem
+    tls_server_name localhost
+
+:$tb
+    http2 on
+    /api/good/*
+        proxy -> good
+    /api/strict/*
+        proxy -> https://127.0.0.1:$https
+    /api/loose/*
+        proxy -> https://127.0.0.1:$https
+            tls_verify off
+    /echo.Echo/*
+        proxy -> grpcs://127.0.0.1:$https
+            tls_ca $work/cert.pem
+            tls_server_name localhost
+            header_up Host localhost
+    /pp/*
+        proxy -> 127.0.0.1:$b1
+            proxy_protocol on
+            strip_prefix /pp
+BTLS
+.build/allium run "$work/btls.conf" 2>>"$work/allium.err" & tpid=$!; pids+=($tpid)
+TH="Host: localhost:$https"
+for _ in $(seq 100); do code -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | grep -q 200 && break; sleep 0.1; done
+expect "backend tls with tls_ca" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/good/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/good/x"
+expect "backend tls verified" "$(code -H "$TH" "http://127.0.0.1:$tb/api/strict/x")" "502"
+expect "backend tls_verify off" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/loose/x"
+# With no `bind`, the PROXY header names the address the client reached.
+expect "proxy protocol local address" "$(curl_ "http://127.0.0.1:$tb/pp/proxied" | cut -d' ' -f1-4,6)" "PROXY TCP4 127.0.0.1 127.0.0.1 $tb"
+expect "grpcs backend" "$("$work/grpc" call "127.0.0.1:$tb" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
+kill "$tpid"
+
+# On-demand certificates: a name the ask endpoint allows gets its own
+# certificate from the local CA at its first handshake; one it refuses
+# doesn't.
+od=$((base + 37)); oa=$((base + 38))
+python3 -c "
+import http.server as h, urllib.parse as u, sys
+class A(h.BaseHTTPRequestHandler):
+    def do_GET(s):
+        d = u.parse_qs(u.urlparse(s.path).query).get('domain', [''])[0]
+        s.send_response(200 if d.startswith('shop') else 403); s.end_headers()
+    def log_message(s, *a): pass
+h.HTTPServer(('127.0.0.1', int(sys.argv[1])), A).serve_forever()" "$oa" & pids+=($!)
+printf 'global\n    storage %s/odata\n\n:%s\n    tls internal\n        on_demand on\n        ask http://127.0.0.1:%s/check\n    respond 200 "hello {host}"\n' "$work" "$od" "$oa" > "$work/od.conf"
+.build/allium run "$work/od.conf" 2>"$work/od.err" & opid=$!; pids+=($opid)
+for _ in $(seq 100); do code -k "https://127.0.0.1:$od/" | grep -q 200 && break; sleep 0.1; done
+expect "on-demand certificate" "$(curl_ -k --resolve "shop.test:$od:127.0.0.1" "https://shop.test:$od/")" "hello shop.test"
+expect "on-demand certificate name" "$(openssl s_client -connect "127.0.0.1:$od" -servername shop.test </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[a-z.]*')" "DNS:shop.test"
+curl -sk --max-time 2 --resolve "evil.test:$od:127.0.0.1" "https://evil.test:$od/" >/dev/null 2>&1
+for _ in $(seq 30); do grep -q 'evil.test' "$work/od.err" && break; sleep 0.1; done
+expect "on-demand ask refuses" "$(grep -c 'evil.test: .*refused it (403)' "$work/od.err")" "1"
+kill "$opid"
+
+# reuse_port: two servers open the same port, and both start.
+alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
+rp=$((base + 39))
+printf 'global\n    reuse_port on\n    backlog 1024\n\n:%s\n    respond 200 "shared"\n' "$rp" > "$work/rp.conf"
+.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r1=$!; pids+=($r1)
+.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r2=$!; pids+=($r2)
+for _ in $(seq 100); do code "http://127.0.0.1:$rp/" | grep -q 200 && break; sleep 0.1; done
+sleep 0.5
+expect "reuse_port shares a port" "$(alive "$r1") $(alive "$r2") $(curl_ "http://127.0.0.1:$rp/")" "running running shared"
+kill "$r1" "$r2"
+
+# HTTP/3: a TLS port with `http3 on` advertises it with Alt-Svc and
+# answers QUIC on the same UDP port: a client Initial gets an Initial back
+# (here a refusal, since RFC 9001's sample offers no h3), and an unknown
+# version gets version negotiation.
+hq=$((base + 40))
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    respond 200 "over tls"\n' "$hq" "$work" "$work" > "$work/h3.conf"
+.build/allium run "$work/h3.conf" 2>>"$work/allium.err" & hpid=$!; pids+=($hpid)
+for _ in $(seq 100); do code --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -q 200 && break; sleep 0.1; done
+expect "http3 alt-svc" "$(curl_ -sI --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -i '^alt-svc' | tr -d '\r')" "alt-svc: h3=\":$hq\"; ma=86400"
+expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr '\n' ' ')" "initial vn "
+kill "$hpid"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
-alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
 for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; done
 expect "stopped" "$(alive "$apid")" "stopped"
 expect "stop with no server" "$(.build/allium stop "$work/allium.conf" 2>&1 >/dev/null | grep -c 'no server answered')" "1"

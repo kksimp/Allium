@@ -19,6 +19,8 @@
 | `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
+| `backlog` | `backlog NUMBER` | the global block | How many new connections each site port queues before Allium accepts them (511 by default). |
+| `reuse_port` | `reuse_port on\|off` | the global block | Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
 | `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
 | `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |
@@ -33,7 +35,7 @@
 |---|---|---|---|
 | `tls` | `tls off\|on\|internal`<br>`tls CERT KEY`<br>`tls` | a site, a stream block | HTTPS: off, automatic (on), a local CA (internal), or a certificate and key. |
 | `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
-| `http3` | `http3 on\|off` | a site | Whether HTTP/3 is offered (on by default with TLS). |
+| `http3` | `http3 on\|off` | a site | Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new). |
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
@@ -88,6 +90,9 @@
 | `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
 | `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block, an mcp block | Idle connections kept open to each backend. |
 | `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block | Whether backend certificates are verified (on by default). |
+| `tls_ca` | `tls_ca PATH` | a proxy block, an upstream block | Trust the PEM certificates in this file for backends, instead of the system's. |
+| `tls_server_name` | `tls_server_name NAME` | a proxy block, an upstream block | The name sent to TLS backends (SNI) and checked in their certificates, instead of the host. |
+| `tls_client` | `tls_client CERT KEY` | a proxy block, an upstream block | A certificate and key to present to TLS backends that ask for one. |
 | `pass_host` | `pass_host on\|off` | a proxy block, an upstream block, an mcp block | Send the client's Host header to the backend (on by default). |
 | `forwarded` | `forwarded on\|off` | a proxy block, an upstream block, an mcp block | Also send the standard Forwarded header (RFC 7239) to the backend (off by default). |
 | `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |
@@ -118,11 +123,12 @@
 | `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
 | `key` | `key PATH` | a tls block | The private key file (PEM). |
 | `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered; both by default. |
-| `ciphers` | `ciphers NAMES...` | a tls block | The TLS 1.2 cipher suites offered, in order. |
+| `ciphers` | `ciphers NAMES...` | a tls block | The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
 | `challenge` | `challenge http-01\|tls-alpn-01` | a tls block | The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443. |
-| `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
+| `on_demand` | `on_demand on\|off` | a tls block | Get a certificate for each host name at its first handshake. |
+| `ask` | `ask URL` | a tls block | With on_demand: allow a name only when this URL answers 2xx to ?domain=NAME. |
 | `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]`<br>`dns desec TOKEN`<br>`dns digitalocean TOKEN`<br>`dns route53 KEY SECRET [zone VALUE]`<br>`dns exec COMMAND` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 
 ### files blocks

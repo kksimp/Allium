@@ -33,19 +33,19 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC and gRPC-Web backends, streamed request bodies (`stream_requests`) | HTTP/3, WebSocket over HTTP/2, `grpcs://` backends |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, a local CA for `localhost`, IP addresses and `tls internal` | on-demand certificates, TLS settings for backends (`tls_verify`) |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), HTTP/3 (`http3 on`, new) | WebSocket over HTTP/2 and HTTP/3, QUIC connection migration |
+| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
-| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
+| Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314) and [#2278](https://github.com/kksimp/ail/issues/2278)) |
+| Operations | access logs, the error log (`error_log`), reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), `backlog` and `reuse_port`, Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on a child process that outlives Allium, [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314)) |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
-The settings in the "not built" column, and global settings such as
-`http3` and `error_log`, stop `allium run` with the message above.
+The settings in the "not built" column stop `allium run` with the message
+above.
 
 ## Starting, reloading and stopping
 
@@ -490,6 +490,28 @@ certificates for the same names serve clients of both kinds. TLS 1.3 is
 always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
 `protocols tls1.2, tls1.3` in a `tls` block. Sessions resume from tickets.
 
+`ciphers` in a `tls` block lists the cipher suites the port accepts, in
+Allium's order of preference: the client gets the first one listed that it
+also offers, whatever its own order, and a client that offers none of them
+is refused.
+
+```
+example.com
+    tls
+        protocols tls1.2, tls1.3
+        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384
+```
+
+The names are the IANA names (`TLS_AES_128_GCM_SHA256`,
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`) or, for TLS 1.2, the OpenSSL names
+(`ECDHE-RSA-AES128-GCM-SHA256`). Allium has the three TLS 1.3 suites and the
+six ECDHE suites with AES-GCM or ChaCha20-Poly1305 for TLS 1.2; `allium check`
+refuses any other name. A list with no suite of one version leaves that
+version's suites as they are, so a list of TLS 1.2 suites keeps TLS 1.3 at
+its defaults. The suite is chosen before the client names the site, so
+`ciphers` applies to a whole port like `client_ca`, and changing it takes a
+restart.
+
 `client_ca FILE` in a `tls` block asks clients for a certificate signed by
 one of the CAs in `FILE` (PEM), and refuses the handshake without one;
 `client_ca FILE optional` lets clients without a certificate in, but still
@@ -526,13 +548,27 @@ with `stream_requests on` the handshake is passed over and the request is
 answered over HTTP/1.1, which RFC 7540 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
-HTTP/3 is being built. QUIC's frames, packet headers and transport
-parameters, HTTP/3's frames and QPACK are written and fuzzed (the `quic`
-and `h3` modules). Protecting QUIC packets and running the TLS handshake
-inside QUIC need two things from AIL's runtime: AEAD encryption with a
-given nonce, and its TLS 1.3 handshake without TLS records
-([kksimp/ail#2291](https://github.com/kksimp/ail/issues/2291)). Until
-then, `http3 on` is refused at startup.
+HTTP/3 is new and off by default. `http3 on` in a TLS site makes its port
+also answer QUIC on the same UDP port, with the same certificates, and
+adds `Alt-Svc: h3=":443"; ma=86400` to the replies sent over TCP so that
+browsers try it:
+
+```
+example.com
+    http3 on
+    proxy -> 127.0.0.1:8080
+```
+
+Requests over HTTP/3 go through the same sites, routes and handlers as
+the others. One task owns the UDP socket and every QUIC connection on it;
+each request is answered in a task of its own. What is built: the QUIC
+handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
+cipher suite, acknowledgements, loss detection and resending with NewReno
+congestion control, flow control, and HTTP/3 requests and replies with
+QPACK's static table. Not built yet: connection migration, Retry, 0-RTT,
+key updates started by the client, a QPACK dynamic table, and WebSocket
+over HTTP/3. The packet protection is checked against RFC 9001's test
+vectors; the server has not yet been tested against a full HTTP/3 client.
 
 ## Compression
 
@@ -596,6 +632,34 @@ global
 When the file reaches `roll` or is `every` old, `access.log` becomes
 `access.log.1`, the older files move up one, and those past `keep` (5 unless
 set) are removed. The first `log` line that names a file sets its roll-over.
+
+## Error log
+
+```
+global
+    error_log /var/log/allium/error.log level warn
+```
+
+Allium's own messages, each starting `allium:`, go to standard error unless
+`error_log` names a file (added to, created if missing) or `off`. They are of
+two kinds: notes about what Allium is doing (serving, reloaded, stopping), at
+`info`, and problems (a backend that fails, a certificate that can't be
+renewed, a refused reload), at `warn`. `debug` and `info`, the default, write
+both; `warn` and `error` write only problems.
+
+A reload (`SIGHUP`, `allium reload` or a saved file with `watch on`) opens the
+file again, so a log rotated by renaming it carries on in a new file:
+
+```
+mv /var/log/allium/error.log /var/log/allium/error.log.1
+kill -HUP $(pidof allium)
+```
+
+Changing `error_log` to another file takes effect at the next reload. Going
+from a file back to `stderr` takes a restart, since standard error is then
+the file itself; Allium says so and keeps writing to the file. The file is
+opened before `user` gives root up, so it may live where only root can write;
+a reload after that opens it as the new user.
 
 ## Metrics
 
@@ -661,6 +725,12 @@ global
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
 | `max_connections` (global) | no limit | new client connections are closed at once until one ends |
 | `max_connections N per_ip M` (global) | no limit | the same for one client address with `M` open (the connection's own address, so not behind a load balancer) |
+| `backlog` (global) | 511 new connections waiting per port | the system refuses or drops new connections until Allium accepts some |
+
+`reuse_port on` in the global block opens every site port with
+`SO_REUSEPORT`, so several Allium processes (or an old and a new one) can
+listen on the same port; on Linux the kernel spreads new connections over
+them. It is refused on Windows.
 
 Request bodies are read in full (up to `max_body`) before the handler runs.
 

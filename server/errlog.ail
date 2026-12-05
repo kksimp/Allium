@@ -1,0 +1,62 @@
+## The error log (spec 3.7): `error_log PATH|stderr|off [level L]` in the
+## global block. Allium's own messages, every line that starts `allium:`,
+## go to standard error, so a file target reopens standard error on the
+## file (`io.redirect_stderr`, std.io.9), which also catches a crash report.
+## A reload (SIGHUP, the file watch) reopens the file, so a log rotated by
+## renaming it carries on in a new file.
+##
+## Allium writes two kinds of line: notes about what it is doing (serving,
+## reloaded, stopping), at `info`, and problems, at `warn`. `debug` and
+## `info` write both; `warn` and `error` write only problems.
+use config
+
+## Where the error log goes and its level, as the configuration says:
+## (`stderr`, `info`) when it says nothing.
+pub fn error_log_of(c config.Config)(str, str)
+    s := c.setting("error_log") else return ("stderr", "info")
+    (s.text("to", "stderr"), s.text("level", "info"))
+
+## Whether notes are left out at `level`.
+fn quiet_at(level str) bool
+    level == "warn" or level == "error"
+
+## The file that discards what is written to it.
+fn null_device() str
+    if (env.get("OS") else "") == "Windows_NT"
+        return "NUL"
+    "/dev/null"
+
+## Points standard error where `c` says. `reopen` reopens a file even when
+## the target is unchanged (a SIGHUP, after a log rotation). Standard error
+## that is already a file can't be given back to the terminal; going back to
+## `stderr` takes a restart, and says so.
+fn open_error_log(c config.Config, sh Shared, reopen bool) ! Fail
+    got := error_log_of(c)
+    to := got.0
+    sh.quiet.store(quiet_at(got.1))
+    was := sh.errlog.get()
+    if to == was and not reopen
+        return
+    if to == "stderr"
+        if was != "stderr"
+            return Fail(msg: "error_log stderr takes a restart; the error log stays {was}")
+        return
+    path := if to == "off" then null_device() else to
+    io.redirect_stderr(path, true) else err
+        return Fail(msg: "error_log {to}: {err}")
+    sh.errlog.set(to)
+
+## Writes the note `msg` (`allium: ...`) unless the error log's level
+## leaves notes out.
+fn note(sh Shared, msg str)
+    if not sh.quiet.load()
+        io.eprint(msg)
+
+@test fn reads_the_error_log()
+    c := config.parse("global\n    error_log /var/log/allium/error.log level warn\n", "t") else err
+        unreachable("{err}")
+    assert_eq(error_log_of(c), ("/var/log/allium/error.log", "warn"))
+    assert(quiet_at("warn") and quiet_at("error") and not quiet_at("info") and not quiet_at("debug"))
+    none_set := config.parse("example.com\n    respond 204\n", "t") else err
+        unreachable("{err}")
+    assert_eq(error_log_of(none_set), ("stderr", "info"))

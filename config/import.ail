@@ -126,6 +126,10 @@ struct Converter
     log_formats Map[str, str] = {}
     upstream_names Set[str] = Set[str]()
     cache_paths Map[str, NDir] = {}
+    ## `listen ... backlog=N` and `reuseport`, which apply to every port in
+    ## Allium (global `backlog` and `reuse_port`).
+    listen_globals List[Node] = []
+    listen_seen Set[str] = Set[str]()
 
 fn Converter.skip(mut self, d NDir, reason str)
     self.unmapped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
@@ -223,6 +227,8 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         global.extend(h.0)
         upstreams.extend(h.1)
         sites.extend(h.2)
+    for n in self.listen_globals
+        global.push(n)
     mut out := List[Node]()
     if global.len() > 0
         out.push(node([word("global")], global))
@@ -577,6 +583,11 @@ fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDi
         port := port_text.to_int() else 80
         ssl := l.args[1..].contains("ssl") or l.args[1..].contains("quic")
         for opt in l.args[1..]
+            if opt == "reuseport" and self.listen_seen.add("reuse_port")
+                self.listen_globals.push(self.mapped(l, ["reuse_port", "on"]))
+            if b := opt.strip_prefix("backlog=")
+                if self.listen_seen.add("backlog")
+                    self.listen_globals.push(self.mapped(l, ["backlog", b]))
             if not [
                 "ssl",
                 "http2",
@@ -735,6 +746,12 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             )
             "proxy_next_upstream_tries" => proxy_kids.push(self.mapped(d, ["retries", a[0]]))
             "proxy_ssl_verify" => proxy_kids.push(self.mapped(d, ["tls_verify", a[0]]))
+            "proxy_ssl_trusted_certificate" => proxy_kids.push(self.mapped(d, ["tls_ca", a[0]]))
+            "proxy_ssl_name" =>
+                if a[0].contains("$")
+                    self.drop(d, "the value uses a variable Allium doesn't have")
+                else
+                    proxy_kids.push(self.mapped(d, ["tls_server_name", a[0]]))
             "proxy_buffering" =>
                 if a.len() > 0 and a[0] == "off"
                     proxy_kids.push(self.mapped(d, ["stream", "on"]))
@@ -842,10 +859,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                         self.drop(d, "Allium does not offer {p}, which is insecure")
                 if vs.len() > 0
                     tls_kids.push(self.mapped(d, cat(["protocols"], commas(vs))))
-            "ssl_ciphers" => tls_kids.push(self.mapped(d, cat(
-                ["ciphers"],
-                commas(a[0].split(":").filter(|c| c != "" and not c.starts_with("!"))),
-            )))
+            "ssl_ciphers" =>
+                # Only the suites Allium's TLS has; OpenSSL's aliases (HIGH,
+                # aNULL) and other suites are left out, and with none left
+                # the line is dropped for Allium's own choice.
+                kept := a[0].split(":").filter(|c| CIPHERS.contains(c))
+                if kept.len() == 0
+                    self.drop(
+                        d,
+                        "none of these ciphers is one Allium's TLS has; Allium's defaults apply",
+                    )
+                else
+                    tls_kids.push(self.mapped(d, cat(["ciphers"], commas(kept))))
             "ssl_stapling" => tls_kids.push(self.mapped(d, ["ocsp", a[0]]))
             "ssl_client_certificate" => tls_kids.push(self.mapped(d, ["client_ca", a[0]]))
             "ssl_verify_client" =>

@@ -22,10 +22,6 @@ pub struct AutoCert
 
 ## The automatic certificates a plan needs, one per set of names.
 pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
-    dir := text_of_global(c, "acme_ca", "url", stdacme.LETS_ENCRYPT)
-    root := storage_root(c)
-    email := text_of_global(c, "email", "str", "")
-    contacts := if email == "" then List[str]() else ["mailto:{email}"]
     mut out := List[AutoCert]()
     for p in plan.ports
         for cert in p.certs
@@ -34,15 +30,40 @@ pub fn auto_certs(c config.Config, plan route.Plan) List[AutoCert]
             names := auto_names(cert)
             if names.len() == 0 or out.any(|a| a.names == names)
                 continue
-            out.push(AutoCert(
-                names: names,
-                directory: dir,
-                root: root,
-                contacts: contacts,
-                dns: cert.dns,
-                challenge: cert.challenge,
-            ))
+            out.push(auto_cert_for(c, names, cert))
     out
+
+## The automatic certificate for `names`, from the source `cert`.
+pub fn auto_cert_for(c config.Config, names List[str], cert route.Cert) AutoCert
+    email := text_of_global(c, "email", "str", "")
+    AutoCert(
+        names: names,
+        directory: text_of_global(c, "acme_ca", "url", stdacme.LETS_ENCRYPT),
+        root: storage_root(c),
+        contacts: if email == "" then List[str]() else ["mailto:{email}"],
+        dns: cert.dns,
+        challenge: cert.challenge,
+    )
+
+## The ACME account that gets `a`.
+fn issuer_of(a AutoCert) acme.Issuer
+    acme.Issuer(
+        directory: a.directory,
+        contacts: a.contacts,
+        eab_kid: "",
+        eab_hmac: "",
+        agree: true,
+        options: stdacme.options(),
+    )
+
+## How `a`'s challenges are answered: DNS-01 through its provider, else
+## TLS-ALPN-01 on the listeners of `w`, else HTTP-01 on port 80.
+fn solver_for(a AutoCert, w Certs, sh Shared) stdacme.Solver
+    if a.dns.provider != ""
+        return dns_solver(a.dns, dns01.default_env())
+    if a.challenge == "tls-alpn-01"
+        return alpn_solver(w, sh)
+    stdacme.Solver(kind: "http-01", present: |p| present(sh, p), cleanup: |p| cleanup(sh, p))
 
 ## The names an automatic certificate is obtained for: all public names
 ## through DNS-01; through HTTP-01, all but wildcards, which only DNS-01 can
@@ -90,20 +111,6 @@ pub fn acme_loop(
     waiting List[int],
     sh Shared,
 )
-    http01 := stdacme.Solver(
-        kind: "http-01",
-        present: |p| present(sh, p),
-        cleanup: |p| cleanup(sh, p),
-    )
-    denv := dns01.default_env()
-    iss_of := |a AutoCert| acme.Issuer(
-        directory: a.directory,
-        contacts: a.contacts,
-        eab_kid: "",
-        eab_hmac: "",
-        agree: true,
-        options: stdacme.options(),
-    )
     mut listeners := open
     mut indexes := open_ports
     mut pending := waiting
@@ -120,18 +127,22 @@ pub fn acme_loop(
         # New names may already have stored certificates to load.
         mut changed := now_names != served
         served = now_names
-        for a in auto
+        # Names got on demand (ondemand.ail) are renewed here too.
+        mut every := auto
+        for d in sh.demand.get()
+            if a := d.auto
+                every.push(a)
+        for a in every
             if sh.stopping.load()
                 break
-            solver := if a.dns.provider
-                != "" then dns_solver(a.dns, denv) elif a.challenge
-                == "tls-alpn-01" then alpn_solver(
-                    Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes),
-                    sh,
-                ) else http01
+            solver := solver_for(
+                a,
+                Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes),
+                sh,
+            )
             r := acme.ensure(
                 acme.open(a.root),
-                iss_of(a),
+                issuer_of(a),
                 a.names,
                 solver,
                 time.now_ms() / 1000,
@@ -147,6 +158,9 @@ pub fn acme_loop(
                 local := internal_names(x)
                 if local.len() > 0 and internal_due(root, local)
                     changed = true
+        for d in sh.demand.get()
+            if d.auto == none and internal_due(root, [d.name])
+                changed = true
         if changed
             swap_certs(Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes), sh)
             mut still := List[int]()
@@ -165,7 +179,9 @@ pub fn acme_loop(
                 indexes.push(idx)
                 for _ in 0..ACCEPTORS
                     g.add(spawn accept_loop(l, idx, sh))
-                io.eprint("allium: serving port {port.port}")
+                if wants_demand(port)
+                    g.add(spawn demand_loop(l, idx, c, sh))
+                note(sh, "allium: serving port {port.port}")
             pending = still
         pause := if pending.len() > 0 then 60000 else 3600000
         names := [a.names.join(",") for a in auto]
@@ -200,6 +216,7 @@ fn swap_certs(w Certs, sh Shared)
         mut certs := tls_certs(port, w.auto, root) else err
             io.eprint("allium: port {port.port}: {err}")
             continue
+        certs.extend(demand_pairs(sh, port.port, root))
         if certs.len() == 0
             continue
         for x in alpn

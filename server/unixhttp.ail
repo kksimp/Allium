@@ -1,0 +1,90 @@
+## HTTP/1.1 requests to a Unix socket, for providers whose API listens on
+## one (`provider docker unix:/var/run/docker.sock`). A URL `unix:PATH/REST`
+## names the socket at the first prefix of PATH that is not a directory and
+## asks it for `/REST`. Every other URL goes to `net.request`.
+use http1
+use msg
+use std.url
+
+## Bodies over this are refused.
+UNIX_MAX := 67108864
+
+## `net.request`, or the request over a Unix socket for a `unix:` URL.
+fn web_request(method str, url str, o net.Options) net.Response ! net.NetError
+    if not url.starts_with("unix:")
+        got := net.request(method, url, o)?
+        return got
+    split := socket_split(url.slice(5, url.len())) else return net.NetError(
+        url: url,
+        kind: net.NetKind.NotFound,
+        message: "no Unix socket in {url}",
+    )
+    unix_request(method, split.0, split.1, o) else err
+        return net.NetError(url: url, kind: net.NetKind.Other, message: err.msg)
+
+## The socket path and the request target of `rest` (`/run/x.sock/a?b`):
+## the first prefix that exists and is not a directory, and what follows it.
+fn socket_split(rest str)(str, str)?
+    parts := rest.split("/")
+    mut at := ""
+    for i in 1..parts.len()
+        at = "{at}/{parts[i]}"
+        meta := fs.metadata(at) else return none
+        if not meta.is_dir
+            tail := parts.slice(i + 1, parts.len()).join("/")
+            return (at, "/{tail}")
+    none
+
+fn unix_request(method str, sock str, target str, o net.Options) net.Response ! Fail
+    conn := net.connect_unix_within(sock, o.timeout_ms) else err
+        return Fail(msg: "{err}")
+    defer conn.close()
+    conn.set_timeout(o.timeout_ms)
+    mut hs := [
+        msg.Header(name: "host", value: "localhost"),
+        msg.Header(name: "connection", value: "close"),
+    ]
+    for k, v in o.headers
+        hs.push(msg.Header(name: k, value: v))
+    if o.body != ""
+        hs.push(msg.Header(name: "content-length", value: "{o.body.to_bytes().len()}"))
+    mut q := target
+    if o.query.len() > 0
+        sep := if q.contains("?") then "&" else "?"
+        q = "{q}{sep}{["{url.encode(k)}={url.encode(v)}" for k, v in o.query].join("&")}"
+    conn.write_bytes(http1.request_head(method, q, hs)) else err
+        return Fail(msg: "{err}")
+    if o.body != ""
+        conn.write(o.body) else err
+            return Fail(msg: "{err}")
+    mut rd := http1.reader(conn)
+    rd.read_ms = o.timeout_ms
+    got := rd.head_bytes(65536, false) else err
+        return Fail(msg: "{err}")
+    head := got else return Fail(msg: "the socket closed before answering")
+    r := http1.parse_response(head, method) else err
+        return Fail(msg: "{err}")
+    mut body := b""
+    if r.until_close
+        mut out := List[u8]()
+        while true
+            piece := rd.piece(UNIX_MAX) else break
+            if piece.len() == 0
+                break
+            out.push_bytes(piece)
+        body = bytes.from_list(out)
+    else
+        body = rd.read_body(r.framing, UNIX_MAX) else err
+            return Fail(msg: "{err}")
+    mut headers := Map[str, str]()
+    for h in r.headers
+        headers[h.name] = h.value
+    net.Response(status: r.status, headers: headers, body: body.text())
+
+@needs(fs) @test fn splits_socket_urls()
+    dir := test.temp_dir()
+    fs.write_text("{dir}/api.sock", "") else err
+        unreachable("{err}")
+    got := socket_split("{dir}/api.sock/containers/json?all=1") else unreachable("no split")
+    assert_eq(got, ("{dir}/api.sock", "/containers/json?all=1"))
+    assert(socket_split("{dir}/nothing/here") == none)

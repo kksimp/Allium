@@ -28,8 +28,15 @@ pub struct Port
     pub client_ca str = ""
     pub client_optional bool = false
     seen_ca bool = false
+    ## The cipher suites every site on this TLS port accepts (`ciphers`), in
+    ## order; empty for AIL's defaults. The sites of one port must agree.
+    pub ciphers List[str] = []
+    seen_ciphers bool = false
     ## The certificates of the TLS sites on this port.
     pub certs List[Cert] = []
+    ## Whether a TLS site on this port has `http3 on`: the port also
+    ## answers QUIC on UDP and advertises it with Alt-Svc.
+    pub http3 bool = false
 
 pub struct Wild
     pub suffix str
@@ -50,6 +57,10 @@ pub struct Cert
     pub challenge str = "http-01"
     ## Whether OCSP answers are stapled to it (`ocsp` in the tls block).
     pub ocsp bool = true
+    ## `on_demand on`: a name its sites answer gets a certificate of its own
+    ## at its first handshake, once `ask` (a URL, or "" for none) allows it.
+    pub on_demand bool = false
+    pub ask str = ""
 
 ## A DNS provider for DNS-01 challenges.
 pub struct Dns
@@ -102,8 +113,12 @@ pub fn build_plan(c config.Config) Plan ! str
             else
                 p.ports[pi].exact[a.host] = si
             if a.https
+                if h3 := s.setting("http3")
+                    if h3.on("bool", false)
+                        p.ports[pi].http3 = true
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
                 _ := p.ports[pi].set_client_ca(tls_set)?
+                _ := p.ports[pi].set_ciphers(tls_set)?
             if a.redirect_http
                 ri := p.port_index(80, false)?
                 if a.host != "" and not p.ports[ri].exact.contains(a.host)
@@ -136,12 +151,33 @@ fn Port.add_cert(mut self, host str, c Cert)
             and have.key == c.key
             and have.dns == c.dns
             and have.challenge == c.challenge
+            and have.on_demand == c.on_demand
+            and have.ask == c.ask
             if not have.names.contains(host)
                 have.names.push(host)
             return
     mut nc := c
     nc.names = [host]
     self.certs.push(nc)
+
+## The on-demand certificate source that covers `name` on this port: the
+## one of the site that answers it, if that site has `on_demand on`.
+pub fn Port.demand_cert(self, name str) Cert?
+    site := self.site_for(name)
+    if site < 0 or site == REDIRECT
+        return none
+    mut host := ""
+    if self.exact.get(name) == site
+        host = name
+    else
+        for w in self.wild
+            if w.site == site and name.ends_with(w.suffix)
+                host = "*{w.suffix}"
+                break
+    for c in self.certs
+        if c.on_demand and c.names.contains(host)
+            return c
+    none
 
 ## Records the `client_ca` of a site on this port; every site of the port
 ## must ask the same.
@@ -159,6 +195,19 @@ fn Port.set_client_ca(mut self, t config.Setting?) bool ! str
     self.seen_ca = true
     true
 
+## Records the `ciphers` of a site on this port; every site of the port
+## must accept the same, since the suite is chosen before the site is known.
+fn Port.set_ciphers(mut self, t config.Setting?) bool ! str
+    mut names := List[str]()
+    if tt := t
+        if st := config.find(tt.children, "ciphers")
+            names = st.texts("names")
+    if self.seen_ciphers and names != self.ciphers
+        return "the sites on port {self.port} list different ciphers; ciphers applies to the whole port"
+    self.ciphers = names
+    self.seen_ciphers = true
+    true
+
 ## The certificate source a site's `tls` setting names, with its `ocsp`
 ## choice.
 fn cert_of(t config.Setting?) Cert
@@ -166,6 +215,10 @@ fn cert_of(t config.Setting?) Cert
     if s := t
         if o := config.find(s.children, "ocsp")
             c.ocsp = o.on("bool", true)
+        if d := config.find(s.children, "on_demand")
+            c.on_demand = d.on("bool", false)
+        if a := config.find(s.children, "ask")
+            c.ask = a.text("url", "")
     c
 
 fn cert_source(t config.Setting?) Cert
@@ -308,3 +361,12 @@ fn text_of(ch Chosen) str
     assert_eq((ocean.provider, ocean.token), ("digitalocean", "DOTOKEN"))
     hook := cert_of(config.find(c.sites[2].settings, "tls")).dns
     assert_eq((hook.provider, hook.command), ("exec", "/usr/local/bin/dns-hook"))
+
+@test fn ciphers_apply_per_port()
+    two := "https://a.test\n    tls\n        ciphers TLS_AES_256_GCM_SHA384\n    respond 204\n\nhttps://b.test\n    tls\n        ciphers TLS_AES_128_GCM_SHA256\n    respond 204\n"
+    c := config.parse(two, "t") else err
+        unreachable("{err}")
+    _ := build_plan(c) else err
+        assert(err.contains("ciphers applies to the whole port"))
+        return
+    unreachable("two sites on one port with different ciphers were taken")
