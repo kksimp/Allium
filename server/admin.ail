@@ -84,7 +84,10 @@ fn admin_problem(c config.Config) str
 ## Whether only this machine can reach `at`: a loopback address, or a Unix
 ## socket (whose file permissions say who may connect).
 fn loopback(at str) bool
-    at.starts_with("unix:") or at.starts_with("127.") or at.starts_with("localhost:") or at.starts_with("[::1]:")
+    at.starts_with("unix:")
+        or at.starts_with("127.")
+        or at.starts_with("localhost:")
+        or at.starts_with("[::1]:")
 
 ## An open admin listener and its settings.
 struct AdminListen

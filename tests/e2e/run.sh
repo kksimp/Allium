@@ -960,7 +960,7 @@ printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    respond 
 .build/allium run "$work/h3.conf" 2>>"$work/allium.err" & hpid=$!; pids+=($hpid)
 for _ in $(seq 100); do code --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -q 200 && break; sleep 0.1; done
 expect "http3 alt-svc" "$(curl_ -sI --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -i '^alt-svc' | tr -d '\r')" "alt-svc: h3=\":$hq\"; ma=86400"
-expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr '\n' ' ')" "initial vn "
+expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr '\n' ' ')" "initial initial vn "
 kill "$hpid"
 
 # allium stop: the server finishes and exits.

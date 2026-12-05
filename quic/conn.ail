@@ -455,17 +455,25 @@ pub fn Conn.poll(mut self, now int) List[bytes]
         self.bytes_out += d.len()
     out
 
-## One datagram with a CONNECTION_CLOSE in the highest space with keys.
+## One datagram with a CONNECTION_CLOSE in every space with keys: the
+## client may not have the newer keys yet, so before the handshake is done
+## the close goes in each of them (RFC 9000 10.2.3).
 fn Conn.close_datagram(mut self, close Frame, now int) bytes
-    mut sp := APP
-    while sp > 0 and (self.spaces[sp].tx == none or self.spaces[sp].discarded)
-        sp -= 1
-    mut f := close
-    # Before 1-RTT an application close is sent as a transport one
-    # (RFC 9000 10.2.3).
-    if sp != APP and is_app_close(close)
-        f = Frame.ConnectionClose(app: false, code: APPLICATION_ERROR, frame_type: 0, reason: "")
-    self.packet(sp, [f], 0, now)
+    mut d := List[u8]()
+    for sp in 0..3
+        if self.spaces[sp].tx == none or self.spaces[sp].discarded
+            continue
+        mut f := close
+        # Before 1-RTT an application close is sent as a transport one.
+        if sp != APP and is_app_close(close)
+            f = Frame.ConnectionClose(
+                app: false,
+                code: APPLICATION_ERROR,
+                frame_type: 0,
+                reason: "",
+            )
+        d.push_bytes(self.packet(sp, [f], 0, now))
+    bytes.from_list(d)
 
 ## The next datagram: a packet from each space that has something to send,
 ## coalesced (RFC 9000 12.2). Empty when nothing is due.

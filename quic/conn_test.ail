@@ -68,6 +68,108 @@
         Frame.Crypto(_, data) => data.len()
         _ => 0
 
+## A ClientHello too big for one packet comes in two Initial packets, in
+## two datagrams padded with zeros after the packet; the server keeps the
+## first part and answers once it has the whole message, whichever part
+## comes first (RFC 9000 19.6).
+@needs(net.serve) @test fn answers_a_client_hello_split_across_initials() !
+    for cut in [1, 3, 4, 5, 300, 1100, 1530, 1540]
+        for first_half in [true, false]
+            split_case(cut, first_half)?
+
+fn split_case(cut int, first_half bool) ! QuicError
+    certs := [net.TlsCert(cert: test_pem(), key: test_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"]) else err
+        unreachable("{err}")
+    defer l.close()
+    d := rfc_client_initial()
+    hs := split_datagram(d, CID_LEN)?
+    client, server := initial_keys(hs[0].dcid)
+    hello := padded(client_hello(d, hs[0], client)?, 1500)
+    a := client_initial(hs[0], 0, Frame.Crypto(offset: 0, data: hello[0..cut]), client)
+    b := client_initial(hs[0], 1, Frame.Crypto(offset: cut, data: hello[cut..hello.len()]), client)
+    one := if first_half then a else b
+    two := if first_half then b else a
+    mut c := accept(l, split_datagram(one, CID_LEN)?[0], "127.0.0.1:4433", ["alpn"], 1000)?
+    c.on_datagram(one, 1000)
+    assert(not c.closed)
+    assert(not c.poll(1500).any(|dg| has_crypto(dg, hs[0].dcid, server)))
+    c.on_datagram(two, 2000)
+    assert(not c.closed)
+    out := c.poll(2500)
+    assert(out.len() > 0)
+    assert(has_crypto(out[0], hs[0].dcid, server))
+
+## `hello` with a padding extension (RFC 7685) of `n` bytes, so it needs
+## more than one packet, like a ClientHello with a post-quantum key share.
+fn padded(hello bytes, n int) bytes
+    mut h := hello.to_list()
+    # type(1) length(3) version(2) random(32), then the session id, the
+    # cipher suites and the compression methods, then the extensions.
+    mut at := 4 + 2 + 32
+    at += 1 + h[at].to_int()
+    at += 2 + ((h[at].to_int() << 8) | h[at + 1].to_int())
+    at += 1 + h[at].to_int()
+    ext := ((h[at].to_int() << 8) | h[at + 1].to_int()) + 4 + n
+    h[at] = (ext >> 8).to_u8()
+    h[at + 1] = (ext & 255).to_u8()
+    for b in [0, 21, n >> 8, n & 255]
+        h.push(b.to_u8())
+    for _ in 0..n
+        h.push(0.to_u8())
+    body := h.len() - 4
+    h[1] = (body >> 16).to_u8()
+    h[2] = ((body >> 8) & 255).to_u8()
+    h[3] = (body & 255).to_u8()
+    bytes.from_list(h)
+
+## The ClientHello in the CRYPTO frame of a client Initial.
+fn client_hello(d bytes, h Header, k Keys) bytes ! QuicError
+    o := unprotect(d, h, k, -1)?
+    for f in parse_frames(o.payload)?
+        if crypto_len(f) > 0
+            return crypto_data(f)
+    b""
+
+@allow("expr.match.3") fn crypto_data(f Frame) bytes
+    match f
+        Frame.Crypto(_, data) => data
+        _ => b""
+
+## A client Initial with packet number `pn` carrying `f`, in a datagram
+## padded to 1200 bytes with zeros after the packet, as aioquic does.
+fn client_initial(h Header, pn int, f Frame, k Keys) bytes
+    mut head := List[u8]()
+    head.push((128 | 64 | 3).to_u8())
+    for b in [0, 0, 0, 1]
+        head.push(b.to_u8())
+    head.push(h.dcid.len().to_u8())
+    head.push_bytes(h.dcid)
+    head.push(h.scid.len().to_u8())
+    head.push_bytes(h.scid)
+    head.push(0.to_u8())
+    payload := frames_bytes([f])
+    n := 4 + payload.len() + 16
+    head.push((64 | (n >> 8)).to_u8())
+    head.push((n & 255).to_u8())
+    for s in [24, 16, 8, 0]
+        head.push(((pn >> s) & 255).to_u8())
+    mut d := protect(bytes.from_list(head), 4, pn, payload, k).to_list()
+    while d.len() < 1200
+        d.push(0.to_u8())
+    bytes.from_list(d)
+
+## Whether datagram `dg` from the server holds an Initial with CRYPTO data.
+fn has_crypto(dg bytes, odcid bytes, server Keys) bool
+    hs := split_datagram(dg, CID_LEN) else return false
+    for h in hs
+        if h.kind == Kind.Initial
+            o := unprotect(dg, h, server, -1) else continue
+            fs := parse_frames(o.payload) else continue
+            if fs.any(|f| crypto_len(f) > 0)
+                return true
+    false
+
 fn rfc_client_initial() bytes
     hex := [
         "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936b47d92ec356c",

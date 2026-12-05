@@ -95,6 +95,9 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 u.send_to(hc.q.peer, dg) else break
             if hc.q.closed
                 gone.push(key)
+                e := hc.q.error
+                if e != "" and e != "idle" and not e.starts_with("the client closed")
+                    io.eprint("allium: http3: {hc.q.peer}: {e}")
             conns[key] = hc
         for key in gone
             if hc := conns.get(key)

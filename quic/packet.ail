@@ -97,12 +97,18 @@ fn bad_packet(reason str) QuicError
 
 ## The headers of every packet coalesced in datagram `d` (RFC 9000 12.2):
 ## long header packets carry their length; a short header packet runs to
-## the end.
+## the end. Bytes after the first packet that are not a packet end the
+## list: clients may pad a datagram with zeros after its last packet.
 pub fn split_datagram(d bytes, short_cid int) List[Header] ! QuicError
     mut out := List[Header]()
     mut at := 0
     while at < d.len()
-        mut h := parse_header(d, at, short_cid)?
+        if out.len() > 0 and d[at].to_int() == 0
+            break
+        mut h := parse_header(d, at, short_cid) else err
+            if out.len() > 0
+                break
+            return err
         h.start = at
         out.push(h)
         if h.end <= at
@@ -138,6 +144,19 @@ pub fn version_negotiation(client_dcid bytes, client_scid bytes) bytes
     assert_eq(hs[0].end - hs[0].pn_at, 5)
     assert(hs[1].kind == Kind.OneRtt)
     assert_eq(hs[1].dcid, b"12345678")
+
+## aioquic pads a datagram with zeros after its last packet; the zeros are
+## not a packet, and the packet before them still counts.
+@test fn zeros_after_the_last_packet()
+    d := b"\xc3\x00\x00\x00\x01\x08abcdefgh\x00\x00\x05PPPPP\x00\x00\x00\x00"
+    hs := split_datagram(d, 8) else err
+        unreachable("{err}")
+    assert_eq(hs.len(), 1)
+    assert_eq(hs[0].end, d.len() - 4)
+    # Bytes after a packet that do not parse end the list too.
+    junk := split_datagram(d[0..d.len() - 4].concat(b"\x40"), 8) else err
+        unreachable("{err}")
+    assert_eq(junk.len(), 1)
 
 @test fn version_negotiation_swaps_ids()
     vn := version_negotiation(b"dd", b"sss")
