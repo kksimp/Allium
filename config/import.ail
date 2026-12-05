@@ -126,6 +126,10 @@ struct Converter
     log_formats Map[str, str] = {}
     upstream_names Set[str] = Set[str]()
     cache_paths Map[str, NDir] = {}
+    ## `listen ... backlog=N` and `reuseport`, which apply to every port in
+    ## Allium (global `backlog` and `reuse_port`).
+    listen_globals List[Node] = []
+    listen_seen Set[str] = Set[str]()
 
 fn Converter.skip(mut self, d NDir, reason str)
     self.unmapped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
@@ -223,6 +227,8 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         global.extend(h.0)
         upstreams.extend(h.1)
         sites.extend(h.2)
+    for n in self.listen_globals
+        global.push(n)
     mut out := List[Node]()
     if global.len() > 0
         out.push(node([word("global")], global))
@@ -577,6 +583,11 @@ fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDi
         port := port_text.to_int() else 80
         ssl := l.args[1..].contains("ssl") or l.args[1..].contains("quic")
         for opt in l.args[1..]
+            if opt == "reuseport" and self.listen_seen.add("reuse_port")
+                self.listen_globals.push(self.mapped(l, ["reuse_port", "on"]))
+            if b := opt.strip_prefix("backlog=")
+                if self.listen_seen.add("backlog")
+                    self.listen_globals.push(self.mapped(l, ["backlog", b]))
             if not [
                 "ssl",
                 "http2",

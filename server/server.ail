@@ -226,6 +226,8 @@ pub BUILT := {
     "pass_host",
     "ocsp",
     "on_demand",
+    "backlog",
+    "reuse_port",
     "ask",
     "forwarded",
     "fail_after",
@@ -396,6 +398,16 @@ fn geo_problem(c config.Config) str
     ""
 
 ## The `bind` address, or every IPv4 address.
+## The options every port opens with (std.net.103): `backlog` and
+## `reuse_port`.
+fn listen_opts(c config.Config) net.ListenOptions
+    mut o := net.listen_options()
+    if b := c.setting("backlog")
+        o.backlog = b.int("int", o.backlog)
+    if r := c.setting("reuse_port")
+        o.reuse_port = r.on("bool", false)
+    o
+
 fn bind_host(c config.Config) str
     b := c.setting("bind") else return "0.0.0.0"
     b.text("host", "0.0.0.0")
@@ -777,7 +789,7 @@ fn check_runner(ch Channel[CheckJob])
 fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool) net.Listener ! str
     addr := "{bind_host(c)}:{port.port}"
     if not port.tls
-        l := net.listen(addr) else err
+        l := net.listen_with(addr, listen_opts(c)) else err
             return "can't listen on {addr}: {err}"
         return l
     mut certs := tls_certs(port, auto, storage_root(c))?
@@ -794,7 +806,11 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
-    l := net.listen_tls_certs(addr, certs, alpn) else err
+    # A plain listener with the port options, then TLS (std.net.114).
+    l := net.listen_with(addr, listen_opts(c)) else err
+        return "can't listen on {addr}: {err}"
+    l.start_tls(certs, alpn) else err
+        l.close()
         return "can't listen with TLS on {addr}: {err}"
     if wants_tls12(c)
         l.allow_tls12(true) else err

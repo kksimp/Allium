@@ -940,9 +940,19 @@ for _ in $(seq 30); do grep -q 'evil.test' "$work/od.err" && break; sleep 0.1; d
 expect "on-demand ask refuses" "$(grep -c 'evil.test: .*refused it (403)' "$work/od.err")" "1"
 kill "$opid"
 
+# reuse_port: two servers open the same port, and both start.
+alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
+rp=$((base + 39))
+printf 'global\n    reuse_port on\n    backlog 1024\n\n:%s\n    respond 200 "shared"\n' "$rp" > "$work/rp.conf"
+.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r1=$!; pids+=($r1)
+.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r2=$!; pids+=($r2)
+for _ in $(seq 100); do code "http://127.0.0.1:$rp/" | grep -q 200 && break; sleep 0.1; done
+sleep 0.5
+expect "reuse_port shares a port" "$(alive "$r1") $(alive "$r2") $(curl_ "http://127.0.0.1:$rp/")" "running running shared"
+kill "$r1" "$r2"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
-alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
 for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; done
 expect "stopped" "$(alive "$apid")" "stopped"
 expect "stop with no server" "$(.build/allium stop "$work/allium.conf" 2>&1 >/dev/null | grep -c 'no server answered')" "1"

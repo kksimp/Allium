@@ -41,6 +41,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    # A health check may close before reading the whole reply.
+    def handle_error(self, request, client_address):
+        pass
+
     daemon_threads = True
 
 

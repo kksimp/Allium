@@ -100,7 +100,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 
 | nginx | Allium |
 |---|---|
-| `listen`, `server_name` | the site's addresses |
+| `listen`, `server_name` | the site's addresses; `backlog=N` and `reuseport` become the global `backlog` and `reuse_port` |
 | `root`, `index`, `try_files` | `root`, `index`, `try` |
 | `location = /x`, `location /x/`, `location ^~ /x/` | routes `/x`, `/x/*` |
 | `location ~ re`, `location ~* re` | routes `~ re`, `~* re` |

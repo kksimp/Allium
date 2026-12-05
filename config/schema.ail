@@ -88,6 +88,8 @@ fn all_specs() List[Spec]
         s("max_connections", "GT", ["int [per_ip int]"], "The most client connections open at once, in all and (global only) from one address."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
+        s("backlog", "G", ["int"], "How many new connections each site port queues before Allium accepts them (511 by default)."),
+        s("reuse_port", "G", ["bool"], "Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS)."),
         s("grace", "G", ["duration"], "How long a reload or shutdown waits for requests in flight."),
         # Timeouts and limits.
         s("read_timeout", "GSPUM", ["duration"], "How long to wait for the client's request body, or for a backend's response."),

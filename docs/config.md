@@ -426,6 +426,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
+| `backlog` | `backlog NUMBER` | the global block | How many new connections each site port queues before Allium accepts them (511 by default). |
+| `reuse_port` | `reuse_port on\|off` | the global block | Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
 | `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
 | `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |

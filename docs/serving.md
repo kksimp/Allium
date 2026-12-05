@@ -38,7 +38,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
-| Operations | access logs, the error log (`error_log`), reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314) and [#2278](https://github.com/kksimp/ail/issues/2278)) |
+| Operations | access logs, the error log (`error_log`), reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), `backlog` and `reuse_port`, Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on a child process that outlives Allium, [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314)) |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
@@ -711,6 +711,12 @@ global
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
 | `max_connections` (global) | no limit | new client connections are closed at once until one ends |
 | `max_connections N per_ip M` (global) | no limit | the same for one client address with `M` open (the connection's own address, so not behind a load balancer) |
+| `backlog` (global) | 511 new connections waiting per port | the system refuses or drops new connections until Allium accepts some |
+
+`reuse_port on` in the global block opens every site port with
+`SO_REUSEPORT`, so several Allium processes (or an old and a new one) can
+listen on the same port; on Linux the kernel spreads new connections over
+them. It is refused on Windows.
 
 Request bodies are read in full (up to `max_body`) before the handler runs.
 

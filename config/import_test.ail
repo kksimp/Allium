@@ -96,3 +96,9 @@ fn reference(name str) str
     assert(r.text.contains("tls_ca /etc/ca.pem"))
     assert(r.text.contains("tls_server_name api.internal"))
     assert_eq(r.unmapped.len(), 0)
+
+@test fn maps_listen_backlog_and_reuseport() !
+    text := "http \{ server \{ listen 80 backlog=4096 reuseport; location / \{ return 200; } } }\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert(r.text.contains("global\n    backlog 4096\n    reuse_port on\n"))
+    assert_eq(r.unmapped.len(), 0)
