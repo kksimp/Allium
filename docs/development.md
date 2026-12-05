@@ -37,6 +37,8 @@ takes about a minute. It prints each step and every failure, and ends with
 `tools/test.sh e2e` only the end-to-end ones. `tests/acme/run.sh` is run on
 its own: it downloads Pebble and dnspython on first use, then gets a wildcard
 certificate through DNS-01 and serves HTTPS with it.
+`tests/h3/run.sh` is run on its own too: it installs aioquic in a throwaway
+virtual environment and asks a running Allium for replies over HTTP/3.
 
 ### The AIL toolchain
 

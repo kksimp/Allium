@@ -101,7 +101,7 @@ fn all_specs() List[Spec]
         # Sites.
         blk("tls", "ST", "X", ["mode:off|on|internal", "cert:path key:path", "[]"], "HTTPS: off, automatic (on), a local CA (internal), or a certificate and key."),
         s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),
-        s("http3", "S", ["bool"], "Whether HTTP/3 is offered (on by default with TLS)."),
+        s("http3", "S", ["bool"], "Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new)."),
         s("hsts", "S", ["max_age:duration|off"], "Send Strict-Transport-Security with this max-age."),
         # Handlers.
         s("root", "SRA", ["path"], "The directory files are served from."),

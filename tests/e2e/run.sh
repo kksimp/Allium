@@ -951,6 +951,18 @@ sleep 0.5
 expect "reuse_port shares a port" "$(alive "$r1") $(alive "$r2") $(curl_ "http://127.0.0.1:$rp/")" "running running shared"
 kill "$r1" "$r2"
 
+# HTTP/3: a TLS port with `http3 on` advertises it with Alt-Svc and
+# answers QUIC on the same UDP port: a client Initial gets an Initial back
+# (here a refusal, since RFC 9001's sample offers no h3), and an unknown
+# version gets version negotiation.
+hq=$((base + 40))
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    respond 200 "over tls"\n' "$hq" "$work" "$work" > "$work/h3.conf"
+.build/allium run "$work/h3.conf" 2>>"$work/allium.err" & hpid=$!; pids+=($hpid)
+for _ in $(seq 100); do code --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -q 200 && break; sleep 0.1; done
+expect "http3 alt-svc" "$(curl_ -sI --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -i '^alt-svc' | tr -d '\r')" "alt-svc: h3=\":$hq\"; ma=86400"
+expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr '\n' ' ')" "initial vn "
+kill "$hpid"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; done

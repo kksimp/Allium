@@ -137,6 +137,7 @@ pub BUILT := {
     "challenge",
     "tls",
     "http2",
+    "http3",
     "hsts",
     "cert",
     "key",
@@ -492,6 +493,11 @@ fn serve(
                 o.l.close()
             return 1
         opened.push(Open(l: l, index: i))
+    h3s := open_h3(c, plan, opened) else err
+        io.eprint("allium: {err}")
+        for o in opened
+            o.l.close()
+        return 1
     streams := open_streams(c) else err
         io.eprint("allium: {err}")
         for o in opened
@@ -560,6 +566,8 @@ fn serve(
             g.add(spawn accept_loop(o.l, o.index, sh))
         if wants_demand(plan.ports[o.index])
             g.add(spawn demand_loop(o.l, o.index, c, sh))
+    for x in h3s
+        g.add(spawn h3_loop(x.0, x.1.l, x.1.index, sh))
     first := sh.live.get()
     g.add(spawn proxy.mirror_runner(first.pool.mirror))
     for chk in proxy
@@ -1036,7 +1044,9 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
                 serve_upgraded(conn, rd.take(), index, sh, req, settings)
                 return
         sh.inflight.add(1)
-        reply := challenge(sh, req) else answer(ctx, req, t)
+        mut reply := challenge(sh, req) else answer(ctx, req, t)
+        if alt := alt_svc(port)
+            reply.headers.push(alt)
         mut keep := h.keep_alive and not sh.stopping.load()
         for st in uploads
             # The connection goes on only if the body was read to its end.
@@ -1211,7 +1221,9 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         return
     req.body = body
     sh.inflight.add(1)
-    reply := answer(ctx, req, t)
+    mut reply := answer(ctx, req, t)
+    if alt := alt_svc(port)
+        reply.headers.push(alt)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)

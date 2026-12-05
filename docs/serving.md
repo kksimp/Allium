@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`) | HTTP/3, WebSocket over HTTP/2 |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), HTTP/3 (`http3 on`, new) | WebSocket over HTTP/2 and HTTP/3, QUIC connection migration |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -44,8 +44,8 @@ A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
-The settings in the "not built" column, and global settings such as
-`http3`, stop `allium run` with the message above.
+The settings in the "not built" column stop `allium run` with the message
+above.
 
 ## Starting, reloading and stopping
 
@@ -548,13 +548,27 @@ with `stream_requests on` the handshake is passed over and the request is
 answered over HTTP/1.1, which RFC 7540 allows.
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
-HTTP/3 is being built. QUIC's frames, packet headers and transport
-parameters, HTTP/3's frames and QPACK are written and fuzzed (the `quic`
-and `h3` modules). Protecting QUIC packets and running the TLS handshake
-inside QUIC need two things from AIL's runtime: AEAD encryption with a
-given nonce, and its TLS 1.3 handshake without TLS records
-([kksimp/ail#2291](https://github.com/kksimp/ail/issues/2291)). Until
-then, `http3 on` is refused at startup.
+HTTP/3 is new and off by default. `http3 on` in a TLS site makes its port
+also answer QUIC on the same UDP port, with the same certificates, and
+adds `Alt-Svc: h3=":443"; ma=86400` to the replies sent over TCP so that
+browsers try it:
+
+```
+example.com
+    http3 on
+    proxy -> 127.0.0.1:8080
+```
+
+Requests over HTTP/3 go through the same sites, routes and handlers as
+the others. One task owns the UDP socket and every QUIC connection on it;
+each request is answered in a task of its own. What is built: the QUIC
+handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
+cipher suite, acknowledgements, loss detection and resending with NewReno
+congestion control, flow control, and HTTP/3 requests and replies with
+QPACK's static table. Not built yet: connection migration, Retry, 0-RTT,
+key updates started by the client, a QPACK dynamic table, and WebSocket
+over HTTP/3. The packet protection is checked against RFC 9001's test
+vectors; the server has not yet been tested against a full HTTP/3 client.
 
 ## Compression
 

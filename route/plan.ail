@@ -34,6 +34,9 @@ pub struct Port
     seen_ciphers bool = false
     ## The certificates of the TLS sites on this port.
     pub certs List[Cert] = []
+    ## Whether a TLS site on this port has `http3 on`: the port also
+    ## answers QUIC on UDP and advertises it with Alt-Svc.
+    pub http3 bool = false
 
 pub struct Wild
     pub suffix str
@@ -110,6 +113,9 @@ pub fn build_plan(c config.Config) Plan ! str
             else
                 p.ports[pi].exact[a.host] = si
             if a.https
+                if h3 := s.setting("http3")
+                    if h3.on("bool", false)
+                        p.ports[pi].http3 = true
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
                 _ := p.ports[pi].set_client_ca(tls_set)?
                 _ := p.ports[pi].set_ciphers(tls_set)?
