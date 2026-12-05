@@ -1,0 +1,189 @@
+## QUIC packet protection (RFC 9001 5): the keys each encryption level
+## derives from its traffic secret, the Initial secrets every server can
+## derive from the client's first destination connection id, and the
+## AEAD and header protection of each packet. The crypto is AIL's
+## (std.crypto.12-14); the TLS handshake that makes the Handshake and 1-RTT
+## secrets is `net.quic_tls` (std.net.105-107).
+use std.crypto
+
+## The salt of version 1's Initial secrets (RFC 9001 5.2).
+INITIAL_SALT := "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
+
+## The AEAD of the Initial packets.
+pub INITIAL_SUITE := "TLS_AES_128_GCM_SHA256"
+
+## The packet protection keys of one direction at one level.
+pub struct Keys
+    pub suite str
+    pub key bytes
+    pub iv bytes
+    pub hp bytes
+
+## The HKDF hash of a TLS 1.3 suite.
+pub fn suite_hash(suite str) str
+    if suite == "TLS_AES_256_GCM_SHA384"
+        return "sha384"
+    "sha256"
+
+fn key_len(suite str) int
+    if suite == "TLS_AES_128_GCM_SHA256"
+        return 16
+    32
+
+## The keys of `secret`, a traffic secret of `suite` (RFC 9001 5.1).
+pub fn keys_from(suite str, secret bytes) Keys
+    h := suite_hash(suite)
+    n := key_len(suite)
+    Keys(
+        suite: suite,
+        key: crypto.hkdf_expand_label(h, secret, "quic key", b"", n),
+        iv: crypto.hkdf_expand_label(h, secret, "quic iv", b"", 12),
+        hp: crypto.hkdf_expand_label(h, secret, "quic hp", b"", n),
+    )
+
+## The next generation's secret after a key update (RFC 9001 6.1); the
+## header protection key stays.
+pub fn next_secret(suite str, secret bytes) bytes
+    h := suite_hash(suite)
+    crypto.hkdf_expand_label(h, secret, "quic ku", b"", secret.len())
+
+## The Initial keys of a connection whose client sent `dcid` as its first
+## destination id: the client's, then the server's (RFC 9001 5.2).
+pub fn initial_keys(dcid bytes)(Keys, Keys)
+    salt := bytes.from_hex(INITIAL_SALT) else unreachable("a constant")
+    initial := crypto.hkdf_extract("sha256", salt, dcid)
+    client := crypto.hkdf_expand_label("sha256", initial, "client in", b"", 32)
+    server := crypto.hkdf_expand_label("sha256", initial, "server in", b"", 32)
+    (keys_from(INITIAL_SUITE, client), keys_from(INITIAL_SUITE, server))
+
+## The nonce of packet `pn`: the IV with the packet number xored into its
+## last bytes (RFC 9001 5.3).
+fn nonce(iv bytes, pn int) bytes
+    mut out := iv.to_list()
+    for i in 0..8
+        at := 11 - i
+        out[at] = (out[at].to_int() ^ ((pn >> (8 * i)) & 255)).to_u8()
+    bytes.from_list(out)
+
+## A packet with its protection removed.
+pub struct Opened
+    ## The first byte, unmasked: the packet number length and, for a short
+    ## header, the key phase.
+    pub first int
+    pub pn int
+    pub payload bytes
+
+## Removes the protection of the packet `h` in datagram `d`, with `largest`
+## the largest packet number received in its space so far (-1 for none).
+## A packet that fails to decrypt is an error, to be dropped (RFC 9001 5.5).
+pub fn unprotect(d bytes, h Header, k Keys, largest int) Opened ! QuicError
+    sample_at := h.pn_at + 4
+    if sample_at + 16 > h.end
+        return bad_packet("too short to sample")
+    mask := crypto.hp_mask(k.suite, k.hp, d[sample_at..sample_at + 16])
+    long := (d[h.start].to_int() & 128) != 0
+    bits := if long then 15 else 31
+    first := d[h.start].to_int() ^ (mask[0].to_int() & bits)
+    pn_len := (first & 3) + 1
+    mut head := d[h.start..h.pn_at + pn_len].to_list()
+    head[0] = first.to_u8()
+    mut truncated := 0
+    for i in 0..pn_len
+        at := h.pn_at - h.start + i
+        v := head[at].to_int() ^ mask[1 + i].to_int()
+        head[at] = v.to_u8()
+        truncated = (truncated << 8) | v
+    pn := decode_pn(largest, truncated, pn_len * 8)
+    payload := crypto.aead_open(
+        k.suite,
+        k.key,
+        nonce(k.iv, pn),
+        d[h.pn_at + pn_len..h.end],
+        bytes.from_list(head),
+    ) else return bad_packet("it does not decrypt")
+    Opened(first: first, pn: pn, payload: payload)
+
+## The full packet number from its `bits` low bits, the one nearest the
+## next expected (RFC 9000 A.3).
+pub fn decode_pn(largest int, truncated int, bits int) int
+    expected := largest + 1
+    win := 1 << bits
+    hwin := win / 2
+    mask := win - 1
+    candidate := (expected & ~mask) | truncated
+    if candidate <= expected - hwin and candidate < (1 << 62) - win
+        return candidate + win
+    if candidate > expected + hwin and candidate >= win
+        return candidate - win
+    candidate
+
+## Protects a packet: `head` is its header, ending in the `pn_len` bytes of
+## packet number `pn`, with the length already counting the payload, the
+## packet number and the 16-byte tag. Gives the packet to send.
+pub fn protect(head bytes, pn_len int, pn int, payload bytes, k Keys) bytes
+    sealed := crypto.aead_seal(k.suite, k.key, nonce(k.iv, pn), payload, head)
+    mut out := head.to_list()
+    out.push_bytes(sealed)
+    pn_at := head.len() - pn_len
+    mask := crypto.hp_mask(k.suite, k.hp, bytes.from_list(out.slice(pn_at + 4, pn_at + 20)))
+    bits := if (out[0].to_int() & 128) != 0 then 15 else 31
+    out[0] = (out[0].to_int() ^ (mask[0].to_int() & bits)).to_u8()
+    for i in 0..pn_len
+        out[pn_at + i] = (out[pn_at + i].to_int() ^ mask[1 + i].to_int()).to_u8()
+    bytes.from_list(out)
+
+fn hx(s str) bytes
+    bytes.from_hex(s) else unreachable("bad hex in a test")
+
+## RFC 9001 Appendix A.1: the Initial keys.
+@test fn initial_keys_match_rfc_9001()
+    c, s := initial_keys(hx("8394c8f03e515708"))
+    assert_eq(c.key.hex(), "1f369613dd76d5467730efcbe3b1a22d")
+    assert_eq(c.iv.hex(), "fa044b2f42a3fd3b46fb255c")
+    assert_eq(c.hp.hex(), "9f50449e04a0e810283a1e9933adedd2")
+    assert_eq(s.key.hex(), "cf3a5331653c364c88f0f379b6067e37")
+    assert_eq(s.iv.hex(), "0ac1493ca1905853b0bba03e")
+    assert_eq(s.hp.hex(), "c206b8d9b9f0f37644430b490eeaa314")
+
+## RFC 9001 Appendix A.3: the server's Initial, protected and opened.
+@test fn server_initial_matches_rfc_9001() !
+    _, s := initial_keys(hx("8394c8f03e515708"))
+    head := hx("c1000000010008f067a5502a4262b50040750001")
+    payload := hx("02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304")
+    want := "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee"
+    got := protect(head, 2, 1, payload, s)
+    assert_eq(got.hex(), want)
+    hs := split_datagram(got, 8)?
+    o := unprotect(got, hs[0], s, -1)?
+    assert_eq(o.pn, 1)
+    assert_eq(o.payload, payload)
+    mut bad := got.to_list()
+    bad[30] = (bad[30].to_int() ^ 1).to_u8()
+    opened := unprotect(bytes.from_list(bad), hs[0], s, -1) else err
+        assert_eq(err.reason, "it does not decrypt")
+        return
+    unreachable("a changed packet decrypted: {opened.pn}")
+
+## RFC 9001 Appendix A.5: a short header packet with ChaCha20-Poly1305.
+@test fn chacha_short_packet_matches_rfc_9001() !
+    suite := "TLS_CHACHA20_POLY1305_SHA256"
+    secret := hx("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    k := keys_from(suite, secret)
+    assert_eq(k.key.hex(), "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8")
+    assert_eq(k.iv.hex(), "e0459b3474bdd0e44a41c144")
+    assert_eq(k.hp.hex(), "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+    assert_eq(
+        next_secret(suite, secret).hex(),
+        "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
+    )
+    got := protect(hx("4200bff4"), 3, 654360564, hx("01"), k)
+    assert_eq(got.hex(), "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+    hs := split_datagram(got, 0)?
+    o := unprotect(got, hs[0], k, 654360563)?
+    assert_eq(o.pn, 654360564)
+    assert_eq(o.payload, hx("01"))
+
+@test fn decodes_packet_numbers()
+    # RFC 9000 A.3's example.
+    assert_eq(decode_pn(0xa82f30ea, 0x9b32, 16), 0xa82f9b32)
+    assert_eq(decode_pn(-1, 0, 8), 0)

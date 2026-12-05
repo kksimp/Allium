@@ -1,7 +1,6 @@
 ## QUIC's wire format (RFC 9000), the parts that need no keys: variable-
 ## length integers (section 16), frames (section 19) and transport
-## parameters (section 18). Packet protection waits on AIL
-## (kksimp/ail#2291); these are written and fuzzed ahead of it.
+## parameters (section 18). Packet protection is in protect.ail.
 
 ## A QUIC transport error (RFC 9000 20.1): its code and why.
 pub error struct QuicError "{self.reason} (QUIC error {self.code})"
