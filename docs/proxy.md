@@ -183,6 +183,12 @@ Both work for `fastcgi`, `scgi` and `uwsgi` blocks too.
 
 ## Connections to backends
 
+A backend may be a Unix socket: `server unix:/run/app.sock` in an upstream,
+or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
+`Host` as the client gave it (or `localhost` with `pass_host off`), and
+checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
+TCP stream backends may be Unix sockets the same way.
+
 Connections are reused: after a complete reply the connection goes back to a
 pool, which keeps up to `keepalive` idle connections per backend (32 by
 default). A pooled connection that the backend has closed is replaced
@@ -373,7 +379,8 @@ blog.example.com
         param APP_ENV production
 ```
 
-`fastcgi` sends requests to a FastCGI server such as PHP-FPM. It balances,
+`fastcgi` sends requests to a FastCGI server such as PHP-FPM, at
+`host:port` or on a Unix socket (`fastcgi -> unix:/run/php/php-fpm.sock`). It balances,
 retries, marks servers down and reuses connections like `proxy` (FastCGI's
 keep-connection flag), and streams the reply back as it arrives.
 
@@ -474,8 +481,6 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 `allium run` refuses these with the line that uses them: `tls_verify` (it
 waits on TLS client options in AIL,
 [kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
-`h2c` or `grpc` (`unix:`, `grpcs://`, `ws://` and the like) that is not an
-extension's protocol ([extensions.md](extensions.md#backend-protocols)). A FastCGI, SCGI or uwsgi server is
-reached over TCP; Unix sockets wait on the AIL standard library
-([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)), so set
-PHP-FPM's `listen` to `127.0.0.1:9000`.
+`h2c`, `grpc` or `unix` (`grpcs://`, `ws://` and the like) that is not an
+extension's protocol ([extensions.md](extensions.md#backend-protocols)). HTTP/2 to a backend on a Unix
+socket is not built: `unix:` backends speak HTTP/1.1.

@@ -249,7 +249,7 @@ pub fn not_built(c config.Config) List[str]
         for sv in u.servers
             sc := sv.target.scheme
             if not BACKEND_SCHEMES.contains(sc) and not proxy.is_ext_scheme(sv.target)
-                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c or grpc")
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c, grpc or unix")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
@@ -290,27 +290,25 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
     for s in ss
         if not BUILT.contains(s.name)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
-        elif s.name == "provider" and s.text("endpoint", "").starts_with("unix:")
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: providers over Unix sockets are not built yet; use an http:// address")
         elif s.name == "ciphers" and s.texts("names").any(|n| not config.CIPHERS.contains(n))
             bad := s.texts("names").filter(|n| not config.CIPHERS.contains(n))
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: unknown cipher suite {bad[0]}; Allium accepts {config.CIPHERS.slice(0, 9).join(", ")}, and the OpenSSL names of the TLS 1.2 ones")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c or grpc")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c, grpc or unix")
         elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
         elif [
             "fastcgi",
             "scgi",
             "uwsgi",
-        ].contains(s.name) and bad_scheme(s, ["http", "https"]) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" {s.name} servers are not built yet; use host:port")
+        ].contains(s.name) and bad_scheme(s, ["http", "https", "unix"]) != ""
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https", "unix"])}\" {s.name} servers are not built yet; use host:port or unix:/path")
         unbuilt(s.children, mut out)
 
 ## The backend schemes `proxy` serves.
-BACKEND_SCHEMES := ["http", "https", "h2c", "grpc"]
+BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "unix"]
 
 ## The first backend scheme of setting `s` that is not in `allowed`, or "".
 @allow("expr.match.3") fn bad_scheme(s config.Setting, allowed List[str]) str

@@ -31,7 +31,7 @@ fn gateway_routes(base str) GatewayRoutes ! Fail
 fn kube_list(url str) List[Json] ! Fail
     mut o := net.options()
     o.timeout_ms = 10000
-    got := net.request("GET", url, o) else err
+    got := web_request("GET", url, o) else err
         return Fail(msg: "can't reach kubernetes at {url}: {err}")
     if got.status == 404
         return List[Json]()

@@ -2,8 +2,9 @@
 ## containers from the Docker Engine API and serves each one that carries
 ## an `allium.host` label, as Traefik does with its labels.
 ##
-## URL is the API over HTTP, such as a docker-socket-proxy at
-## `http://127.0.0.1:2375`; the Unix socket itself waits on kksimp/ail#2269.
+## URL is the Docker socket (`unix:/var/run/docker.sock`, through
+## server/unixhttp.ail) or the API over HTTP, such as a docker-socket-proxy
+## at `http://127.0.0.1:2375`.
 ##
 ## Labels:
 ##
@@ -32,7 +33,7 @@ fn docker_value(base str) str ! Fail
     mut o := net.options()
     o.timeout_ms = 10000
     url := "{base.strip_suffix("/") else base}/containers/json"
-    got := net.request("GET", url, o) else err
+    got := web_request("GET", url, o) else err
         return Fail(msg: "can't reach docker at {base}: {err}")
     if got.status != 200
         return Fail(msg: "docker at {base} answered {got.status}")

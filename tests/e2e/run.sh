@@ -861,6 +861,21 @@ sleep 0.3
 expect "error_log level" "$(wc -c < "$work/quiet.log" | tr -d ' ')" "0"
 kill "$epid"
 
+# Unix sockets: a backend, a health check and the Docker provider reach a
+# server on a socket file.
+us=$((base + 35)); sockdir="$work"
+python3 tests/e2e/unixhttp.py "$sockdir/api.sock" "http://dock.test:$us" "$b1" & pids+=($!)
+for _ in $(seq 50); do [ -S "$sockdir/api.sock" ] && break; sleep 0.1; done
+printf 'global\n    admin unix:%s/admin.sock\n    provider docker unix:%s/api.sock every 1s\n\nupstream sock\n    server unix:%s/api.sock\n    health /up every 1s\n\nhttp://127.0.0.1:%s\n    /sock/*\n        proxy -> sock\n' "$sockdir" "$sockdir" "$sockdir" "$us" > "$work/unix.conf"
+.build/allium run "$work/unix.conf" 2>>"$work/allium.err" & upid=$!; pids+=($upid)
+for _ in $(seq 100); do code "http://127.0.0.1:$us/sock/x" | grep -q 200 && break; sleep 0.1; done
+expect "unix backend" "$(curl_ "http://127.0.0.1:$us/sock/x?y=1" | grep -o '"path": "[^"]*"')" '"path": "/sock/x?y=1"'
+for _ in $(seq 100); do code -H 'Host: dock.test' "http://127.0.0.1:$us/" | grep -q 200 && break; sleep 0.1; done
+expect "docker over its socket" "$(curl_ -H 'Host: dock.test' "http://127.0.0.1:$us/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+expect "admin over a socket" "$(curl_ --unix-socket "$sockdir/admin.sock" http://localhost/history | grep -c '"source":"start"') $(code --unix-socket "$sockdir/admin.sock" http://evil.test/history)" "1 403"
+expect "allium reload over a socket" "$(.build/allium reload "$work/unix.conf")" "allium: reloaded $work/unix.conf"
+kill "$upid"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

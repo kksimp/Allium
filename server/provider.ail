@@ -74,7 +74,7 @@ fn http_value(url str) str ! Fail
     mut o := net.options()
     o.timeout_ms = 10000
     o.headers["accept"] = "application/json, text/plain"
-    got := net.request("GET", url, o) else err
+    got := web_request("GET", url, o) else err
         return Fail(msg: "can't reach {url}: {err}")
     if got.status != 200
         return Fail(msg: "{url} answered {got.status}")
@@ -85,7 +85,7 @@ fn consul_value(base str, key str) str ! Fail
     url := "{no_slash(base)}/v1/kv/{key}?raw"
     mut o := net.options()
     o.timeout_ms = 10000
-    got := net.request("GET", url, o) else err
+    got := web_request("GET", url, o) else err
         return Fail(msg: "can't reach consul at {base}: {err}")
     if got.status == 404
         return ""
@@ -102,7 +102,7 @@ fn etcd_value(base str, key str) str ! Fail
     mut q := Json.Obj([])
     q.set("key", Json.Str(key.to_bytes().base64()))
     o.body = q.to_text()
-    got := net.request("POST", "{no_slash(base)}/v3/kv/range", o) else err
+    got := web_request("POST", "{no_slash(base)}/v3/kv/range", o) else err
         return Fail(msg: "can't reach etcd at {base}: {err}")
     if got.status != 200
         return Fail(msg: "etcd at {base} answered {got.status}")

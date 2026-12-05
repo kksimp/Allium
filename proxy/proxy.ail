@@ -451,7 +451,8 @@ fn upstream_target(req msg.Request, opts List[config.Setting], b Backend) str
             path = if rest.starts_with("/") then rest else "/{rest}"
     if ap := config.find(opts, "add_prefix")
         path = "{no_slash_end(ap.text("path", ""))}{path}"
-    base := b.target.path
+    # A Unix socket's path is where the socket is, not part of the URL.
+    base := if b.target.scheme == "unix" then "" else b.target.path
     if base != "" and base != "/"
         path = "{no_slash_end(base)}{path}"
     q := if req.query == "" then "" else "?{req.query}"
@@ -544,6 +545,8 @@ fn host_header(req msg.Request) str
     req.header("host") else req.host
 
 fn backend_host(t config.Target) str
+    if t.scheme == "unix"
+        return "localhost"
     default_port := if t.scheme == "https" then 443 else 80
     if t.port == default_port or t.port == 0
         return t.host
@@ -588,9 +591,11 @@ fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
 ## A new connection to `b`, never one from the pool.
 fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
     t := b.target
-    if t.scheme == "unix"
-        return failed(502, "unix sockets are not supported yet", true)
     ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
+    if t.scheme == "unix"
+        c := net.connect_unix_within(t.path, ms) else err
+            return failed(502, "connect to {b.key}: {err}", true)
+        return c
     port := if t.port > 0 then t.port elif t.scheme == "https" then 443 else 80
     if t.scheme == "https"
         c := net.connect_tls_within(t.host, port, ms) else err

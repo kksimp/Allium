@@ -81,8 +81,10 @@ fn admin_problem(c config.Config) str
         return "admin {a.at}: an admin API on a public address needs a token_file"
     ""
 
+## Whether only this machine can reach `at`: a loopback address, or a Unix
+## socket (whose file permissions say who may connect).
 fn loopback(at str) bool
-    at.starts_with("127.") or at.starts_with("localhost:") or at.starts_with("[::1]:")
+    at.starts_with("unix:") or at.starts_with("127.") or at.starts_with("localhost:") or at.starts_with("[::1]:")
 
 ## An open admin listener and its settings.
 struct AdminListen
@@ -98,6 +100,10 @@ fn open_admin(c config.Config) List[AdminListen] ! str
         a.token = t.trim()
         if a.token.len() < 16
             return "admin: the token in {a.token_file} is shorter than 16 characters"
+    if a.at.starts_with("unix:")
+        l := net.listen_unix(a.at.slice(5, a.at.len())) else err
+            return "admin: can't listen on {a.at}: {err}"
+        return [AdminListen(l: l, a: a)]
     l := net.listen(a.at) else err
         return "admin: can't listen on {a.at}: {err}"
     [AdminListen(l: l, a: a)]
@@ -120,8 +126,8 @@ pub fn ask_running(path str, what str) int
             io.eprint("allium {what}: can't read the token file {a.token_file}: {err.kind}")
             return 1
         o.headers["authorization"] = "Bearer {t.trim()}"
-    url := "http://{a.at}/{what}"
-    got := net.request("POST", url, o) else err
+    url := if a.at.starts_with("unix:") then "{a.at}/{what}" else "http://{a.at}/{what}"
+    got := web_request("POST", url, o) else err
         io.eprint("allium {what}: no server answered at {a.at}: {err}")
         return 1
     if got.status >= 300
@@ -240,7 +246,10 @@ fn read_admin(conn net.Conn) AdminReq ! str
 fn admin_refusal(r AdminReq, a Admin) AdminReply?
     port := a.at.slice((a.at.rfind(":") else -1) + 1, a.at.len())
     host := r.headers.get("host") else ""
-    hosts := [a.at, "localhost:{port}", "127.0.0.1:{port}", "[::1]:{port}"]
+    # Over a Unix socket clients send `localhost` (curl --unix-socket).
+    mut hosts := [a.at, "localhost:{port}", "127.0.0.1:{port}", "[::1]:{port}"]
+    if a.at.starts_with("unix:")
+        hosts = ["localhost"]
     if not hosts.contains(host)
         return AdminReply(status: 403, body: json_error(["host {host} is not the admin address"]))
     if origin := r.headers.get("origin")

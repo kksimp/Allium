@@ -27,8 +27,20 @@ global
 Every request then needs `Authorization: Bearer TOKEN`. Requests with a `Host`
 other than the admin address, and requests from a web page (an `Origin` header
 that is not the admin address), are refused with 403, so a page in a browser
-can't reach the API, even through DNS rebinding. A local socket will become
-the default once AIL's standard library has Unix sockets.
+can't reach the API, even through DNS rebinding.
+
+The API can also listen on a Unix socket, which only processes allowed by the
+socket file's permissions can open; it needs no token:
+
+```
+global
+    admin unix:/run/allium/admin.sock
+```
+
+Clients send `Host: localhost`, as `curl --unix-socket /run/allium/admin.sock
+http://localhost/status` does, and `allium reload` and `allium stop` find the
+socket from the configuration. The socket file is made with the process's
+umask; put it in a directory only the right users can enter.
 
 ## Endpoints
 
@@ -181,7 +193,7 @@ served with the providers' current answers added. Adding or removing a
 
 ```
 global
-    provider docker http://127.0.0.1:2375
+    provider docker unix:/var/run/docker.sock
 ```
 
 Each running container with an `allium.host` label is served:
@@ -197,11 +209,12 @@ Each running container with an `allium.host` label is served:
 Containers with the same addresses and path form one group of backends,
 so replicas share the load. Label values are checked before they reach the
 configuration; a container whose labels are not plain addresses, paths and
-numbers is left out and logged. The Docker socket itself
-(`/var/run/docker.sock`) waits on Unix sockets in AIL
-([kksimp/ail#2269](https://github.com/kksimp/ail/issues/2269)); until then,
-reach it through a socket proxy that serves the API over HTTP and allows
-only `GET /containers/json`.
+numbers is left out and logged. Allium only reads `GET /containers/json`,
+but the Docker socket gives whoever can open it control of the host, so
+where that matters, put a socket proxy in front that allows only that
+request and name it instead: `provider docker http://127.0.0.1:2375`. Any
+provider's address may be a Unix socket, `unix:/path/to.sock`, except
+Redis.
 
 ### Kubernetes
 
@@ -240,7 +253,6 @@ get their automatic certificates within seconds, without a restart.
 
 ## Not built yet
 
-- The Docker provider over the Unix socket, and Kubernetes over the API
-  server's HTTPS port (above).
+- Kubernetes over the API server's HTTPS port (above).
 - TLS to Redis (`rediss://`), and watching a key instead of reading it on a
   timer.
