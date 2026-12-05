@@ -45,7 +45,7 @@ async def main():
     async with connect("127.0.0.1", port, configuration=cfg, create_protocol=Client) as c:
         results = await asyncio.gather(*[c.get(p) for p in paths])
         for r in results:
-            print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace"))
+            print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
 
 
 asyncio.run(main())
