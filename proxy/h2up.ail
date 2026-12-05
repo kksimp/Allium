@@ -247,7 +247,7 @@ fn h2_fields(req msg.Request, g Group, b Backend, v route.Vars) List[http2.Field
             authority = h.value
     mut out := [
         http2.Field(name: ":method", value: req.method),
-        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":scheme", value: if tls_scheme(b.target) then "https" else "http"),
         http2.Field(name: ":authority", value: authority),
         http2.Field(name: ":path", value: upstream_target(req, g.opts, b)),
     ]

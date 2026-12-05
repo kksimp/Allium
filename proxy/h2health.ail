@@ -17,7 +17,7 @@ fn probe_h2(c Check, conn net.Conn) bool
     grpc := c.path == "grpc"
     mut fields := [
         http2.Field(name: ":method", value: if grpc then "POST" else "GET"),
-        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":scheme", value: if tls_scheme(t) then "https" else "http"),
         http2.Field(name: ":authority", value: authority),
         http2.Field(name: ":path", value: if grpc then GRPC_HEALTH else c.path),
         http2.Field(name: "user-agent", value: "allium-health"),

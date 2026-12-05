@@ -735,6 +735,12 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             )
             "proxy_next_upstream_tries" => proxy_kids.push(self.mapped(d, ["retries", a[0]]))
             "proxy_ssl_verify" => proxy_kids.push(self.mapped(d, ["tls_verify", a[0]]))
+            "proxy_ssl_trusted_certificate" => proxy_kids.push(self.mapped(d, ["tls_ca", a[0]]))
+            "proxy_ssl_name" =>
+                if a[0].contains("$")
+                    self.drop(d, "the value uses a variable Allium doesn't have")
+                else
+                    proxy_kids.push(self.mapped(d, ["tls_server_name", a[0]]))
             "proxy_buffering" =>
                 if a.len() > 0 and a[0] == "off"
                     proxy_kids.push(self.mapped(d, ["stream", "on"]))

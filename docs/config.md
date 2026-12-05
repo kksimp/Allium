@@ -495,6 +495,9 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
 | `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block, an mcp block | Idle connections kept open to each backend. |
 | `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block | Whether backend certificates are verified (on by default). |
+| `tls_ca` | `tls_ca PATH` | a proxy block, an upstream block | Trust the PEM certificates in this file for backends, instead of the system's. |
+| `tls_server_name` | `tls_server_name NAME` | a proxy block, an upstream block | The name sent to TLS backends (SNI) and checked in their certificates, instead of the host. |
+| `tls_client` | `tls_client CERT KEY` | a proxy block, an upstream block | A certificate and key to present to TLS backends that ask for one. |
 | `pass_host` | `pass_host on\|off` | a proxy block, an upstream block, an mcp block | Send the client's Host header to the backend (on by default). |
 | `forwarded` | `forwarded on\|off` | a proxy block, an upstream block, an mcp block | Also send the standard Forwarded header (RFC 7239) to the backend (off by default). |
 | `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |

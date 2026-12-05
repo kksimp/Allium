@@ -110,7 +110,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `proxy_connect_timeout`, `proxy_read_timeout` | `connect_timeout`, `read_timeout` in the proxy block |
 | `proxy_buffering off` | `stream on` |
 | `proxy_request_buffering off` | `stream_requests on` |
-| `proxy_next_upstream_tries`, `proxy_ssl_verify` | `retries`, `tls_verify` |
+| `proxy_next_upstream_tries`, `proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_name` | `retries`, `tls_verify`, `tls_ca`, `tls_server_name` (a name with a variable is dropped) |
 | `proxy_cache`, `proxy_cache_path`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_lock` | a `cache` block: `disk`, `ttl`, `key`, `coalesce` |
 | `upstream { server ...; least_conn; ip_hash; hash; keepalive; }` | `upstream` with `server`, `balance`, `keepalive` |
 | `server ... weight= max_fails= fail_timeout= backup down` | `server ... weight max_fails backup down`, `fail_timeout` |

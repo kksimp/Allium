@@ -189,9 +189,35 @@ or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
 checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
 TCP stream backends may be Unix sockets the same way.
 
+A backend may be reached over TLS: `https://` speaks HTTP/1.1 and
+`grpcs://` speaks HTTP/2 (gRPC) after agreeing on it by ALPN. The
+certificate is checked against the system's trusted roots and the target's
+host name. Four settings of the proxy or upstream block change that:
+
+| Setting | Effect |
+|---|---|
+| `tls_verify off` | Accept any certificate. Use it only on a network you trust. |
+| `tls_ca FILE` | Trust the PEM certificates in FILE instead of the system's roots (a private CA, or a backend's own self-signed certificate). |
+| `tls_server_name NAME` | Send NAME by SNI and check the certificate against it, instead of the target's host. Useful when the target is an IP address. |
+| `tls_client CERT KEY` | Present this certificate when the backend asks for one (mutual TLS). |
+
+```
+upstream billing
+    server https://10.0.4.7:8443
+    tls_ca /etc/allium/internal-ca.pem
+    tls_server_name billing.internal
+    tls_client /etc/allium/proxy.pem /etc/allium/proxy.key
+```
+
+The files are read when a connection is opened, so a renewed client
+certificate is used without a reload. Health checks to a TLS backend use the
+same settings. TLS 1.3 and TLS 1.2 are offered, with session resumption.
+
 Connections are reused: after a complete reply the connection goes back to a
 pool, which keeps up to `keepalive` idle connections per backend (32 by
-default). A pooled connection that the backend has closed is replaced
+default). Two proxies to the same TLS backend with different TLS settings
+keep separate pools, so a connection opened with `tls_verify off` never
+serves a proxy that checks certificates. A pooled connection that the backend has closed is replaced
 without failing the request. A reload keeps the pool.
 
 ## The request sent
@@ -470,7 +496,8 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 - The request body is read whole before it is sent, so a bidirectional
   call whose client waits for a reply before it finishes sending does not
   work yet; unary, server-streaming and client-streaming calls do.
-- `grpcs://` (gRPC over TLS) waits on ALPN in AIL's TLS client.
+- `grpcs://` backends are gRPC over TLS, with the TLS settings of
+  [Connections to backends](#connections-to-backends).
 - Health checks to these backends speak HTTP/2: `health PATH` sends `GET
   PATH`, and `health grpc` calls the standard gRPC health service
   (`grpc.health.v1.Health/Check`), which must answer SERVING;
@@ -478,9 +505,7 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 
 ## Not built yet
 
-`allium run` refuses these with the line that uses them: `tls_verify` (it
-waits on TLS client options in AIL,
-[kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)), and backends with a scheme other than `http`, `https`,
-`h2c`, `grpc` or `unix` (`grpcs://`, `ws://` and the like) that is not an
+`allium run` refuses backends with a scheme other than `http`, `https`,
+`h2c`, `grpc`, `grpcs` or `unix` (`ws://` and the like) that is not an
 extension's protocol ([extensions.md](extensions.md#backend-protocols)). HTTP/2 to a backend on a Unix
 socket is not built: `unix:` backends speak HTTP/1.1.

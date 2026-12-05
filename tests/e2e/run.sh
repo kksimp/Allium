@@ -315,6 +315,8 @@ localhost:$https, other.test:$https
         proxy -> 127.0.0.1:$b1
     /ws
         proxy -> 127.0.0.1:$b1
+    /echo.Echo/*
+        proxy -> grpc://127.0.0.1:$gr
 CONF
 
 "$work/backend" one "127.0.0.1:$b1" & pids+=($!)
@@ -875,6 +877,40 @@ expect "docker over its socket" "$(curl_ -H 'Host: dock.test' "http://127.0.0.1:
 expect "admin over a socket" "$(curl_ --unix-socket "$sockdir/admin.sock" http://localhost/history | grep -c '"source":"start"') $(code --unix-socket "$sockdir/admin.sock" http://evil.test/history)" "1 403"
 expect "allium reload over a socket" "$(.build/allium reload "$work/unix.conf")" "allium: reloaded $work/unix.conf"
 kill "$upid"
+
+# TLS to backends: an upstream that trusts the test CA and checks the name
+# `localhost`, a proxy that checks against the system's roots (and fails),
+# one with `tls_verify off`, and gRPC over TLS (grpcs).
+tb=$((base + 36))
+cat > "$work/btls.conf" <<BTLS
+upstream good
+    server https://127.0.0.1:$https
+    tls_ca $work/cert.pem
+    tls_server_name localhost
+
+:$tb
+    http2 on
+    /api/good/*
+        proxy -> good
+    /api/strict/*
+        proxy -> https://127.0.0.1:$https
+    /api/loose/*
+        proxy -> https://127.0.0.1:$https
+            tls_verify off
+    /echo.Echo/*
+        proxy -> grpcs://127.0.0.1:$https
+            tls_ca $work/cert.pem
+            tls_server_name localhost
+            header_up Host localhost
+BTLS
+.build/allium run "$work/btls.conf" 2>>"$work/allium.err" & tpid=$!; pids+=($tpid)
+TH="Host: localhost:$https"
+for _ in $(seq 100); do code -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | grep -q 200 && break; sleep 0.1; done
+expect "backend tls with tls_ca" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/good/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/good/x"
+expect "backend tls verified" "$(code -H "$TH" "http://127.0.0.1:$tb/api/strict/x")" "502"
+expect "backend tls_verify off" "$(curl_ -H "$TH" "http://127.0.0.1:$tb/api/loose/x" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/loose/x"
+expect "grpcs backend" "$("$work/grpc" call "127.0.0.1:$tb" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
+kill "$tpid"
 
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"

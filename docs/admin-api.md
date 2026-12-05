@@ -229,8 +229,8 @@ Allium reads `networking.k8s.io/v1` Ingress resources whose
 cluster name, `SERVICE.NAMESPACE.svc:PORT`. A `Prefix` path matches itself
 and everything under it; `Exact` matches itself. The address is the API
 server over HTTP, as `kubectl proxy` serves it beside Allium in the same pod;
-the API server's HTTPS port waits on TLS client options in AIL
-([kksimp/ail#2274](https://github.com/kksimp/ail/issues/2274)). Service
+reading the API server's HTTPS port directly, with the pod's service
+account token and CA, is not built yet. Service
 ports must be numbers, and TLS secrets are not read yet: certificates come
 from ACME.
 
