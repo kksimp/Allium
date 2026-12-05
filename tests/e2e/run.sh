@@ -918,6 +918,28 @@ expect "proxy protocol local address" "$(curl_ "http://127.0.0.1:$tb/pp/proxied"
 expect "grpcs backend" "$("$work/grpc" call "127.0.0.1:$tb" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 kill "$tpid"
 
+# On-demand certificates: a name the ask endpoint allows gets its own
+# certificate from the local CA at its first handshake; one it refuses
+# doesn't.
+od=$((base + 37)); oa=$((base + 38))
+python3 -c "
+import http.server as h, urllib.parse as u, sys
+class A(h.BaseHTTPRequestHandler):
+    def do_GET(s):
+        d = u.parse_qs(u.urlparse(s.path).query).get('domain', [''])[0]
+        s.send_response(200 if d.startswith('shop') else 403); s.end_headers()
+    def log_message(s, *a): pass
+h.HTTPServer(('127.0.0.1', int(sys.argv[1])), A).serve_forever()" "$oa" & pids+=($!)
+printf 'global\n    storage %s/odata\n\n:%s\n    tls internal\n        on_demand on\n        ask http://127.0.0.1:%s/check\n    respond 200 "hello {host}"\n' "$work" "$od" "$oa" > "$work/od.conf"
+.build/allium run "$work/od.conf" 2>"$work/od.err" & opid=$!; pids+=($opid)
+for _ in $(seq 100); do code -k "https://127.0.0.1:$od/" | grep -q 200 && break; sleep 0.1; done
+expect "on-demand certificate" "$(curl_ -k --resolve "shop.test:$od:127.0.0.1" "https://shop.test:$od/")" "hello shop.test"
+expect "on-demand certificate name" "$(openssl s_client -connect "127.0.0.1:$od" -servername shop.test </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[a-z.]*')" "DNS:shop.test"
+curl -sk --max-time 2 --resolve "evil.test:$od:127.0.0.1" "https://evil.test:$od/" >/dev/null 2>&1
+for _ in $(seq 30); do grep -q 'evil.test' "$work/od.err" && break; sleep 0.1; done
+expect "on-demand ask refuses" "$(grep -c 'evil.test: .*refused it (403)' "$work/od.err")" "1"
+kill "$opid"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

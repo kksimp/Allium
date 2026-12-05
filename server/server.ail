@@ -81,6 +81,10 @@ pub struct Shared
     ## path), and whether notes are left out of it (server/errlog.ail).
     errlog Mutex[str]
     quiet Atomic[bool]
+    ## Names that got certificates on demand, and when each name being
+    ## worked on, refused or failed may be tried again (ondemand.ail).
+    demand Mutex[List[Demand]]
+    asking Mutex[Map[str, int]]
 
 struct Live
     plan route.Plan
@@ -221,6 +225,8 @@ pub BUILT := {
     "websocket",
     "pass_host",
     "ocsp",
+    "on_demand",
+    "ask",
     "forwarded",
     "fail_after",
     "fail_timeout",
@@ -248,6 +254,7 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(s.settings, mut out)
         unbuilt_routes(s.routes, mut out)
         wild_needs_dns(s, mut out)
+        demand_needs_ask(s, mut out)
     for u in c.upstreams
         unbuilt(u.settings, mut out)
         for sv in u.servers
@@ -280,10 +287,23 @@ fn wild_needs_dns(s config.Site, mut out List[str])
             return
         if config.find(tt.children, "cert") != none or config.find(tt.children, "dns") != none
             return
+        if od := config.find(tt.children, "on_demand")
+            if od.on("bool", false)
+                return
     for a in s.addresses
         if a.https and a.host.starts_with("*.") and not local_name(a.host)
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: {a.host} needs a certificate: add a tls block with `dns PROVIDER ...` (DNS-01), or `tls CERT KEY`")
             return
+
+## Automatic certificates on demand need an `ask` URL, so that only names
+## you allow make Allium go to the CA.
+fn demand_needs_ask(s config.Site, mut out List[str])
+    t := s.setting("tls") else return
+    od := config.find(t.children, "on_demand") else return
+    if not od.on("bool", false) or t.text("mode", "") == "internal"
+        return
+    if config.find(t.children, "ask") == none
+        out.push("{od.at.file}:{od.at.line}:{od.at.col}: on_demand needs `ask URL` in the same tls block, so only names you allow get certificates")
 
 fn unbuilt_routes(rs List[config.Route], mut out List[str])
     for r in rs
@@ -303,11 +323,11 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c, grpc, grpcs or unix")
         elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
-        elif [
-            "fastcgi",
-            "scgi",
-            "uwsgi",
-        ].contains(s.name) and bad_scheme(s, ["http", "https", "unix"]) != ""
+        elif ["fastcgi", "scgi", "uwsgi"].contains(s.name) and bad_scheme(s, [
+            "http",
+            "https",
+            "unix",
+        ]) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https", "unix"])}\" {s.name} servers are not built yet; use host:port or unix:/path")
         unbuilt(s.children, mut out)
 
@@ -432,6 +452,8 @@ fn serve(
         provided: Mutex(provided),
         errlog: Mutex("stderr"),
         quiet: Atomic(false),
+        demand: Mutex(List[Demand]()),
+        asking: Mutex(Map[str, int]()),
     )
     # First, so every later message reaches the error log.
     open_error_log(c, sh, false) else err
@@ -524,6 +546,8 @@ fn serve(
     for o in opened
         for _ in 0..ACCEPTORS
             g.add(spawn accept_loop(o.l, o.index, sh))
+        if wants_demand(plan.ports[o.index])
+            g.add(spawn demand_loop(o.l, o.index, c, sh))
     first := sh.live.get()
     g.add(spawn proxy.mirror_runner(first.pool.mirror))
     for chk in proxy
@@ -532,7 +556,7 @@ fn serve(
         g.add(spawn proxy.run_check(first.pool, chk))
     if auto.len() > 0
         or sources.len() > 0
-        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0))
+        or plan.ports.any(|p| p.certs.any(|x| internal_names(x).len() > 0) or wants_demand(p))
         g.add(spawn acme_loop(
             c,
             plan,
@@ -763,6 +787,10 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
             names.extend(auto_names(x))
         if names.len() > 0
             certs.push(internal_cert(storage_root(c), names)?)
+    # A port with on-demand names and no other certificate opens with a
+    # local-CA stand-in, for handshakes that send no name.
+    if certs.len() == 0 and wants_demand(port)
+        certs.push(internal_cert(storage_root(c), ["localhost"])?)
     if certs.len() == 0
         return "no certificate is available yet for {port_names(port)}"
     alpn := if h2_off(c, port) then ["http/1.1"] else ["h2", "http/1.1"]
@@ -779,12 +807,15 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
             return "can't read the client CA {port.client_ca}: {err.kind}"
         l.verify_clients(roots, not port.client_optional) else err
             return "port {port.port}: client_ca {port.client_ca}: {err}"
+    start_demand(l, port) else err
+        return err.msg
     l
 
 ## Whether TLS port `port` has only automatic certificates and none of
 ## them has been obtained yet, so it can't open until one arrives.
 fn awaits_cert(port route.Port, auto List[AutoCert]) bool
     if not port.tls
+        or wants_demand(port)
         or port.certs.any(|c| c.mode != "auto" or internal_names(c).len() > 0 or c.challenge == "tls-alpn-01")
         return false
     certs := tls_certs(port, auto, "") else return false
@@ -1102,15 +1133,7 @@ fn local_addr(here str, bind str, port int) str
         return here
     "{bind}:{port}"
 
-fn h2_stream(
-    s http2.Stream,
-    index int,
-    sh Shared,
-    peer str,
-    tls_ver str,
-    client str,
-    here str,
-)
+fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str, here str)
     live := sh.live.get()
     port := live.plan.ports[index]
     ctx := Ctx(

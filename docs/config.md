@@ -532,7 +532,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
 | `challenge` | `challenge http-01\|tls-alpn-01` | a tls block | The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443. |
-| `on_demand` | `on_demand on\|off` | a tls block | Get certificates when a new host name is first requested. |
+| `on_demand` | `on_demand on\|off` | a tls block | Get a certificate for each host name at its first handshake. |
+| `ask` | `ask URL` | a tls block | With on_demand: allow a name only when this URL answers 2xx to ?domain=NAME. |
 | `dns` | `dns cloudflare TOKEN`<br>`dns rfc2136 SERVER [key VALUE] [secret VALUE] [algorithm VALUE]`<br>`dns desec TOKEN`<br>`dns digitalocean TOKEN`<br>`dns route53 KEY SECRET [zone VALUE]`<br>`dns exec COMMAND` | a tls block | Solve ACME DNS-01 challenges (and so get wildcard certificates) through this DNS provider. |
 
 ### files blocks

@@ -186,7 +186,8 @@ fn all_specs() List[Spec]
             ["kind:http-01|tls-alpn-01"],
             "The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443.",
         ),
-        s("on_demand", "X", ["bool"], "Get certificates when a new host name is first requested."),
+        s("on_demand", "X", ["bool"], "Get a certificate for each host name at its first handshake."),
+        s("ask", "X", ["url"], "With on_demand: allow a name only when this URL answers 2xx to ?domain=NAME."),
         s(
             "dns",
             "X",

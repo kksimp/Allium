@@ -167,6 +167,42 @@ The names that go to the local CA without `tls internal` are `localhost` and
 The root key never leaves the storage directory. Keep it as private as the
 other keys there: anyone with it can make certificates your machines trust.
 
+## On-demand certificates
+
+When the names aren't known in advance, such as customer domains pointed at
+a hosting service, `on_demand on` gets each name its certificate at its
+first handshake:
+
+```
+:443
+    tls
+        on_demand on
+        ask http://127.0.0.1:5555/allowed
+    proxy -> 127.0.0.1:8080
+```
+
+1. A client connects with a name (SNI) that no certificate covers yet.
+   Allium holds the handshake for up to 20 seconds.
+2. Allium asks the `ask` URL with the name added: `GET
+   http://127.0.0.1:5555/allowed?domain=shop.example.com`. A `2xx` answer
+   allows it; anything else, or no answer within 5 seconds, refuses it.
+3. An allowed name gets a certificate of its own (ACME, as for any site,
+   or the local CA with `tls internal`), which is stored, loaded into the
+   listener and used for the handshake that was waiting. Later handshakes
+   use it at once, and it renews like the others.
+
+A refused name, or one whose certificate could not be got, is not tried
+again for a minute. Its handshake waits out the 20 seconds and then goes
+on with the port's other certificate, which the client won't accept. Only names the site answers
+are considered: a site for any host (`:443`), a wildcard site
+(`*.example.com`), or an exact name. Names must be plain DNS names in lower
+case.
+
+`ask` is required unless the certificates come from the local CA, because
+without it anyone who points a name at your server makes Allium request a
+certificate for it, and public CAs limit how many you may get. The `ask`
+URL may be a Unix socket (`unix:/run/app.sock/allowed`).
+
 ## When certificates renew
 
 - If the CA gives a renewal window (ARI), Allium picks a random time inside
@@ -227,8 +263,5 @@ test at Let's Encrypt's production directory; use its staging directory
 - More DNS providers, such as Google Cloud DNS (which needs RSA signing in
   AIL) and Hetzner;
   until then, `dns exec` reaches them.
-- On-demand certificates guarded by an `ask` endpoint. These wait on a hook
-  in AIL's TLS server for names that match no certificate
-  ([kksimp/ail#2277](https://github.com/kksimp/ail/issues/2277)).
 - A key-value store for certificates shared by a cluster.
 - A command that adds the local CA's root to the system trust store.

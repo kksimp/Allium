@@ -54,6 +54,10 @@ pub struct Cert
     pub challenge str = "http-01"
     ## Whether OCSP answers are stapled to it (`ocsp` in the tls block).
     pub ocsp bool = true
+    ## `on_demand on`: a name its sites answer gets a certificate of its own
+    ## at its first handshake, once `ask` (a URL, or "" for none) allows it.
+    pub on_demand bool = false
+    pub ask str = ""
 
 ## A DNS provider for DNS-01 challenges.
 pub struct Dns
@@ -141,12 +145,33 @@ fn Port.add_cert(mut self, host str, c Cert)
             and have.key == c.key
             and have.dns == c.dns
             and have.challenge == c.challenge
+            and have.on_demand == c.on_demand
+            and have.ask == c.ask
             if not have.names.contains(host)
                 have.names.push(host)
             return
     mut nc := c
     nc.names = [host]
     self.certs.push(nc)
+
+## The on-demand certificate source that covers `name` on this port: the
+## one of the site that answers it, if that site has `on_demand on`.
+pub fn Port.demand_cert(self, name str) Cert?
+    site := self.site_for(name)
+    if site < 0 or site == REDIRECT
+        return none
+    mut host := ""
+    if self.exact.get(name) == site
+        host = name
+    else
+        for w in self.wild
+            if w.site == site and name.ends_with(w.suffix)
+                host = "*{w.suffix}"
+                break
+    for c in self.certs
+        if c.on_demand and c.names.contains(host)
+            return c
+    none
 
 ## Records the `client_ca` of a site on this port; every site of the port
 ## must ask the same.
@@ -184,6 +209,10 @@ fn cert_of(t config.Setting?) Cert
     if s := t
         if o := config.find(s.children, "ocsp")
             c.ocsp = o.on("bool", true)
+        if d := config.find(s.children, "on_demand")
+            c.on_demand = d.on("bool", false)
+        if a := config.find(s.children, "ask")
+            c.ask = a.text("url", "")
     c
 
 fn cert_source(t config.Setting?) Cert
