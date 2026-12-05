@@ -77,6 +77,10 @@ pub struct Shared
     base Mutex[config.Config]
     base_text Mutex[str]
     provided Mutex[List[config.Config]]
+    ## Where standard error goes now (`error_log`: `stderr`, `off` or a
+    ## path), and whether notes are left out of it (server/errlog.ail).
+    errlog Mutex[str]
+    quiet Atomic[bool]
 
 struct Live
     plan route.Plan
@@ -104,6 +108,7 @@ ACCEPTORS := 4
 ## anti-goals).
 pub BUILT := {
     "log",
+    "error_log",
     "read_timeout",
     "write_timeout",
     "idle_timeout",
@@ -419,7 +424,13 @@ fn serve(
         base: Mutex(base),
         base_text: Mutex(fs.read_text(path) else ""),
         provided: Mutex(provided),
+        errlog: Mutex("stderr"),
+        quiet: Atomic(false),
     )
+    # First, so every later message reaches the error log.
+    open_error_log(c, sh, false) else err
+        io.eprint("allium: {err.msg}")
+        return 1
     sh.ai.cache.configure(c)
     limits_of(c, sh)
     _ := remember(sh, "start", fs.read_text(path) else "", base)
@@ -532,9 +543,9 @@ fn serve(
     addrs.extend(["{s.u.addr()}/udp" for s in udps])
     ports := addrs.join(", ")
     if ports == ""
-        io.eprint("allium: serving {path}; no port is open until its certificate arrives")
+        note(sh, "allium: serving {path}; no port is open until its certificate arrives")
     else
-        io.eprint("allium: serving {path} on {ports}")
+        note(sh, "allium: serving {path} on {ports}")
     while true
         mut sig := ""
         select
@@ -548,7 +559,7 @@ fn serve(
             reload(path, sh, plan)
             continue
         break
-    io.eprint("allium: stopping")
+    note(sh, "allium: stopping")
     sh.stopping.store(true)
     for o in opened
         o.l.close()
@@ -586,7 +597,7 @@ fn reload_files(path str, sh Shared, started route.Plan) List[str]?
     _ := apply(c, text, "reload", sh, started) else err
         io.eprint("allium: reload refused:\n{err}")
         return c.files
-    io.eprint("allium: reloaded {path}")
+    note(sh, "allium: reloaded {path}")
     c.files
 
 ## `watch on`: reloads when the configuration file or one it includes
@@ -678,6 +689,9 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         found: old.pool.found,
     )
     sh.ai.cache.configure(c)
+    # A reload reopens the error log, so a rotated file is let go.
+    open_error_log(c, sh, source == "reload") else err
+        io.eprint("allium: {err.msg}")
     old.pool.stop.store(true)
     sh.live.set(nl)
     sh.version.add(1)

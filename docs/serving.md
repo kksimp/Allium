@@ -38,14 +38,14 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP) | unix socket backends |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
-| Operations | access logs, reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314) and [#2278](https://github.com/kksimp/ail/issues/2278)) |
+| Operations | access logs, the error log (`error_log`), reload on `SIGHUP` or when the file changes (`watch`), graceful stop, `bind` (one local address for every port), Prometheus `metrics`, OpenTelemetry `tracing`, the [admin API](admin-api.md) and its dashboard, `allium reload` and `allium stop`, `allium service` (systemd and launchd), `user` (giving root up after binding) | binary upgrade with socket handoff (waits on [kksimp/ail#2314](https://github.com/kksimp/ail/issues/2314) and [#2278](https://github.com/kksimp/ail/issues/2278)) |
 
 A `use NAME` line is replaced, where it stands, by the settings of chain
 `NAME` (and of the chains that one uses), so a chain's middleware applies as
 if it were written in place.
 
 The settings in the "not built" column, and global settings such as
-`http3` and `error_log`, stop `allium run` with the message above.
+`http3`, stop `allium run` with the message above.
 
 ## Starting, reloading and stopping
 
@@ -596,6 +596,34 @@ global
 When the file reaches `roll` or is `every` old, `access.log` becomes
 `access.log.1`, the older files move up one, and those past `keep` (5 unless
 set) are removed. The first `log` line that names a file sets its roll-over.
+
+## Error log
+
+```
+global
+    error_log /var/log/allium/error.log level warn
+```
+
+Allium's own messages, each starting `allium:`, go to standard error unless
+`error_log` names a file (added to, created if missing) or `off`. They are of
+two kinds: notes about what Allium is doing (serving, reloaded, stopping), at
+`info`, and problems (a backend that fails, a certificate that can't be
+renewed, a refused reload), at `warn`. `debug` and `info`, the default, write
+both; `warn` and `error` write only problems.
+
+A reload (`SIGHUP`, `allium reload` or a saved file with `watch on`) opens the
+file again, so a log rotated by renaming it carries on in a new file:
+
+```
+mv /var/log/allium/error.log /var/log/allium/error.log.1
+kill -HUP $(pidof allium)
+```
+
+Changing `error_log` to another file takes effect at the next reload. Going
+from a file back to `stderr` takes a restart, since standard error is then
+the file itself; Allium says so and keeps writing to the file. The file is
+opened before `user` gives root up, so it may live where only root can write;
+a reload after that opens it as the new user.
 
 ## Metrics
 

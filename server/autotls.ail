@@ -165,7 +165,7 @@ pub fn acme_loop(
                 indexes.push(idx)
                 for _ in 0..ACCEPTORS
                     g.add(spawn accept_loop(l, idx, sh))
-                io.eprint("allium: serving port {port.port}")
+                note(sh, "allium: serving port {port.port}")
             pending = still
         pause := if pending.len() > 0 then 60000 else 3600000
         names := [a.names.join(",") for a in auto]

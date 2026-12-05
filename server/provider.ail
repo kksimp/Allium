@@ -186,7 +186,7 @@ fn poll(i int, p Source, last str, sh Shared, started route.Plan) str?
         io.eprint("allium: provider {url}: refused:\n{err}")
         sh.provided.set(before)
         return now
-    io.eprint("allium: provider {url}: applied")
+    note(sh, "allium: provider {url}: applied")
     now
 
 @test fn reads_text_and_json()

@@ -78,7 +78,7 @@ ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, t
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
 quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
 h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK without a dynamic table (RFC 9204)
-server/               `allium run`: listeners, the request pipeline, compression, access logs, automatic HTTPS and the local CA, reload, metrics, the admin API
+server/               `allium run`: listeners, the request pipeline, compression, access logs, the error log, automatic HTTPS and the local CA, reload, metrics, the admin API
 config/               configuration (docs/config.md): read in this order
   syntax.ail          text to a tree of lines: indentation, comments, strings, `,` and `->`
   schema.ail          every setting: where it may appear, its forms, its docs

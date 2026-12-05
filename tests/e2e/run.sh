@@ -838,6 +838,24 @@ names=""; for _ in 1 2 3 4; do names="$names$(curl_ "http://127.0.0.1:$dq/srv/x"
 expect "discover srv" "$(echo "$names" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " one two "
 expect "discover dns" "$(curl_ "http://127.0.0.1:$dq/byname/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 
+# error_log: a second server writes its notes to a file, and a reload
+# after the file is renamed (log rotation) starts a new one.
+eq=$((base + 33))
+printf 'global\n    error_log %s/error.log level info\n\n127.0.0.1:%s\n    respond 200 "logged"\n' "$work" "$eq" > "$work/errlog.conf"
+.build/allium run "$work/errlog.conf" 2>>"$work/allium.err" & epid=$!; pids+=($epid)
+for _ in $(seq 100); do code "http://127.0.0.1:$eq/" | grep -q 200 && break; sleep 0.1; done
+expect "error_log file" "$(grep -c 'allium: serving' "$work/error.log")" "1"
+mv "$work/error.log" "$work/error.log.1"
+kill -HUP "$epid"
+for _ in $(seq 50); do [ -s "$work/error.log" ] && break; sleep 0.1; done
+expect "error_log reopened" "$(grep -c 'allium: reloaded' "$work/error.log") $(grep -c reloaded "$work/error.log.1")" "1 0"
+printf 'global\n    error_log %s/quiet.log level warn\n\n127.0.0.1:%s\n    respond 200 "logged"\n' "$work" "$eq" > "$work/errlog.conf"
+kill -HUP "$epid"
+for _ in $(seq 50); do [ -e "$work/quiet.log" ] && break; sleep 0.1; done
+sleep 0.3
+expect "error_log level" "$(wc -c < "$work/quiet.log" | tr -d ' ')" "0"
+kill "$epid"
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
