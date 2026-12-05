@@ -28,6 +28,10 @@ pub struct Port
     pub client_ca str = ""
     pub client_optional bool = false
     seen_ca bool = false
+    ## The cipher suites every site on this TLS port accepts (`ciphers`), in
+    ## order; empty for AIL's defaults. The sites of one port must agree.
+    pub ciphers List[str] = []
+    seen_ciphers bool = false
     ## The certificates of the TLS sites on this port.
     pub certs List[Cert] = []
 
@@ -104,6 +108,7 @@ pub fn build_plan(c config.Config) Plan ! str
             if a.https
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
                 _ := p.ports[pi].set_client_ca(tls_set)?
+                _ := p.ports[pi].set_ciphers(tls_set)?
             if a.redirect_http
                 ri := p.port_index(80, false)?
                 if a.host != "" and not p.ports[ri].exact.contains(a.host)
@@ -157,6 +162,19 @@ fn Port.set_client_ca(mut self, t config.Setting?) bool ! str
     self.client_ca = ca
     self.client_optional = optional
     self.seen_ca = true
+    true
+
+## Records the `ciphers` of a site on this port; every site of the port
+## must accept the same, since the suite is chosen before the site is known.
+fn Port.set_ciphers(mut self, t config.Setting?) bool ! str
+    mut names := List[str]()
+    if tt := t
+        if st := config.find(tt.children, "ciphers")
+            names = st.texts("names")
+    if self.seen_ciphers and names != self.ciphers
+        return "the sites on port {self.port} list different ciphers; ciphers applies to the whole port"
+    self.ciphers = names
+    self.seen_ciphers = true
     true
 
 ## The certificate source a site's `tls` setting names, with its `ocsp`
@@ -308,3 +326,12 @@ fn text_of(ch Chosen) str
     assert_eq((ocean.provider, ocean.token), ("digitalocean", "DOTOKEN"))
     hook := cert_of(config.find(c.sites[2].settings, "tls")).dns
     assert_eq((hook.provider, hook.command), ("exec", "/usr/local/bin/dns-hook"))
+
+@test fn ciphers_apply_per_port()
+    two := "https://a.test\n    tls\n        ciphers TLS_AES_256_GCM_SHA384\n    respond 204\n\nhttps://b.test\n    tls\n        ciphers TLS_AES_128_GCM_SHA256\n    respond 204\n"
+    c := config.parse(two, "t") else err
+        unreachable("{err}")
+    _ := build_plan(c) else err
+        assert(err.contains("ciphers applies to the whole port"))
+        return
+    unreachable("two sites on one port with different ciphers were taken")

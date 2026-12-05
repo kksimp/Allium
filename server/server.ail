@@ -169,6 +169,7 @@ pub BUILT := {
     "deny_tools",
     "dns",
     "client_ca",
+    "ciphers",
     "proxy_protocol",
     "protocol",
     "workers",
@@ -291,6 +292,9 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{s.name}\" is not built yet; remove it to run this configuration")
         elif s.name == "provider" and s.text("endpoint", "").starts_with("unix:")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: providers over Unix sockets are not built yet; use an http:// address")
+        elif s.name == "ciphers" and s.texts("names").any(|n| not config.CIPHERS.contains(n))
+            bad := s.texts("names").filter(|n| not config.CIPHERS.contains(n))
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: unknown cipher suite {bad[0]}; Allium accepts {config.CIPHERS.slice(0, 9).join(", ")}, and the OpenSSL names of the TLS 1.2 ones")
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
@@ -650,6 +654,10 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
     have_ca := ["{p.port}/{p.client_ca}/{p.client_optional}" for p in started.ports].sorted()
     if want_ca != have_ca
         problems.push("client_ca changed; restart Allium to change it")
+    want_ci := ["{p.port}/{p.ciphers.join(":")}" for p in plan.ports].sorted()
+    have_ci := ["{p.port}/{p.ciphers.join(":")}" for p in started.ports].sorted()
+    if want_ci != have_ci
+        problems.push("ciphers changed; restart Allium to change them")
     old := sh.live.get()
     if live_of(c, plan).streams != old.streams
         problems.push("stream blocks changed; restart Allium to change them")
@@ -761,6 +769,9 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
     if wants_tls12(c)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
+    if port.ciphers.len() > 0
+        l.tls_suites(port.ciphers) else err
+            return "port {port.port}: ciphers: {err}"
     if port.client_ca != ""
         roots := fs.read_text(port.client_ca) else err
             return "can't read the client CA {port.client_ca}: {err.kind}"

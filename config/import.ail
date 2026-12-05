@@ -842,10 +842,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                         self.drop(d, "Allium does not offer {p}, which is insecure")
                 if vs.len() > 0
                     tls_kids.push(self.mapped(d, cat(["protocols"], commas(vs))))
-            "ssl_ciphers" => tls_kids.push(self.mapped(d, cat(
-                ["ciphers"],
-                commas(a[0].split(":").filter(|c| c != "" and not c.starts_with("!"))),
-            )))
+            "ssl_ciphers" =>
+                # Only the suites Allium's TLS has; OpenSSL's aliases (HIGH,
+                # aNULL) and other suites are left out, and with none left
+                # the line is dropped for Allium's own choice.
+                kept := a[0].split(":").filter(|c| CIPHERS.contains(c))
+                if kept.len() == 0
+                    self.drop(
+                        d,
+                        "none of these ciphers is one Allium's TLS has; Allium's defaults apply",
+                    )
+                else
+                    tls_kids.push(self.mapped(d, cat(["ciphers"], commas(kept))))
             "ssl_stapling" => tls_kids.push(self.mapped(d, ["ocsp", a[0]]))
             "ssl_client_certificate" => tls_kids.push(self.mapped(d, ["client_ca", a[0]]))
             "ssl_verify_client" =>

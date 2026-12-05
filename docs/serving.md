@@ -490,6 +490,28 @@ certificates for the same names serve clients of both kinds. TLS 1.3 is
 always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
 `protocols tls1.2, tls1.3` in a `tls` block. Sessions resume from tickets.
 
+`ciphers` in a `tls` block lists the cipher suites the port accepts, in
+Allium's order of preference: the client gets the first one listed that it
+also offers, whatever its own order, and a client that offers none of them
+is refused.
+
+```
+example.com
+    tls
+        protocols tls1.2, tls1.3
+        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384
+```
+
+The names are the IANA names (`TLS_AES_128_GCM_SHA256`,
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`) or, for TLS 1.2, the OpenSSL names
+(`ECDHE-RSA-AES128-GCM-SHA256`). Allium has the three TLS 1.3 suites and the
+six ECDHE suites with AES-GCM or ChaCha20-Poly1305 for TLS 1.2; `allium check`
+refuses any other name. A list with no suite of one version leaves that
+version's suites as they are, so a list of TLS 1.2 suites keeps TLS 1.3 at
+its defaults. The suite is chosen before the client names the site, so
+`ciphers` applies to a whole port like `client_ca`, and changing it takes a
+restart.
+
 `client_ca FILE` in a `tls` block asks clients for a certificate signed by
 one of the CAs in `FILE` (PEM), and refuses the handshake without one;
 `client_ca FILE optional` lets clients without a certificate in, but still

@@ -118,7 +118,7 @@
 | `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
 | `key` | `key PATH` | a tls block | The private key file (PEM). |
 | `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered; both by default. |
-| `ciphers` | `ciphers NAMES...` | a tls block | The TLS 1.2 cipher suites offered, in order. |
+| `ciphers` | `ciphers NAMES...` | a tls block | The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
 | `challenge` | `challenge http-01\|tls-alpn-01` | a tls block | The ACME challenge for automatic certificates: http-01 on port 80 (the default) or tls-alpn-01 on port 443. |

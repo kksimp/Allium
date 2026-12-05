@@ -81,3 +81,11 @@ fn reference(name str) str
     assert(r.text.contains("replace http://old https://new"))
     assert(r.text.contains("methods GET, POST"))
     assert_eq(r.unmapped.len(), 0)
+
+@test fn keeps_only_ciphers_allium_has() !
+    text := "http \{ server \{ listen 443 ssl; server_name a.test; ssl_certificate a.pem; ssl_certificate_key a.key; ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-SHA:HIGH:!aNULL; } }\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    assert(r.text.contains("ciphers ECDHE-RSA-AES128-GCM-SHA256\n"))
+    old := "http \{ server \{ listen 443 ssl; server_name a.test; ssl_certificate a.pem; ssl_certificate_key a.key; ssl_ciphers HIGH:!aNULL; } }\n"
+    r2 := convert_nginx(old, "nginx.conf", false)?
+    assert(not r2.text.contains("ciphers HIGH"))

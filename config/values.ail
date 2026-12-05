@@ -215,6 +215,27 @@ pub fn split_host_port(s str)(str, str)
 ## The schemes Allium proxies to itself. Any other scheme is an extension's
 ## protocol (docs/extensions.md); `allium check` refuses one that no
 ## extension in the binary serves.
+## The cipher suites `ciphers` may name: the TLS 1.3 suites and the
+## TLS 1.2 ECDHE AEAD suites, by IANA name or (TLS 1.2) OpenSSL name, as
+## AIL's TLS server has them (std.net.104).
+pub CIPHERS := [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-CHACHA20-POLY1305",
+]
+
 pub SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "ws", "wss"]
 
 ## Whether `s` is written as a URL scheme: a letter, then letters, digits,

@@ -127,7 +127,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `limit_req_zone` and `limit_req` | `limit RATE per ip burst N nodelay` |
 | `allow`, `deny` | `allow`, `deny` |
 | `auth_basic`, `auth_basic_user_file` | `auth basic FILE realm "..."` |
-| `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols`, `ciphers`, `ocsp`, `client_ca` |
+| `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols`, `ciphers` (only the suites Allium has; OpenSSL aliases such as `HIGH` are dropped), `ocsp`, `client_ca` |
 | `client_max_body_size` | `max_body` |
 | `keepalive_timeout`, `client_header_timeout`, `client_body_timeout`, `send_timeout` | `idle_timeout`, `header_timeout`, `read_timeout`, `write_timeout` |
 | `access_log`, `log_format`, `error_log` | `log` (with a `template` for custom formats), `error_log` |

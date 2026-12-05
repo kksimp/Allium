@@ -841,15 +841,20 @@ expect "discover dns" "$(curl_ "http://127.0.0.1:$dq/byname/x" | grep -o '"name"
 # error_log: a second server writes its notes to a file, and a reload
 # after the file is renamed (log rotation) starts a new one.
 eq=$((base + 33))
-printf 'global\n    error_log %s/error.log level info\n\n127.0.0.1:%s\n    respond 200 "logged"\n' "$work" "$eq" > "$work/errlog.conf"
+# It also has a TLS port with `ciphers`: the server's order wins.
+ec=$((base + 34))
+errconf() { printf 'global\n    error_log %s/%s level %s\n\n127.0.0.1:%s\n    respond 200 "logged"\n\nhttps://localhost:%s\n    tls\n        cert %s/cert.pem\n        key %s/key.pem\n        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256\n    respond 200 "ciphered"\n' "$work" "$1" "$2" "$eq" "$ec" "$work" "$work" > "$work/errlog.conf"; }
+errconf error.log info
 .build/allium run "$work/errlog.conf" 2>>"$work/allium.err" & epid=$!; pids+=($epid)
 for _ in $(seq 100); do code "http://127.0.0.1:$eq/" | grep -q 200 && break; sleep 0.1; done
+expect "ciphers order" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384 2>/dev/null | grep -o 'Cipher is [A-Z0-9_]*' | head -1)" "Cipher is TLS_AES_256_GCM_SHA384"
+expect "ciphers refuse" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 2>&1 | grep -c 'Cipher is TLS_CHACHA20')" "0"
 expect "error_log file" "$(grep -c 'allium: serving' "$work/error.log")" "1"
 mv "$work/error.log" "$work/error.log.1"
 kill -HUP "$epid"
 for _ in $(seq 50); do [ -s "$work/error.log" ] && break; sleep 0.1; done
 expect "error_log reopened" "$(grep -c 'allium: reloaded' "$work/error.log") $(grep -c reloaded "$work/error.log.1")" "1 0"
-printf 'global\n    error_log %s/quiet.log level warn\n\n127.0.0.1:%s\n    respond 200 "logged"\n' "$work" "$eq" > "$work/errlog.conf"
+errconf quiet.log warn
 kill -HUP "$epid"
 for _ in $(seq 50); do [ -e "$work/quiet.log" ] && break; sleep 0.1; done
 sleep 0.3
