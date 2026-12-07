@@ -18,6 +18,10 @@ pub struct Options
     pub hide List[str] = []
     pub precompressed bool = false
     pub etag bool = true
+    ## A prefix removed from the request path before the file is looked up
+    ## under root (`strip_prefix`, nginx's `alias`); redirects and index
+    ## files still use the request's own path.
+    pub strip str = ""
     ## Try-files entries, with placeholders (`{path}`, `=404`).
     pub try List[str] = []
     ## Response headers to add (such as Cache-Control from `expires`).
@@ -94,7 +98,13 @@ fn clean(p str) str?
 ## The file system path for a request path, or none when the path may not
 ## be served: a hidden or hidden-pattern segment, a backslash or drive
 ## letter, or a symbolic link that leads outside the root.
-fn fs_path(o Options, p str) str?
+fn fs_path(o Options, p0 str) str?
+    mut p := p0
+    if o.strip != ""
+        # `strip_prefix`: the route's prefix is not part of the file's path
+        # (nginx's `alias`). A path outside the prefix names no file.
+        rest := p0.strip_prefix(o.strip) else return none
+        p = "/{rest}"
     segs := p.split("/").filter(|s| s != "")
     for s in segs
         if s.starts_with(".") and s != ".well-known"

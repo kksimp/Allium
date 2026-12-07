@@ -1,0 +1,18 @@
+# What `certbot --nginx` leaves behind on a Debian sites-available file.
+https://example.com, https://www.example.com
+    tls
+        cert /etc/letsencrypt/live/example.com/fullchain.pem
+        key /etc/letsencrypt/live/example.com/privkey.pem
+        protocols tls1.2, tls1.3
+        ciphers ECDHE-ECDSA-AES128-GCM-SHA256, ECDHE-RSA-AES128-GCM-SHA256, ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384, ECDHE-ECDSA-CHACHA20-POLY1305, ECDHE-RSA-CHACHA20-POLY1305
+    root /var/www/example.com/html
+    index index.html, index.htm, index.nginx-debian.html
+    try {path}, {path}/, =404
+    files
+
+http://www.example.com
+    redirect -> https://{host}{uri} 301
+
+# managed by Certbot
+http://example.com
+    redirect -> https://{host}{uri} 301

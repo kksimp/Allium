@@ -1,0 +1,22 @@
+# A Laravel application behind PHP-FPM, in the shape of Laravel's
+# deployment guide.
+http://app.example.com
+    root /srv/app/public
+    header X-Frame-Options SAMEORIGIN
+    header X-Content-Type-Options nosniff
+    index index.php
+    try {path}, {path}/, /index.php?{query}
+    errors 404 -> /index.php
+    files
+    /favicon.ico
+        log off
+        try off
+    /robots.txt
+        log off
+        try off
+    ~ ^/index\.php(/|$)
+        fastcgi -> unix:/var/run/php/php8.2-fpm.sock
+        header -X-Powered-By
+        try off
+    # Dot files, except .well-known; PCRE lookahead, which allium import reports.
+    # nginx line 33, not converted: location ~ /\.(?!well-known).* (the regular expression uses a feature Allium's linear-time engine doesn't have (lookahead isn't supported: the engine runs in linear time))

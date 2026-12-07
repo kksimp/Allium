@@ -23,7 +23,7 @@
 | `backlog` | `backlog NUMBER` | the global block | How many new connections each site port queues before Allium accepts them (511 by default). |
 | `reuse_port` | `reuse_port on\|off` | the global block | Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
-| `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
+| `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block, a fastcgi, scgi or uwsgi block | How long to wait for the client's request body, or for a backend's response. |
 | `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |
 | `idle_timeout` | `idle_timeout DURATION` | the global block, a site, a stream block | How long an idle keep-alive connection stays open. |
 | `header_timeout` | `header_timeout DURATION` | the global block, a site | How long a client may take to send its request headers. |
@@ -84,7 +84,7 @@
 | `slow_start` | `slow_start DURATION` | a proxy block, an upstream block | Ramp a backend that comes back up from almost no requests to its full weight over this time. |
 | `sticky` | `sticky cookie NAME [ttl DURATION]` | a proxy block, an upstream block | Send each client back to the backend that answered it first, by a cookie. |
 | `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
-| `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long to wait for a backend connection. |
+| `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block, a fastcgi, scgi or uwsgi block | How long to wait for a backend connection. |
 | `generation_timeout` | `generation_timeout DURATION` | a proxy block, an mcp block | How long an LLM response may stream, separate from read_timeout. |
 | `stream` | `stream on\|off` | a proxy block, an mcp block | Pass the response through unbuffered (Server-Sent Events, token streams). |
 | `stream_requests` | `stream_requests on\|off` | a proxy block, an upstream block | Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients). |
@@ -100,7 +100,7 @@
 | `forwarded` | `forwarded on\|off` | a proxy block, an upstream block, an mcp block | Also send the standard Forwarded header (RFC 7239) to the backend (off by default). |
 | `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |
 | `fail_timeout` | `fail_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long a failed backend stays marked down. |
-| `strip_prefix` | `strip_prefix PATH` | a proxy block, an mcp block | Remove this prefix from the path before proxying. |
+| `strip_prefix` | `strip_prefix PATH` | a proxy block, an mcp block, a files block | Remove this prefix from the path before proxying, or before looking the file up (nginx's alias). |
 | `add_prefix` | `add_prefix PATH` | a proxy block, an mcp block | Add this prefix to the path before proxying. |
 | `load_header` | `load_header NAME` | a proxy block, an upstream block | The backend response header that reports its queue depth or load. |
 
