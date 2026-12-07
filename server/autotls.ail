@@ -13,6 +13,8 @@ pub struct AutoCert
     pub names List[str]
     pub directory str
     pub root str
+    ## Where it is kept: `root`, or the key-value store of `storage`.
+    pub store acme.Store
     pub contacts List[str]
     ## The DNS provider for DNS-01, or none (provider "") for HTTP-01 or
     ## TLS-ALPN-01.
@@ -40,6 +42,7 @@ pub fn auto_cert_for(c config.Config, names List[str], cert route.Cert) AutoCert
         names: names,
         directory: text_of_global(c, "acme_ca", "url", stdacme.LETS_ENCRYPT),
         root: storage_root(c),
+        store: cert_store(c),
         contacts: if email == "" then List[str]() else ["mailto:{email}"],
         dns: cert.dns,
         challenge: cert.challenge,
@@ -83,7 +86,8 @@ fn text_of_global(c config.Config, name str, slot str, fallback str) str
 ## `$XDG_DATA_HOME/allium`, `~/.local/share/allium`, `./allium-data`.
 pub fn storage_root(c config.Config) str
     if st := c.setting("storage")
-        return st.text("path", "allium-data")
+        if st.text("kind", "") == ""
+            return st.text("path", "allium-data")
     if x := env.get("XDG_DATA_HOME")
         return "{x}/allium"
     if h := env.get("HOME")
@@ -92,7 +96,7 @@ pub fn storage_root(c config.Config) str
 
 ## The stored certificate, if one has been obtained.
 pub fn AutoCert.load(self) net.TlsCert?
-    st := acme.open(self.root)
+    st := self.store
     got := st.load_cert(self.directory, self.names) else return none
     chain, key := got?
     net.TlsCert(cert: chain, key: key)
@@ -119,6 +123,9 @@ pub fn acme_loop(
     mut plan := plan0
     mut auto := auto0
     mut served := [a.names.join(",") for a in auto0]
+    # The chain last seen for each certificate: one another node of a
+    # cluster stored (shared storage) is swapped in when it differs.
+    mut chains := Map[str, str]()
     g := TaskGroup()
     while not sh.stopping.load()
         plan = sh.live.get().plan
@@ -140,18 +147,18 @@ pub fn acme_loop(
                 Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes),
                 sh,
             )
-            r := acme.ensure(
-                acme.open(a.root),
-                issuer_of(a),
-                a.names,
-                solver,
-                time.now_ms() / 1000,
-            ) else err
+            r := acme.ensure(a.store, issuer_of(a), a.names, solver, time.now_ms() / 1000) else err
                 io.eprint("allium: certificate for {a.names.join(", ")}: {err}")
                 continue
             if r.decision == acme.Decision.Obtain or r.decision == acme.Decision.Renew
                 io.eprint("allium: certificate for {a.names.join(", ")} {if r.decision == acme.Decision.Obtain then "obtained" else "renewed"}")
                 changed = true
+            key := a.names.join(",")
+            if r.chain != ""
+                before := chains.get(key) else ""
+                if before != "" and before != r.chain
+                    changed = true
+                chains[key] = r.chain
         root := storage_root(c)
         for p in plan.ports
             for x in p.certs
@@ -159,7 +166,7 @@ pub fn acme_loop(
                 if local.len() > 0 and internal_due(root, local)
                     changed = true
         for d in sh.demand.get()
-            if d.auto == none and internal_due(root, [d.name])
+            if not has_auto(d) and internal_due(root, [d.name])
                 changed = true
         if changed
             swap_certs(Certs(c: c, plan: plan, auto: auto, ls: listeners, idx: indexes), sh)
@@ -270,3 +277,9 @@ fn present(sh Shared, p stdacme.Pending) ! Fail
 fn cleanup(sh Shared, p stdacme.Pending)
     with sh.challenges as mut m
         _ := m.remove(p.http_path)
+
+## Whether a name got on demand has an automatic (ACME) certificate.
+fn has_auto(d Demand) bool
+    if _ := d.auto
+        return true
+    false
