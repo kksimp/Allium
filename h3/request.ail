@@ -84,6 +84,7 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
         path: path,
         query: if q == none then "" else target.slice((q else 0) + 1, target.len()),
         version: "HTTP/3",
+        protocol: protocol,
         headers: headers,
         host: host,
         tls: true,
