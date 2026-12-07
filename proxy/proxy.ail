@@ -71,6 +71,9 @@ pub struct Stat
     ## The moving average of its time to a reply head, in microseconds
     ## (0 before its first answer), for `least-time`.
     pub time_us int = 0
+    ## Why the last attempt failed, as last logged ("" since a success),
+    ## so a failing backend logs each new reason once.
+    pub said str = ""
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -207,15 +210,21 @@ pub fn forward(
                 last = err.status
                 break
             note_failure(pool, g, b)
+            note_why(pool, b, err.message)
             last = if err.status == 504 then 504 else 502
             if not err.retry
                 break
             continue
         note_success(pool, b)
+        if said := (pool.groups.get()).get(g.name)
+            if said.said != ""
+                say_group(pool, g.name, "")
         note_time(pool, b, (time.mono_ns() - began) / 1000)
         note_outcome(pool, g, r.status >= 500)
         return sticky_reply(g.opts, b, sent, r)
     note_outcome(pool, g, true)
+    if tried.len() == 0
+        say_group(pool, g.name, "allium: proxy {g.name}: no backend is up")
     proxy_error(req, last)
 
 ## Why a backend attempt failed, and whether another backend may be tried
@@ -743,10 +752,40 @@ fn note_failure(pool Pool, g Group, b Backend)
 fn note_success(pool Pool, b Backend)
     with pool.stats as mut m
         mut s := m.get(b.key) else Stat()
-        if s.fails != 0
+        if s.fails != 0 or s.said != ""
             s.fails = 0
             s.down_until = 0
+            s.said = ""
             m[b.key] = s
+
+## Logs why an attempt on `b` failed, once per new reason, so a backend
+## that answers 502 every time says why without filling the log.
+fn note_why(pool Pool, b Backend, why str)
+    say_once(pool, b.key, "allium: backend {b.key}: {why}")
+
+## Logs `line` unless it is what group `name` last logged.
+fn say_group(pool Pool, name str, line str)
+    mut fresh := false
+    with pool.groups as mut m
+        mut st := m.get(name) else GroupStat()
+        if st.said != line
+            st.said = line
+            m[name] = st
+            fresh = true
+    if fresh and line != ""
+        io.eprint(line)
+
+## Logs `line` unless it is what backend `key` last logged.
+fn say_once(pool Pool, key str, line str)
+    mut fresh := false
+    with pool.stats as mut m
+        mut s := m.get(key) else Stat()
+        if s.said != line
+            s.said = line
+            m[key] = s
+            fresh = true
+    if fresh
+        io.eprint(line)
 
 ## The settings' helpers: a setting's value in `opts`, or `fallback`.
 pub fn int_opt(opts List[config.Setting], name str, slot str, fallback int) int

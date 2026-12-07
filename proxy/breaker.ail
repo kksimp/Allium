@@ -31,6 +31,8 @@ pub struct GroupStat
     prev_errs int = 0
     prev_retries int = 0
     open_until int = 0
+    ## What `forward` last logged for the group ("no backend is up").
+    said str = ""
 
 fn tracked(g Group) bool
     config.find(g.opts, "breaker") != none or config.find(g.opts, "retry_budget") != none
