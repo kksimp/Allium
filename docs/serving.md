@@ -580,6 +580,13 @@ URLs): it gets `101 Switching Protocols`, the answer to that request on
 HTTP/2 stream 1, and the rest of the connection over HTTP/2. On a route
 with `stream_requests on` the handshake is passed over and the request is
 answered over HTTP/1.1, which RFC 7540 allows.
+
+The streams of one HTTP/2 connection are answered side by side: each runs in
+a task of its own, so a slow backend, a large upload or a long-lived
+WebSocket on one stream does not hold up the others. Up to 100 streams of a
+connection are in progress at once; the client is refused more (with
+`REFUSED_STREAM`, which browsers retry) until one ends.
+
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
 HTTP/3 is new and off by default. `http3 on` in a TLS site makes its port
