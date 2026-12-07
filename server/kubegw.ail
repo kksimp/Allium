@@ -12,9 +12,10 @@
 ## then only Ingress resources are served.
 ##
 ## A listener with a `hostname` and `tls.certificateRefs` names the
-## `kubernetes.io/tls` secret its hosts are served with (the first ref; a
-## Secret in the Gateway's own namespace, as cross-namespace refs need a
-## ReferenceGrant, which is not read).
+## `kubernetes.io/tls` secret its hosts are served with (the first ref). A
+## Secret in another namespace is used only when a ReferenceGrant in that
+## namespace allows Gateways from the Gateway's namespace to refer to it
+## (gateway.networking.k8s.io v1beta1, or v1 where served).
 use config
 use std.regex
 
@@ -31,7 +32,12 @@ fn gateway_routes(api KubeApi) GatewayRoutes ! Fail
     root := "/apis/gateway.networking.k8s.io/v1"
     gws := kube_list(api, "{root}/gateways")?
     routes := kube_list(api, "{root}/httproutes")?
-    gateway_config(gws, routes)
+    mut grants := List[Json]()
+    if gws.len() > 0
+        grants = kube_list(api, "/apis/gateway.networking.k8s.io/v1beta1/referencegrants")?
+        if grants.len() == 0
+            grants = kube_list(api, "{root}/referencegrants")?
+    gateway_config(gws, routes, grants)
 
 ## The items of the Kubernetes list at `path`; none when the API is not
 ## installed (404).
@@ -44,8 +50,9 @@ fn kube_list(api KubeApi, path str) List[Json] ! Fail
     doc := parse_json(got.body) else return Fail(msg: "{api.name} did not answer JSON for {path}")
     doc.arr("items") else List[Json]()
 
-## The routes of `routes` attached to an Allium Gateway of `gws`.
-fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
+## The routes of `routes` attached to an Allium Gateway of `gws`;
+## `grants` are the cluster's ReferenceGrants.
+fn gateway_config(gws List[Json], routes List[Json], grants List[Json]) GatewayRoutes
     mut ours := Map[str, List[str]]()
     mut tls := List[TlsRef]()
     for g in gws
@@ -59,7 +66,7 @@ fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
         for l in spec.arr("listeners") else List[Json]()
             if h := l.str("hostname")
                 names.push(h)
-                if r := listener_tls(gns, h, l)
+                if r := listener_tls(gns, h, l, grants)
                     tls.push(r)
         ours[key] = names
     mut out := GatewayRoutes(paths: [], upstreams: [], tls: tls)
@@ -69,7 +76,7 @@ fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
 
 ## The secret a listener for `host` of a Gateway in namespace `ns` serves
 ## with, if it names one Allium can read.
-fn listener_tls(ns str, host str, l Json) TlsRef?
+fn listener_tls(ns str, host str, l Json, grants List[Json]) TlsRef?
     refs := json_at(l, "tls").arr("certificateRefs") else return none
     if refs.len() == 0
         return none
@@ -77,11 +84,38 @@ fn listener_tls(ns str, host str, l Json) TlsRef?
     name := r.str("name") else ""
     rns := r.str("namespace") else ns
     kind := r.str("kind") else "Secret"
+    group := r.str("group") else ""
     name_re := regex.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return none
-    if kind != "Secret" or rns != ns or not name_re.is_match(name) or not name_re.is_match(ns)
-        io.eprint("allium: gateway listener {host}: certificateRefs must name a Secret in the Gateway's namespace; it keeps automatic HTTPS")
+    if kind != "Secret" or group != "" or not name_re.is_match(name) or not name_re.is_match(rns)
+        io.eprint("allium: gateway listener {host}: certificateRefs[0] is not a Secret Allium can read; it keeps automatic HTTPS")
         return none
-    TlsRef(hosts: [host], ns: ns, name: name)
+    if rns != ns and not granted(grants, ns, rns, name)
+        io.eprint("allium: gateway listener {host}: no ReferenceGrant in {rns} lets Gateways in {ns} use secret {name}; it keeps automatic HTTPS")
+        return none
+    TlsRef(hosts: [host], ns: rns, name: name)
+
+## Whether a ReferenceGrant in namespace `to_ns` lets Gateways in `from_ns`
+## refer to Secret `name` there: a `from` entry for that group, kind and
+## namespace, and a `to` entry for core Secrets, all of them or that name.
+fn granted(grants List[Json], from_ns str, to_ns str, name str) bool
+    for g in grants
+        if (json_at(g, "metadata").str("namespace") else "") != to_ns
+            continue
+        spec := json_at(g, "spec")
+        mut from_ok := false
+        for f in spec.arr("from") else List[Json]()
+            if (f.str("group") else "") == "gateway.networking.k8s.io"
+                and (f.str("kind") else "") == "Gateway"
+                and (f.str("namespace") else "") == from_ns
+                from_ok = true
+        if not from_ok
+            continue
+        for t in spec.arr("to") else List[Json]()
+            if (t.str("group") else "x") == "" and (t.str("kind") else "") == "Secret"
+                n := t.str("name") else ""
+                if n == "" or n == name
+                    return true
+    false
 
 ## A field of `j` that is an object, or null.
 fn json_at(j Json, key str) Json
@@ -191,7 +225,7 @@ fn route_paths(r Json, ours Map[str, List[str]], mut out GatewayRoutes)
         "rules":[{"backendRefs":[{"name":"x","port":80}]}]}}
     ]}
     """) else Json.Null).arr("items") else List[Json]()
-    got := gateway_config(gws, routes)
+    got := gateway_config(gws, routes, [])
     text := kube_text(got.paths, got.upstreams, [])
     assert_eq(
         text,
@@ -200,3 +234,26 @@ fn route_paths(r Json, ours Map[str, List[str]], mut out GatewayRoutes)
     c := config.parse(text, "kubernetes") else err
         unreachable("{err}")
     assert_eq(c.upstreams.len(), 2)
+
+@test fn gateway_certificates_across_namespaces_need_a_grant()
+    gws := (parse_json(r"""
+    {"items":[
+      {"metadata":{"name":"web","namespace":"infra"},"spec":{"gatewayClassName":"allium","listeners":[
+        {"name":"a","port":443,"hostname":"a.example.com","tls":{"certificateRefs":[{"name":"a-tls"}]}},
+        {"name":"b","port":443,"hostname":"b.example.com","tls":{"certificateRefs":[{"name":"b-tls","namespace":"certs"}]}},
+        {"name":"c","port":443,"hostname":"c.example.com","tls":{"certificateRefs":[{"name":"c-tls","namespace":"certs"}]}},
+        {"name":"d","port":443,"hostname":"d.example.com","tls":{"certificateRefs":[{"name":"d-tls","namespace":"other"}]}}]}}
+    ]}
+    """) else Json.Null).arr("items") else List[Json]()
+    grants := (parse_json(r"""
+    {"items":[
+      {"metadata":{"name":"g","namespace":"certs"},"spec":{
+        "from":[{"group":"gateway.networking.k8s.io","kind":"Gateway","namespace":"infra"}],
+        "to":[{"group":"","kind":"Secret","name":"b-tls"}]}},
+      {"metadata":{"name":"g","namespace":"other"},"spec":{
+        "from":[{"group":"gateway.networking.k8s.io","kind":"HTTPRoute","namespace":"infra"}],
+        "to":[{"group":"","kind":"Secret"}]}}
+    ]}
+    """) else Json.Null).arr("items") else List[Json]()
+    got := gateway_config(gws, [], grants)
+    assert_eq(["{t.ns}/{t.name}" for t in got.tls], ["infra/a-tls", "certs/b-tls"])
