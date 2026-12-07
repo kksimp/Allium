@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fuzzes every parser (v1 spec, section 3.10): each property in fuzz.ail runs as a coverage-guided
 # fuzzer, keeping its corpus in .fuzz-corpus/NAME/ so the next run starts where this one stopped.
-# A crash is written to .fuzz-corpus/NAME/crash-HASH and replayed first next time.
+# Each run starts from the seeds in tests/fuzz-seeds/NAME/ (tools/fuzz-seeds.py writes them). A crash is
+# written to .fuzz-corpus/NAME/crash-HASH and replayed first next time.
 #
 #   tools/fuzz.sh                     30 seconds per property, one property per core
 #   tools/fuzz.sh 600                 10 minutes per property
@@ -30,6 +31,8 @@ done
 mkdir -p .fuzz-corpus
 one() {
     local name="$1" log=".fuzz-corpus/$1.log" status=0
+    mkdir -p ".fuzz-corpus/$name"
+    if [ -d "tests/fuzz-seeds/$name" ]; then cp tests/fuzz-seeds/"$name"/* ".fuzz-corpus/$name/"; fi
     timeout "$((secs + 300))" "$ail" test --fuzz "$name" --time "$((secs * 1000))" \
         --corpus ".fuzz-corpus/$name" fuzz.ail > "$log" 2>&1 || status=$?
     case "$status" in

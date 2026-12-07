@@ -1,0 +1,5 @@
+=example.com, www.example.com
+=/api/*
+=8080
+=172.17.0.2
+=running
