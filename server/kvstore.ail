@@ -53,19 +53,19 @@ fn kv_of(kind str, ep str) acme.Kv
 ## Values are never empty (certificates, keys, JSON), so a nil reply is
 ## an unset key.
 fn redis_get(ep str, k str) str? ! Fail
-    got := redis_cmd(ep, ["GET", k])?
+    got := redis_cmd(ep, ["GET", k], [])?
     if got == ""
         return none
     got
 
 fn redis_set(ep str, k str, v str) ! Fail
-    _ := redis_cmd(ep, ["SET", k, v])?
+    _ := redis_cmd(ep, ["SET", k, v], [])?
 
 fn redis_del(ep str, k str) ! Fail
-    _ := redis_cmd(ep, ["DEL", k])?
+    _ := redis_cmd(ep, ["DEL", k], [])?
 
 fn redis_create(ep str, k str, v str) bool ! Fail
-    got := redis_cmd(ep, ["SET", k, v, "NX"])?
+    got := redis_cmd(ep, ["SET", k, v, "NX"], [])?
     got == "OK"
 
 # ---- Consul ----

@@ -10,6 +10,11 @@
 ## parameters or methods, filters, and regular-expression paths are passed
 ## over with a message. A cluster without the Gateway API answers 404, and
 ## then only Ingress resources are served.
+##
+## A listener with a `hostname` and `tls.certificateRefs` names the
+## `kubernetes.io/tls` secret its hosts are served with (the first ref; a
+## Secret in the Gateway's own namespace, as cross-namespace refs need a
+## ReferenceGrant, which is not read).
 use config
 use std.regex
 
@@ -18,46 +23,65 @@ use std.regex
 struct GatewayRoutes
     paths List[KubePath]
     upstreams List[str]
+    ## The secrets the Allium Gateways' listeners name.
+    tls List[TlsRef] = []
 
 ## The HTTPRoutes of the cluster at `base` that Allium serves.
-fn gateway_routes(base str) GatewayRoutes ! Fail
-    root := "{base.strip_suffix("/") else base}/apis/gateway.networking.k8s.io/v1"
-    gws := kube_list("{root}/gateways")?
-    routes := kube_list("{root}/httproutes")?
+fn gateway_routes(api KubeApi) GatewayRoutes ! Fail
+    root := "/apis/gateway.networking.k8s.io/v1"
+    gws := kube_list(api, "{root}/gateways")?
+    routes := kube_list(api, "{root}/httproutes")?
     gateway_config(gws, routes)
 
-## The items of a Kubernetes list at `url`; none when the API is not
+## The items of the Kubernetes list at `path`; none when the API is not
 ## installed (404).
-fn kube_list(url str) List[Json] ! Fail
-    mut o := net.options()
-    o.timeout_ms = 10000
-    got := web_request("GET", url, o) else err
-        return Fail(msg: "can't reach kubernetes at {url}: {err}")
+fn kube_list(api KubeApi, path str) List[Json] ! Fail
+    got := kube_get(api, path)?
     if got.status == 404
         return List[Json]()
     if got.status != 200
-        return Fail(msg: "kubernetes answered {got.status} for {url}")
-    doc := parse_json(got.body) else return Fail(msg: "kubernetes did not answer JSON for {url}")
+        return Fail(msg: "{api.name} answered {got.status} for {path}")
+    doc := parse_json(got.body) else return Fail(msg: "{api.name} did not answer JSON for {path}")
     doc.arr("items") else List[Json]()
 
 ## The routes of `routes` attached to an Allium Gateway of `gws`.
 fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
     mut ours := Map[str, List[str]]()
+    mut tls := List[TlsRef]()
     for g in gws
         meta := json_at(g, "metadata")
         spec := json_at(g, "spec")
         if (spec.str("gatewayClassName") else "") != "allium"
             continue
-        key := "{meta.str("namespace") else "default"}/{meta.str("name") else ""}"
+        gns := meta.str("namespace") else "default"
+        key := "{gns}/{meta.str("name") else ""}"
         mut names := List[str]()
         for l in spec.arr("listeners") else List[Json]()
             if h := l.str("hostname")
                 names.push(h)
+                if r := listener_tls(gns, h, l)
+                    tls.push(r)
         ours[key] = names
-    mut out := GatewayRoutes(paths: [], upstreams: [])
+    mut out := GatewayRoutes(paths: [], upstreams: [], tls: tls)
     for r in routes
         route_paths(r, ours, mut out)
     out
+
+## The secret a listener for `host` of a Gateway in namespace `ns` serves
+## with, if it names one Allium can read.
+fn listener_tls(ns str, host str, l Json) TlsRef?
+    refs := json_at(l, "tls").arr("certificateRefs") else return none
+    if refs.len() == 0
+        return none
+    r := refs[0]
+    name := r.str("name") else ""
+    rns := r.str("namespace") else ns
+    kind := r.str("kind") else "Secret"
+    name_re := regex.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return none
+    if kind != "Secret" or rns != ns or not name_re.is_match(name) or not name_re.is_match(ns)
+        io.eprint("allium: gateway listener {host}: certificateRefs must name a Secret in the Gateway's namespace; it keeps automatic HTTPS")
+        return none
+    TlsRef(hosts: [host], ns: ns, name: name)
 
 ## A field of `j` that is an object, or null.
 fn json_at(j Json, key str) Json
@@ -168,7 +192,7 @@ fn route_paths(r Json, ours Map[str, List[str]], mut out GatewayRoutes)
     ]}
     """) else Json.Null).arr("items") else List[Json]()
     got := gateway_config(gws, routes)
-    text := kube_text(got.paths, got.upstreams)
+    text := kube_text(got.paths, got.upstreams, [])
     assert_eq(
         text,
         "upstream kube-shop-shop-0\n    server api.shop.svc:8080 weight 90\n    server api-canary.shop.svc:8080 weight 10\n\nupstream kube-shop-shop-1\n    server front.shop.svc:80 weight 1\n\nshop.example.com\n    proxy -> kube-shop-shop-1\n    /api\n        proxy -> kube-shop-shop-0\n    /api/*\n        proxy -> kube-shop-shop-0\n",

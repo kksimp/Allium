@@ -123,6 +123,7 @@ pub fn acme_loop(
     mut plan := plan0
     mut auto := auto0
     mut served := [a.names.join(",") for a in auto0]
+    mut served_files := file_certs(plan0)
     # The chain last seen for each certificate: one another node of a
     # cluster stored (shared storage) is swapped in when it differs.
     mut chains := Map[str, str]()
@@ -134,6 +135,12 @@ pub fn acme_loop(
         # New names may already have stored certificates to load.
         mut changed := now_names != served
         served = now_names
+        # So do certificate files a reload or provider names anew (such as
+        # Kubernetes TLS secrets, server/kube.ail).
+        now_files := file_certs(plan)
+        if now_files != served_files
+            changed = true
+        served_files = now_files
         # Names got on demand (ondemand.ail) are renewed here too.
         mut every := auto
         for d in sh.demand.get()
@@ -197,10 +204,21 @@ pub fn acme_loop(
             time.sleep_ms(1000)
             waited += 1000
             if waited % 5000 == 0
-                now := [a.names.join(",") for a in auto_certs(c, sh.live.get().plan)]
-                if now != names
+                live := sh.live.get().plan
+                now := [a.names.join(",") for a in auto_certs(c, live)]
+                if now != names or file_certs(live) != served_files
                     break
     g.wait_all() else return
+
+## The certificate and key files the TLS ports of `plan` serve, as one
+## string, so a change of files is seen.
+fn file_certs(plan route.Plan) str
+    mut out := List[str]()
+    for p in plan.ports
+        for x in p.certs
+            if x.mode == "files"
+                out.push("{p.port}:{x.cert}:{x.key}")
+    out.join("\n")
 
 ## The open listeners and what their certificates come from.
 struct Certs
