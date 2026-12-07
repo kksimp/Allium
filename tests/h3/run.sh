@@ -40,6 +40,9 @@ client() { client_on "$port" "$@"; }
 client_on() { local p=$1; shift; timeout 60 "$work/venv/bin/python" -I tests/h3/client.py "$p" "$work/cert.pem" "$@" 2>&1 || true; }
 check "small reply" "$(client /hello)" "200 13 hello over h3"
 check "2 MB file" "$(client /big.txt | cut -d' ' -f1,2)" "200 2000000"
+# Path MTU discovery: on loopback the probe of 1452 bytes arrives, and the
+# rest of a large reply goes in datagrams that large.
+check "path MTU" "$(client --stats /big.txt | awk '/^largest-datagram/ { print $2, ($3 > 1000) ? "many" : $3 }')" "1452 many"
 # WebSocket over HTTP/3 (RFC 9220): extended CONNECT, echoes through the
 # backend, a plain request beside it, and the close handshake.
 check "websocket" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ws.py "$port" "$work/cert.pem" /ws 3 2>&1 | tr '\n' ' ' || true)" \
@@ -57,7 +60,7 @@ check "key updates" "$(client --rounds 3 --key-update /big.txt | cut -d' ' -f1,2
 # twice, closing the old socket, and the replies follow it.
 check "connection migration" "$(client --rounds 3 --migrate /hello /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 13 200 2000000 200 13 200 2000000 moved 200 13 200 2000000 moved "
 # Retry: the handshake starts again with the token, and the request works.
-check "Retry" "$(client_on "$retry_port" --stats / | grep -v qpack | tr '\n' ' ')" "200 13 after a retry retries 1 "
+check "Retry" "$(client_on "$retry_port" --stats / | grep -v '^qpack\|^largest' | tr '\n' ' ')" "200 13 after a retry retries 1 "
 # A body over the route's max_body (1 MB by default) gets 413 as soon as
 # it passes the limit, before the request ends, and the client is asked to
 # stop sending; a small one is read.
