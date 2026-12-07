@@ -15,6 +15,7 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium explain [FILE]` | Says in plain language what the configuration does, block by block. With `--url URL`, says which site and route a request takes, every setting in force for it, and what answers it. See [assistant.md](assistant.md). |
 | `allium suggest GOAL...` | Proposes the settings that reach a goal described in words, such as `allium suggest rate limit the api`. With a configuration and no goal, reviews it for likely mistakes and improvements. Offline and rule-based. See [assistant.md](assistant.md). |
 | `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
+| `allium trust [FILE]` | Adds the local CA's root (the one behind `tls internal` and `localhost` certificates) to this machine's trust store, so browsers and tools accept those certificates; `--remove` takes it out. Needs administrator rights. See [automatic-https.md](automatic-https.md#the-local-ca-tls-internal). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
 | `allium build --with DIR [-o FILE]` | Builds an Allium binary with extensions compiled in: each `--with` names an extension directory or git URL. See [extensions.md](extensions.md). |
 | `allium service systemd\|launchd [FILE]` | Prints a systemd unit or a launchd property list that runs this binary with `FILE` (`/etc/allium/allium.conf` by default). See [Running as a service](#running-as-a-service). |
@@ -40,6 +41,8 @@ Options:
 - `suggest -c FILE`: the configuration to tailor suggestions to, or to
   review when no goal is given (`allium.conf` by default, when it exists).
 - `service --bin PATH`: the binary the service runs, instead of this one.
+- `trust --remove`: take the local CA's root out of the trust store again;
+  `trust -n`, `trust --dry-run`: print the commands instead of running them.
 - `build -w DIR`, `build --with DIR`: an extension to compile in (repeat it for more);
   `build -o FILE`: the binary to write (`allium` by default); `build --src DIR`:
   the Allium source to build (found from this binary by default); `build --ail PATH`:

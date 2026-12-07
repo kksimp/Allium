@@ -16,6 +16,7 @@ A web server, reverse proxy and load balancer written in AIL.
   version               print the Allium version and its AIL commit
   service               print a systemd unit or launchd property list that runs this Allium
   hash-password         read a password on standard input and print its hash for an auth basic file
+  trust                 add the local CA's root to this machine's trust store
   build                 build an Allium with extensions compiled in
   -h, --help            show this help
   -V, --version         show the version

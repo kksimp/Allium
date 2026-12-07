@@ -162,8 +162,13 @@ The names that go to the local CA without `tls internal` are `localhost` and
 - Each server certificate lives seven days and is signed again when less
   than two days are left, so a leaked key is useful only briefly.
 - Browsers and tools trust these certificates once `ROOT/pki/local/root.crt`
-  is added to their trust store (for curl, `--cacert`). Allium doesn't change
-  the system trust store by itself.
+  is added to their trust store. `sudo allium trust` does that with the
+  system's own tool: `security add-trusted-cert` on macOS, `certutil` on
+  Windows, `update-ca-certificates` on Debian, Ubuntu and Alpine, and
+  `trust anchor` on Fedora, RHEL, Arch and SUSE (`--dry-run` prints the
+  commands; `--remove` undoes it). Firefox keeps its own store on Linux, and
+  curl can take the file with `--cacert`. Allium never changes the trust
+  store unless you run that command.
 
 The root key never leaves the storage directory. Keep it as private as the
 other keys there: anyone with it can make certificates your machines trust.
@@ -291,4 +296,3 @@ test at Let's Encrypt's production directory; use its staging directory
 - More DNS providers, such as Google Cloud DNS (which needs RSA signing in
   AIL) and Hetzner;
   until then, `dns exec` reaches them.
-- A command that adds the local CA's root to the system trust store.

@@ -42,7 +42,7 @@ mkdir -p .build
 # Below the kernel's ephemeral ports (32768 and up on Linux), so an outgoing
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
@@ -98,6 +98,9 @@ global
     provider consul http://127.0.0.1:$http key allium/consul every 1s
     provider etcd http://127.0.0.1:$b1 key $work/etcd.conf every 1s
     provider redis redis://:pw@127.0.0.1:$rds/1 key allium/redis every 1s
+    provider redis rediss://:pw@127.0.0.1:$rdst/1 key allium/rediss every 1s
+        tls_ca $work/cert.pem
+        tls_server_name localhost
     provider docker http://127.0.0.1:$http/docker every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
@@ -336,9 +339,13 @@ openssl ocsp -index "$work/ocsp-index.txt" -port "$ocp" -rsigner "$work/ca.pem" 
     -CA "$work/ca.pem" -nmin 60 > /dev/null 2>&1 & pids+=($!)
 # Redis, for the redis provider, when it is installed.
 if command -v redis-server > /dev/null; then
-    redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw > /dev/null & pids+=($!)
+    # The same server answers TLS (rediss://) on a second port.
+    redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw \
+        --tls-port "$rdst" --tls-cert-file "$work/cert.pem" --tls-key-file "$work/key.pem" \
+        --tls-ca-cert-file "$work/cert.pem" --tls-auth-clients no > /dev/null & pids+=($!)
     for _ in $(seq 50); do redis-cli -p "$rds" -a pw --no-auth-warning ping > /dev/null 2>&1 && break; sleep 0.1; done
     printf 'http://redis.test:%s\n    respond 200 "from redis"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/redis > /dev/null
+    printf 'http://rediss.test:%s\n    respond 200 "from redis over TLS"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/rediss > /dev/null
 fi
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
@@ -478,6 +485,7 @@ expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
 expect "docker provider" "$(curl_ -H 'Host: docker.test' "$H/x" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
 if command -v redis-server > /dev/null; then
     expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
+    expect "redis provider over TLS" "$(curl_ -H 'Host: rediss.test' "$H/")" "from redis over TLS"
 fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "

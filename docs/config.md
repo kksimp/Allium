@@ -422,7 +422,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
 | `metrics` | `metrics ADDRESS\|off` | the global block | Where the Prometheus metrics endpoint listens. |
 | `tracing` | `tracing URL [sample DECIMAL]` | the global block | Send OpenTelemetry traces to this OTLP/HTTP endpoint. |
-| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [key VALUE] [every DURATION]`<br>`provider plugin NAME [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider. |
+| `provider` | `provider docker\|kubernetes\|consul\|etcd\|redis\|http [ENDPOINT] [key VALUE] [every DURATION]`<br>`provider plugin NAME [ENDPOINT] [every DURATION]` | the global block | A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider. Its block takes the tls_* settings. |
 | `max_connections` | `max_connections NUMBER [per_ip NUMBER]` | the global block, a stream block | The most client connections open at once, in all and (global only) from one address. |
 | `history` | `history NUMBER` | the global block | How many earlier configurations the admin API keeps for rollback. |
 | `watch` | `watch on\|off` | the global block | Reload when the configuration file or a file it includes changes (off by default). |
@@ -497,10 +497,10 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `header_up` | `header_up NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on requests to the backend, or remove it with -Name. |
 | `header_down` | `header_down NAME [VALUE]` | a proxy block, an upstream block, an mcp block | Set a header on responses from the backend, or remove it with -Name. |
 | `keepalive` | `keepalive NUMBER` | a proxy block, an upstream block, an mcp block | Idle connections kept open to each backend. |
-| `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block | Whether backend certificates are verified (on by default). |
-| `tls_ca` | `tls_ca PATH` | a proxy block, an upstream block | Trust the PEM certificates in this file for backends, instead of the system's. |
-| `tls_server_name` | `tls_server_name NAME` | a proxy block, an upstream block | The name sent to TLS backends (SNI) and checked in their certificates, instead of the host. |
-| `tls_client` | `tls_client CERT KEY` | a proxy block, an upstream block | A certificate and key to present to TLS backends that ask for one. |
+| `tls_verify` | `tls_verify on\|off` | a proxy block, an upstream block, a provider block | Whether the certificates of TLS backends and providers are verified (on by default). |
+| `tls_ca` | `tls_ca PATH` | a proxy block, an upstream block, a provider block | Trust the PEM certificates in this file for TLS backends and providers, instead of the system's. |
+| `tls_server_name` | `tls_server_name NAME` | a proxy block, an upstream block, a provider block | The name sent to TLS backends and providers (SNI) and checked in their certificates, instead of the host. |
+| `tls_client` | `tls_client CERT KEY` | a proxy block, an upstream block, a provider block | A certificate and key to present to TLS backends and providers that ask for one. |
 | `pass_host` | `pass_host on\|off` | a proxy block, an upstream block, an mcp block | Send the client's Host header to the backend (on by default). |
 | `forwarded` | `forwarded on\|off` | a proxy block, an upstream block, an mcp block | Also send the standard Forwarded header (RFC 7239) to the backend (off by default). |
 | `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |
@@ -603,6 +603,12 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `allow_tools` | `allow_tools NAMES...` | an mcp block | Only these tools may be called. |
 | `deny_tools` | `deny_tools NAMES...` | an mcp block | These tools may not be called. |
+
+### provider blocks
+
+| Setting | Written as | Allowed in | What it does |
+|---|---|---|---|
+| `token_file` | `token_file PATH` | a provider block | Kubernetes: send the bearer token in this file, instead of the pod's service-account token. |
 <!-- settings:end -->
 
 ## Design notes
