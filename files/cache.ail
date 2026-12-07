@@ -12,7 +12,12 @@
 ## descriptor is the writer's to close), so what is sent always matches its
 ## headers.
 ##
-## `file_cache off` in the global block turns it off; `file_cache on [max
+## It also keeps static files compressed on the fly (server/compress.ail),
+## keyed by path, size, modification time, coding and level, so a busy file
+## is compressed once rather than for every request: up to 64 MiB of
+## compressed bodies, each up to 4 MiB.
+##
+## `file_cache off` in the global block turns both off; `file_cache on [max
 ## N] [valid DURATION]` tunes it.
 use config
 
@@ -23,6 +28,10 @@ FILE_SHARDS := 64
 pub FILE_CACHE_MAX := 16384
 ## How long an entry is trusted unless `valid` says otherwise.
 pub FILE_CACHE_VALID := 1000
+
+## The most bytes of compressed bodies kept, and the largest one kept.
+PACKED_MAX := 67108864
+PACKED_ONE := 4194304
 
 ## What a path is.
 STAT_MISSING := 0
@@ -37,6 +46,9 @@ pub struct Cache
     valid Atomic[int]
     ## The most entries kept.
     max Atomic[int]
+    ## Compressed static files, by `packed_key`, and their total size.
+    packed List[Mutex[Map[str, bytes]]]
+    packed_bytes Atomic[int]
 
 ## What a lookup found: a path's kind, size and modification time, or the
 ## file system path a request path resolved to (`path`, "" for refused).
@@ -52,6 +64,8 @@ pub fn new_cache() Cache
         shards: [Mutex(Map[str, Stat]()) for _ in 0..FILE_SHARDS],
         valid: Atomic(FILE_CACHE_VALID),
         max: Atomic(FILE_CACHE_MAX),
+        packed: [Mutex(Map[str, bytes]()) for _ in 0..FILE_SHARDS],
+        packed_bytes: Atomic(0),
     )
 
 ## Puts the `file_cache` setting `st` (none for the defaults) in force.
@@ -69,6 +83,43 @@ pub fn Cache.configure(self, st config.Setting?)
     if valid <= 0
         for sh in self.shards
             sh.set(Map[str, Stat]())
+        for sh in self.packed
+            sh.set(Map[str, bytes]())
+        self.packed_bytes.store(0)
+
+## The key of a compressed file: what changes when the file or the encoding
+## does.
+pub fn packed_key(path str, off int, n int, mtime str, coding str, level int) str
+    "{coding}:{level}:{off}:{n}:{mtime}:{path}"
+
+## The compressed body kept under `key`, if any.
+pub fn Cache.packed_get(self, key str) bytes?
+    if self.valid.load() <= 0
+        return none
+    mut out := b""
+    mut found := false
+    with self.packed[shard_of(key)] as mut m
+        if b := m.get(key)
+            out = b
+            found = true
+    if found then out else none
+
+## Keeps `body` under `key`. Past the budget the shard is emptied first, and
+## while one shard holds most of it, every shard.
+pub fn Cache.packed_keep(self, key str, body bytes)
+    if self.valid.load() <= 0 or body.len() > PACKED_ONE
+        return
+    if self.packed_bytes.load() + body.len() > PACKED_MAX
+        for sh in self.packed
+            with sh as mut m
+                gone := m.values().fold(0, |acc, b| acc + b.len())
+                m.clear()
+                self.packed_bytes.add(-gone)
+    with self.packed[shard_of(key)] as mut m
+        if old := m.get(key)
+            self.packed_bytes.add(-old.len())
+        m[key] = body
+        self.packed_bytes.add(body.len())
 
 ## The entry for `key`, if it is still trusted.
 fn Cache.find(self, key str) Stat?
@@ -154,3 +205,26 @@ fn stat_now(path str) Stat
     for sh in c.shards
         total += (sh.get()).len()
     assert(total <= FILE_SHARDS)
+
+@test fn keeps_compressed_files_by_key()
+    c := new_cache()
+    k := packed_key("/www/a.html", 0, 10, "Mon, 07 Dec 2026 04:00:00 GMT", "gzip", -1)
+    assert(c.packed_get(k) == none)
+    c.packed_keep(k, b"zipped")
+    assert_eq(c.packed_get(k), b"zipped")
+    # Another modification time is another key.
+    assert(
+        c.packed_get(packed_key(
+            "/www/a.html",
+            0,
+            10,
+            "Mon, 07 Dec 2026 04:00:01 GMT",
+            "gzip",
+            -1,
+        )) == none,
+    )
+    c.packed_keep(k, b"zip")
+    assert_eq(c.packed_bytes.load(), 3)
+    c.configure(none)
+    c.packed_keep("big", bytes.zeros(PACKED_ONE + 1))
+    assert(c.packed_get("big") == none)

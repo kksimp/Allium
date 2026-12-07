@@ -117,6 +117,7 @@ ACCEPTORS := 4
 ## parsed but not built yet can never be silently ignored (spec 1,
 ## anti-goals).
 pub BUILT := {
+    "file_cache",
     "log",
     "error_log",
     "read_timeout",
@@ -1034,6 +1035,19 @@ H2_PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 ## closes the connection.
 ## `peer` is the client's address: the connection's, or the one its PROXY
 ## protocol header named.
+## The context requests on port `index` are answered in.
+fn conn_ctx(live Live, index int, sh Shared) Ctx
+    Ctx(
+        plan: live.plan,
+        port: live.plan.ports[index],
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+        ai: sh.ai,
+        files: sh.files,
+    )
+
 fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer str)
     mut live := sh.live.get()
     mut ver := sh.version.load()
@@ -1045,6 +1059,9 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
     here := conn.local()
     # The body being streamed for the request in hand (`stream_requests`).
     mut uploads := List[ref Uploading]()
+    # Built once per connection and again after a reload, not per request:
+    # it holds the whole plan, and building it copies that.
+    mut ctx := conn_ctx(live, index, sh)
     while not sh.stopping.load()
         got := rd.next_head(live.limits) else err
             refuse(conn, err, sh, live, peer, index)
@@ -1053,24 +1070,14 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
         if sh.version.load() != ver
             ver = sh.version.load()
             live = sh.live.get()
-        port := live.plan.ports[index]
-        ctx := Ctx(
-            plan: live.plan,
-            port: port,
-            ups: live.pool,
-            lim: sh.lim,
-            auth: sh.auth,
-            cache: sh.cache,
-            ai: sh.ai,
-            files: sh.files,
-        )
+            ctx = conn_ctx(live, index, sh)
         mut req := h.req
         req.peer = peer
-        req.tls = port.tls
-        req.port = port.port
+        req.tls = ctx.port.tls
+        req.port = ctx.port.port
         req.tls_version = tls_ver
         req.client_name = client
-        req.local = local_addr(here, live.bind, port.port)
+        req.local = local_addr(here, live.bind, ctx.port.port)
         req.start_ns = time.mono_ns()
         real_client(mut req, live.plan.global)
         req.country = mw.country_of(live.geo, req.remote_ip())
@@ -1096,7 +1103,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
                 return
         sh.inflight.add(1)
         mut reply := challenge(sh, req) else answer(ctx, req, t)
-        if alt := alt_svc(port)
+        if alt := alt_svc(ctx.port)
             reply.headers.push(alt)
         mut keep := h.keep_alive and not sh.stopping.load()
         for st in uploads
@@ -1170,12 +1177,15 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
 
 fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, bytes int)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
-    mut r := req
-    r.user = reply.user
     site := if t.site >= 0
         and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
     count(sh.metrics, site, reply.status, ms, bytes)
     end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, bytes)
+    if log_to(t.chosen.settings, live.plan.global) == "off"
+        # No entry to build: it would copy the request.
+        return
+    mut r := req
+    r.user = reply.user
     record(sh.logs, t.chosen.settings, live.plan.global, Entry(
         req: r,
         status: reply.status,

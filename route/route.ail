@@ -130,17 +130,16 @@ pub fn is_handler(s config.Setting) bool
     HANDLER_NAMES.contains(s.name) or (s.name == "redirect" and not s.has("from"))
 
 ## The route for `req` under `n`, walking down as long as a child matches.
+## Recursive, so that no node is copied on the way down (a `mut node`
+## walk copied the whole subtree at each step); the deepest captures win.
 pub fn Node.choose(self, req msg.Request) Chosen
-    mut caps := List[str]()
-    mut node := self
-    while true
-        i, got := node.pick(req)
-        if i < 0
-            break
-        if got.len() > 0
-            caps = got
-        node = node.children[i]
-    Chosen(settings: node.settings, captures: caps, label: node.label)
+    i, got := self.pick(req)
+    if i < 0
+        return Chosen(settings: self.settings, label: self.label)
+    mut c := self.children[i].choose(req)
+    if c.captures.len() == 0
+        c.captures = got
+    c
 
 ## The named route `name` (`@app`, without the @) of this site, if it has
 ## one.
