@@ -735,6 +735,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
     mut nl := live_of(full, plan)
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
+        h2idle: old.pool.h2idle,
         stats: old.pool.stats,
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),
