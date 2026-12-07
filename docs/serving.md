@@ -473,7 +473,7 @@ example.com
 | Conditional requests | `If-None-Match` and `If-Modified-Since` give `304`; `If-Match` and `If-Unmodified-Since` give `412` when they fail |
 | Ranges | One range gives `206` with `Content-Range`; several give `multipart/byteranges`; none satisfiable gives `416`; `If-Range` is honoured; more than 64 ranges are answered with the whole file |
 | Precompressed files | Off; `precompressed on` serves `FILE.br`, `FILE.zst` or `FILE.gz` (in that order) when the client accepts the encoding |
-| Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream` |
+| Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream`. `media_type mjs, js -> text/javascript` adds or replaces one, and `default_media_type text/plain` sets the type of an unknown extension, for a site or route |
 
 On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
 so it never passes through Allium's memory. Over TLS and on Windows it is read
@@ -701,11 +701,27 @@ api.example.com
 
 `log` names a file, `stdout`, `stderr` or `off`, then either `format` with
 `combined` (the default, as nginx's), `common` or `json`, or
-`template "..."` with the
-placeholders of [config.md](config.md#placeholders) plus `{status}`,
-`{bytes_sent}`, `{duration}`, `{request_line}`, `{upstream}`, `{time}`,
-`{time_iso}` and `{time_ms}`. A site or route's `log` replaces the global
-one; with none set, nothing is logged. Times are in UTC.
+`template "..."` with the placeholders of
+[config.md](config.md#placeholders) and these, which only log templates have:
+
+| Placeholder | Is |
+|---|---|
+| `{status}`, `{bytes_sent}`, `{request_line}` | the reply's status, the bytes of its body, and the request line (`GET /a HTTP/1.1`) |
+| `{time}`, `{time_iso}`, `{time_ms}` | when the line is written: `10/Oct/2026:13:55:36 +0000`, ISO 8601, or Unix milliseconds |
+| `{duration}`, `{duration_s}` | how long the request took, in milliseconds, or in seconds with three decimals as nginx's `$request_time` |
+| `{upstream}`, `{upstream_status}` | the backend that answered and its status |
+| `{upstream_duration}`, `{upstream_duration_s}` | the backend's time, in milliseconds or seconds: from connecting until its reply head arrived, and its body when Allium reads it whole |
+| `{upstream_header.NAME}` | a header the backend sent, before `header_down` changes it |
+| `{response_header.NAME}` | a header of the reply as sent to the client |
+
+The backend placeholders are `-` when no backend answered, as are header
+placeholders for a header the reply doesn't have. A site or route's `log`
+replaces the global one; with none set, nothing is logged. Times are in UTC.
+
+```
+global
+    log /var/log/allium/access.log template "{remote_ip} [{time}] \"{request_line}\" {status} {duration_s} {upstream_status} {upstream_duration_s} \"{upstream_header.X-User}\""
+```
 
 Each log file has a writer task of its own: requests hand it their line and
 move on, and it writes in batches. A JSON line looks like this:

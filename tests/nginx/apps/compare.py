@@ -3,7 +3,8 @@
 
 One nginx configuration (below) holds the patterns: certbot's host redirects, a server's proxy_set_header lines
 inherited by its locations (and replaced by a location's own), `alias`, a WebSocket map under another name, a
-named location after try_files, and error pages on proxied replies.
+named location after try_files, error pages on proxied replies, and Discourse's and GitLab's downloads:
+X-Accel-Redirect to an internal location, a `set` constant, media types, and a location nested in `location /`.
 It is served by nginx, and converted by `allium import` and served by Allium; both get the same requests, and
 the status, the headers that matter and what the backend saw must agree. Run from the repository root:
 
@@ -110,6 +111,37 @@ http {{
             proxy_pass http://app;
         }}
     }}
+
+    # Discourse's and GitLab's shape: the application answers with
+    # X-Accel-Redirect and nginx sends the file from an internal location.
+    server {{
+        listen 127.0.0.1:{port};
+        server_name accel.test;
+        set $files {work}/protected;
+        root {work}/www;
+        include {mime};
+        types {{
+            text/x-note note;
+        }}
+
+        location / {{
+            proxy_pass http://app;
+            location ~ \\.txt$ {{
+                expires 1h;
+            }}
+        }}
+        location /protected/ {{
+            internal;
+            alias $files/;
+        }}
+        location /plain/ {{
+            alias {work}/assets/;
+            default_type text/plain;
+        }}
+        location @pulled {{
+            return 200 "pulled $uri";
+        }}
+    }}
 }}
 """
 
@@ -130,7 +162,22 @@ REQUESTS = [
     ("named.test", "/missing", ["body"]),
     ("named.test", "/down/x", ["body"]),
     ("named.test", "/caught/missing", ["body"]),
+    ("accel.test", "/accel/file", ["body", "content-type", "content-disposition"]),
+    ("accel.test", "/accel/note", ["body", "content-type"]),
+    ("accel.test", "/accel/named", ["body"]),
+    ("accel.test", "/accel/missing", []),
+    ("accel.test", "/protected/doc.pdf", []),
+    ("accel.test", "/file.txt", ["body", "cache-control"]),
+    ("accel.test", "/plain/c.zzz", ["body", "content-type"]),
 ]
+
+# What /accel/NAME answers with: the X-Accel-Redirect target and the Content-Type sent beside it.
+ACCEL = {
+    "file": ("/protected/doc.pdf", "application/pdf"),
+    "note": ("/protected/a.note", None),
+    "named": ("@pulled", None),
+    "missing": ("/protected/gone.pdf", "application/pdf"),
+}
 
 # Request headers the backend reports. Allium always sends X-Forwarded-Proto, and nginx's Connection header
 # depends on its HTTP version to the backend, so those two are left out.
@@ -141,6 +188,16 @@ class Backend(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path.startswith("/accel/"):
+            to, ctype = ACCEL[self.path[len("/accel/"):]]
+            self.send_response(200)
+            self.send_header("X-Accel-Redirect", to)
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", 'attachment; filename="doc.pdf"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.endswith("/missing"):
             body = b"backend 404\n"
             self.send_response(404)
@@ -214,6 +271,17 @@ def main():
         f.write("alias a\n")
     with open(f"{work}/assets/sub/b.txt", "w") as f:
         f.write("alias b\n")
+    with open(f"{work}/assets/c.zzz", "w") as f:
+        f.write("plain c\n")
+    os.makedirs(f"{work}/protected")
+    with open(f"{work}/protected/doc.pdf", "w") as f:
+        f.write("protected pdf\n")
+    with open(f"{work}/protected/a.note", "w") as f:
+        f.write("a note\n")
+    # nginx's own table of media types, which accel.test includes as nginx.conf does.
+    mime = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(a.nginx))), "conf", "mime.types")
+    if not os.path.exists(mime):
+        sys.exit(f"no mime.types next to {a.nginx} (looked for {mime})")
     # nginx's workers may run as an unprivileged user: let them read the tree.
     for d, _, _ in os.walk(work):
         os.chmod(d, 0o755)
@@ -225,7 +293,7 @@ def main():
         for kind, port in PORTS.items():
             conf = f"{work}/{kind}-nginx.conf"
             with open(conf, "w") as f:
-                f.write(CONFIG.format(work=work, kind=kind, port=port, backend=BACKEND, dead=DEAD))
+                f.write(CONFIG.format(work=work, kind=kind, port=port, backend=BACKEND, dead=DEAD, mime=mime))
             log = f"{work}/{kind}.out"
             if kind == "nginx":
                 args = [a.nginx, "-p", work, "-c", conf, "-g", "daemon off;"]

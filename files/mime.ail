@@ -80,6 +80,28 @@ pub fn type_of(name str) str
     ext := name.slice(dot + 1, name.len()).to_lower()
     TYPES.get(ext) else "application/octet-stream"
 
+## The type for a file name with `media_type` overrides (extension to
+## type) and `default_media_type` (none set: application/octet-stream).
+pub fn type_with(name str, overrides Map[str, str], fallback str) str
+    if overrides.len() == 0 and fallback == ""
+        return type_of(name)
+    dot := name.rfind(".") else return if fallback
+        == "" then "application/octet-stream" else fallback
+    ext := name.slice(dot + 1, name.len()).to_lower()
+    if t := overrides.get(ext)
+        return t
+    if t := TYPES.get(ext)
+        return t
+    if fallback == "" then "application/octet-stream" else fallback
+
+@test fn media_type_overrides()
+    o := {"mjs": "text/javascript", "log": "text/plain"}
+    assert_eq(type_with("a.MJS", o, ""), "text/javascript")
+    assert_eq(type_with("a.log", o, ""), "text/plain")
+    assert_eq(type_with("a.png", o, ""), "image/png")
+    assert_eq(type_with("a.unknown", o, ""), "application/octet-stream")
+    assert_eq(type_with("token", {}, "text/plain"), "text/plain")
+
 ## Whether responses of this type are worth compressing on the fly.
 pub fn compressible(ctype str) bool
     t := ctype.split(";")[0].trim().to_lower()

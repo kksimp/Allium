@@ -298,3 +298,40 @@ fn valid(r Imported) str
     assert(out.contains("header_up -Proxy\n"))
     assert(out.contains("ttl 7d\n"))
     assert(not out.contains("ttl 24h"))
+
+## Discourse's and GitLab's shape: `internal` locations, reached by the
+## backend's X-Accel-Redirect, and a server-level `set` used as a constant.
+@test fn internal_locations_and_x_accel_redirect() !
+    text := "server \{\n    listen 80;\n    set $public /var/www/app/public;\n    root $public;\n    location /downloads/ \{\n        internal;\n        alias $public/;\n    }\n    location / \{\n        location ~ \\.json$ \{ expires 1h; }\n        proxy_pass http://127.0.0.1:3000;\n    }\n    location @app \{ internal; proxy_pass http://127.0.0.1:3000; proxy_ignore_headers X-Accel-Redirect; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("    root /var/www/app/public\n"))
+    assert(out.contains("    /downloads/*\n        internal on\n        files /var/www/app/public/\n            strip_prefix /downloads/\n"))
+    assert(out.contains("    proxy -> http://127.0.0.1:3000\n        pass_host off\n        accel_redirect on\n"))
+    at := out.find("@app") else 0
+    named := out.slice(at, out.find("~ \\.json$") else out.len())
+    assert(not named.contains("accel_redirect"))
+    assert(not named.contains("internal"))
+    # A location nested in `location /` is a route of the site.
+    assert(out.contains("    ~ \\.json$\n        expires 1h\n        files\n"))
+    assert_eq(r.unmapped.len(), 0)
+
+## An internal location's nested and copied regex locations aren't internal
+## in nginx; Allium routes inherit settings, so they say `internal off`.
+@test fn routes_inside_an_internal_one_are_not_internal() !
+    text := "server \{ listen 80; root /srv; location /p/ \{ internal; location /p/open/ \{ expires 1h; } } location ~ \\.png$ \{ expires 1d; } }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("        /p/open/*\n            expires 1h\n            internal off\n"))
+    assert_eq(out.split("internal off").len(), 3)
+
+## `types` add to Allium's media types, `default_type` sets the type of an
+## unknown extension, and /dev/stdout is the portable `stdout`.
+@test fn media_types_and_log_streams() !
+    text := "http \{\n    include mime.types;\n    default_type application/octet-stream;\n    log_format timed '$remote_addr $status $request_time $upstream_response_time \"$upstream_http_x_user\" \"$sent_http_content_type\"';\n    access_log /dev/stdout timed;\n    server \{\n        listen 80;\n        root /srv;\n        types \{ text/javascript mjs; application/wasm wasm; }\n        location /.well-known/ \{ default_type text/plain; }\n    }\n}\n"
+    r := convert_nginx(text, "nginx.conf", false)?
+    out := valid(r)
+    assert(out.contains("    media_type mjs -> text/javascript\n    media_type wasm -> application/wasm\n"))
+    assert(out.contains("        default_media_type text/plain\n"))
+    assert(out.contains("log stdout template \"\{remote_ip} \{status} \{duration_s} \{upstream_duration_s} \\\"\{upstream_header.X-User}\\\" \\\"\{response_header.Content-Type}\\\"\""))
+    assert_eq(r.unmapped.len(), 0)
