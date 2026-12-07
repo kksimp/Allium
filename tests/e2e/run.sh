@@ -650,6 +650,8 @@ expect "uwsgi post" "$(curl_ -d hello "$UG/u?x=2" | grep -E '^(REQUEST_METHOD|QU
 expect "uwsgi status" "$(curl_ -w ' %{http_code}' "$UG/missing.php")" "no such page 404"
 expect "breaker closed" "$(curl_ -o /dev/null -w '%{http_code} ' "http://127.0.0.1:$php/broken/1"; curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/2")" "502 502"
 expect "breaker open" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/3")" "503"
+expect "502 reason logged" "$(grep -cE "allium: (backend .*:$dead: |proxy .*no backend is up)" "$work/allium.err" | sed 's/^[1-9][0-9]*$/yes/')" "yes"
+expect "502 reason logged once" "$(grep "allium: backend .*:$dead: " "$work/allium.err" | sort | uniq -d | wc -l | tr -d ' ')" "0"
 expect "breaker retry-after" "$(curl_ -D - -o /dev/null "http://127.0.0.1:$php/broken/4" | grep -ic '^retry-after: [0-9]')" "1"
 expect "uwsgi big" "$(curl_ "$UG/big.php" | wc -c | tr -d ' ')" "100000"
 
