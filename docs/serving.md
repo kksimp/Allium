@@ -601,7 +601,10 @@ example.com
 ```
 
 Requests over HTTP/3 go through the same sites, routes and handlers as
-the others. One task owns the UDP socket and every QUIC connection on it;
+the others. A request body is held only up to its route's `max_body`: past
+it the client gets `413` at once and is asked to stop sending
+(STOP_SENDING), and the handshake bytes a client may send are capped at
+64 KiB per encryption level. One task owns the UDP socket and every QUIC connection on it;
 each request is answered in a task of its own. What is built: the QUIC
 handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno

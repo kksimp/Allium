@@ -58,6 +58,11 @@ check "key updates" "$(client --rounds 3 --key-update /big.txt | cut -d' ' -f1,2
 check "connection migration" "$(client --rounds 3 --migrate /hello /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 13 200 2000000 200 13 200 2000000 moved 200 13 200 2000000 moved "
 # Retry: the handshake starts again with the token, and the request works.
 check "Retry" "$(client_on "$retry_port" --stats / | grep -v qpack | tr '\n' ' ')" "200 13 after a retry retries 1 "
+# A body over the route's max_body (1 MB by default) gets 413 as soon as
+# it passes the limit, before the request ends, and the client is asked to
+# stop sending; a small one is read.
+check "body too large" "$(client --post 3000000 --open /hello | awk '{ print $1, $NF }')" "413 stop-sending"
+check "small body" "$(client --post 1000 /hello | cut -d' ' -f1)" "200"
 # Stopping: a request still running is answered, the connection closes,
 # and the server exits well within its grace period.
 client /slow > "$work/slow.out" & cpid=$!
