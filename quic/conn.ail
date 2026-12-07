@@ -61,6 +61,10 @@ PROBE_TRIES := 3
 ## loop wakes at least this often.
 PACE_BURST_US := 5000
 
+## Packets a probe timeout sends past the congestion window (RFC 9002
+## 6.2.4 allows two).
+PTO_PROBES := 2
+
 ## Datagrams sent per `poll` at most.
 POLL_MAX := 64
 
@@ -93,6 +97,9 @@ struct Space
     ## An ack-eliciting packet arrived since the last ACK went out.
     ack_due bool = false
     discarded bool = false
+    ## Probe packets a probe timeout still lets go past the congestion
+    ## window (RFC 9002 6.2.4).
+    probes_due int = 0
 
 fn space() Space
     Space(recv: Received(), rec: recovery(), crypto_in: reassembly(CRYPTO_MAX))
@@ -840,12 +847,20 @@ pub fn Conn.on_timer(mut self, now int)
             continue
         pt := self.spaces[sp].rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
         if pt >= 0 and pt <= now
-            # A probe (RFC 9002 6.2.4): what is unacknowledged goes again.
+            # Probes (RFC 9002 6.2.4): up to two packets, past the
+            # congestion window, carrying again what the oldest two
+            # unacknowledged packets carried (the rest waits for an ACK
+            # or for loss detection, not a whole window at once).
             self.spaces[sp].rec.pto_count += 1
+            self.spaces[sp].probes_due = PTO_PROBES
             mut again := List[Frame]()
+            mut packets := 0
             for p in self.spaces[sp].rec.sent
+                if packets == PTO_PROBES
+                    break
                 if p.ack_eliciting and not p.probe
                     again.extend(p.frames)
+                    packets += 1
             if again.len() == 0
                 again.push(Frame.Ping)
             self.spaces[sp].queue.extend(again)
@@ -995,7 +1010,7 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
                 out.push(a)
                 size += n
                 self.spaces[sp].ack_due = false
-    if not self.spaces[sp].rec.can_send(self.mtu) and self.spaces[sp].rec.pto_count == 0
+    if not self.spaces[sp].rec.can_send(self.mtu) and self.spaces[sp].probes_due == 0
         return out
     mut rest := List[Frame]()
     for f in self.spaces[sp].queue
@@ -1124,6 +1139,8 @@ fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
         head.push(((pn >> s) & 255).to_u8())
     pkt := protect(bytes.from_list(head), 4, pn, payload, keys)
     kept := frames.filter(|f| eliciting(f))
+    if kept.len() > 0 and self.spaces[sp].probes_due > 0
+        self.spaces[sp].probes_due -= 1
     self.spaces[sp].rec.on_sent(Sent(
         pn: pn,
         at_us: now,

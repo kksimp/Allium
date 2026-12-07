@@ -656,6 +656,10 @@ A burst is at most 5 ms worth at that rate, and never less than ten
 datagrams. Pacing keeps a link with a short queue, such as a home router,
 from dropping the end of each burst, which the sender would then take for
 congestion.
+When no acknowledgement comes in time (a probe timeout), Allium sends
+again what its two oldest unacknowledged packets carried, past the
+congestion window, rather than everything in flight; the rest waits for an
+acknowledgement or for loss detection.
 
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
