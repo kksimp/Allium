@@ -4,6 +4,7 @@
 #   bench/run.sh                         every row it knows, every tool, 5 runs of 30 s each
 #   bench/run.sh --rows 1,3 --tools nginx,haproxy
 #   bench/run.sh --quick                 1 run of 5 s per tool: checks the harness, not a measurement
+#   bench/run.sh --gate                  the gate: 15 runs of 30 s after a 10 s warm-up (docs/benchmarks.md)
 #   bench/run.sh --list                  the rows and their tools
 #
 # Each compared tool runs in Docker (images pinned in bench/versions.env) with host networking, pinned to the
@@ -35,8 +36,9 @@ while [ $# -gt 0 ]; do
         --label) label="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --quick) runs=1; duration=5; warmup=1; shift ;;
+        --gate) runs=15; duration=30; warmup=10; shift ;;
         --list) list=1; shift ;;
-        -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option $1 (bench/run.sh --help)" ;;
     esac
 done
@@ -157,7 +159,7 @@ trap cleanup EXIT
 
 # A config with @THREADS@ replaced by the server core count and @MAXCONN@ by the connections the open-file
 # limit allows, in the scratch space.
-conf() { sed "s/@THREADS@/$threads/g; s/@MAXCONN@/$((nofile / 2))/g" "$here/tools/$1" > "$work/conf/$(basename "$1")"; echo "$work/conf/$(basename "$1")"; }
+conf() { sed "s/@THREADS@/$threads/g; s/@MAXCONN@/$((nofile / 2))/g" "$here/tools/$1" > "$work/conf/${1//\//-}"; echo "$work/conf/${1//\//-}"; }
 
 # Open files per server: 200,000, or the most this host lets a container have.
 nofile="$(ulimit -Hn)"; { [ "$nofile" = unlimited ] || [ "$nofile" -gt 200000 ]; } && nofile=200000
@@ -255,10 +257,11 @@ start_tool() {
         agentgateway:mcp)
             drun server "$SERVER_CPUS" -v "$here/tools/agentgateway/mcp.yaml:/bench.yaml:ro" "$AGENTGATEWAY_IMAGE" -f /bench.yaml ;;
         allium:*)
-            # Allium joins a row once the milestone that builds its feature lands (v1 spec section 6).
-            local bin cf="$here/tools/allium/$kind.conf"
+            # One config per row kind in bench/tools/allium/, with the same placeholders as the others.
+            local bin cf
             bin="$(ail_bin allium .)" || { skip_reason="could not build .build/allium"; return 3; }
-            [ -f "$cf" ] || { skip_reason="no Allium config for $kind rows yet"; return 3; }
+            [ -f "$here/tools/allium/$kind.conf" ] || { skip_reason="no Allium config for $kind rows"; return 3; }
+            cf="$(conf "allium/$kind.conf")"
             docker run -d --name "$PREFIX-server" --network host --cpuset-cpus "$SERVER_CPUS" --ulimit "nofile=$nofile:$nofile" \
                 -v "$work/www:/www:ro" -v "$work/tls:/tls:ro" -v "$bin:/allium:ro" -v "$cf:/allium.conf:ro" \
                 ubuntu:24.04 /allium run /allium.conf >/dev/null ;;
@@ -384,7 +387,8 @@ check_response() {
     printf '%s\n' "$h" | tr -d '\r' > "$work/headers.tmp"
     case "$row" in
         10) grep -qi '^content-encoding: gzip' "$work/headers.tmp" || echo "response is not gzip-encoded" ;;
-        9) curl -sk -D - -o /dev/null "$url" | tr -d '\r' | grep -qiE '^x-cache: HIT|^x-varnish: [0-9]+ [0-9]+' || echo "second request was not a cache hit" ;;
+        # nginx says X-Cache (its config adds it), Varnish two request ids, Allium Cache-Status (RFC 9211).
+        9) curl -sk -D - -o /dev/null "$url" | tr -d '\r' | grep -qiE '^x-cache: HIT|^x-varnish: [0-9]+ [0-9]+|^cache-status: allium; hit' || echo "second request was not a cache hit" ;;
     esac
 }
 
@@ -421,21 +425,34 @@ load() {
     fi
 }
 
+# A load tool that is still running a minute after its time is stopped, and the run counts an error: a server
+# that leaves requests unanswered (h2load waits for every stream it opened) must not stall the whole bench.
 run_load() {
+    local code=0
+    load_cmd "$@" || code=$?
+    if [ "$code" = 124 ] || [ "$code" = 137 ]; then
+        echo "bench: the load tool did not finish within $(($2 + 60)) s; stopped" >&2
+        rm -f "$work/h2load.log"
+        [ "$3" = /dev/null ] || echo "errors: 1" >> "$3"
+    fi
+    return 0
+}
+load_cmd() {
     local row="$1" secs="$2" file="$3" url="$4" cpus="$5" n="$6"
+    local cap=(timeout -k 10 $((secs + 60)))
     case "$row" in
-        2) taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
-        4) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Connection: close' "$url" > "$file" 2>&1 ;;
+        2) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 16 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
+        4) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Connection: close' "$url" > "$file" 2>&1 ;;
         5)
-            taskset -c "$cpus" h2load -t "$n" -c 64 -m 100 -D "$secs" --log-file "$work/h2load.log" "$url" > "$file" 2>&1
+            "${cap[@]}" taskset -c "$cpus" h2load -t "$n" -c 64 -m 100 -D "$secs" --log-file "$work/h2load.log" "$url" > "$file" 2>&1 || return $?
             # h2load prints no percentiles; its log has each request's time in microseconds (third column).
             awk '{ print $3 }' "$work/h2load.log" | sort -n | awk '{ v[NR] = $1 } END { if (NR) { i = int(NR * 0.99); if (i < 1) i = 1; printf "p99_us: %d\n", v[i] } }' >> "$file"
             rm -f "$work/h2load.log" ;;
-        10) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
-        16) taskset -c "$cpus" "$aiload" stream "$url" 1000 "$secs" 64 > "$file" 2>&1 ;;
-        17) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -s "$here/tools/wrk/keys.lua" "$url" > "$file" 2>&1 ;;
-        18) taskset -c "$cpus" "$aiload" mcp "$url" 256 "$secs" > "$file" 2>&1 ;;
-        *) taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
+        10) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
+        16) "${cap[@]}" taskset -c "$cpus" "$aiload" stream "$url" 1000 "$secs" 64 > "$file" 2>&1 ;;
+        17) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -s "$here/tools/wrk/keys.lua" "$url" > "$file" 2>&1 ;;
+        18) "${cap[@]}" taskset -c "$cpus" "$aiload" mcp "$url" 256 "$secs" > "$file" 2>&1 ;;
+        *) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency "$url" > "$file" 2>&1 ;;
     esac
 }
 

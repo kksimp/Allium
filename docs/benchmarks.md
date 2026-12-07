@@ -13,9 +13,10 @@ The first baseline of the compared tools, measured 2026-12-04 on Evas-PC (Ryzen
 9 5900X, Windows 11, WSL2 Ubuntu 24.04): server on cores 0-3, origin on 4-7,
 load on 8-23, 5 runs of 30 s after a 5 s warm-up, no errors. Medians, best
 first; the [full summary](../bench/results/2026-12-04-evas-gate-baseline/summary.md)
-has the spread and p99 of each, and the raw output is beside it. Allium joins each row as the milestone that builds its feature lands:
-static files in M2, TLS and HTTP/2 in M3, proxying in M4, caching and
-compression in M5.
+has the spread and p99 of each, and the raw output is beside it. Allium was
+not in this run; it now has a setup for every row in the harness
+([`bench/tools/allium/`](../bench/tools/allium/)), and its numbers join this
+table from the next run.
 
 | Row | Workload | Results |
 |---|---|---|
@@ -32,9 +33,8 @@ These numbers show which tool Allium must beat on each row, but they are too
 noisy to decide a close result: the spread between runs was 10 to 28% on most
 rows, and up to 55%. WSL2 adds kernel time and jitter, and this run predates
 the harness recording core use, so a load-capped row could not be detected.
-Before the gate run the noise must come down, by more runs, a quiet host
-with a fixed power plan, or native Linux instead of WSL2 (an open question for
-the designer, since spec 7.3 names Evas-PC under WSL2).
+The gate run brings the noise down with more runs on a quiet host (see [The
+gate run](#the-gate-run)).
 
 ### AI rows, first measurement (2026-12-04)
 
@@ -62,6 +62,36 @@ run waited without an answer, and its runs spread 22 to 33%. Both come from
 the thread-per-connection limit described under
 [Allium and concurrency](#what-is-measured). Kong was not measured in row 17
 (its token limit needs an Enterprise licence).
+
+## The gate run
+
+Where each kind of run happens (designer, 2026-12-04):
+
+- **Correctness** (does Allium build, pass its tests and answer correctly) is
+  checked on the ail-linux VM, a native Linux kernel: `tools/test.sh` and
+  `bench/run.sh --quick` there.
+- **Numbers** come from Evas-PC under WSL2, as spec 7.3 says, with more runs
+  to beat its noise.
+- **Fallback:** if WSL2's spread stays above the 2% the gate needs, the gate
+  run moves to a cloud container like the ones the development threads use.
+
+For the gate run on Evas-PC:
+
+1. Close other work on the machine, and keep the AIL project's jobs and the
+   VMs idle for the run.
+2. Set the Windows power plan to High performance (or Ultimate performance)
+   and keep the machine plugged in and awake.
+3. In WSL2, from the repository root:
+
+   ```sh
+   SERVER_CPUS=0-3 UPSTREAM_CPUS=4-7 LOAD_CPUS=8-23 bench/run.sh --gate --label gate
+   ```
+
+   `--gate` is 15 runs of 30 s after a 10 s warm-up, about four hours for
+   every row.
+4. Read `summary.md`. A row where Allium and the leader are within each
+   other's spread says *Too close to call*; run that row again with more runs
+   (`--rows N --runs 30`) before deciding it.
 
 ## Running the benchmarks
 

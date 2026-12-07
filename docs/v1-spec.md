@@ -507,6 +507,11 @@ can *(implementer's call)*.
 - **AIL pins** (designer, 2026-12-04): during development Allium may pin an
   unmerged kksimp/ail branch commit while its std PRs wait for the AIL gate.
   Any release pins a published seed or a `main` commit.
+- **Where benchmarks run** (designer, 2026-12-04): correctness on the
+  ail-linux VM; numbers, including the gate, on Evas-PC under WSL2 with more
+  runs (`bench/run.sh --gate`); a cloud container only if WSL2's run-to-run
+  spread cannot be brought under the 2% of section 7.1. See
+  [benchmarks.md](benchmarks.md#the-gate-run).
 - **Open:** if AIL issue #2224 is not resolved, rows 6, 7 and 13 cannot pass
   and v1 cannot ship. Who builds it and when is the AIL project's call;
   milestones M1 to M9 do not wait for it, only the gate does. Re-check its
