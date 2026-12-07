@@ -303,7 +303,12 @@ fn admin_answer(r AdminReq, a Admin, path str, started route.Plan, sh Shared) Ad
         c := config.load(path) else err
             return AdminReply(status: 400, body: json_error(["{err}"]))
         text := fs.read_text(path) else ""
-        return apply_reply(c, text, "reload", false, started, sh)
+        got := apply_reply(c, text, "reload", false, started, sh)
+        # As a SIGHUP's: the error log records the reload (`allium reload`
+        # on Windows, where there are no signals, comes this way).
+        if got.status == 200
+            note(sh, "allium: reloaded {path}")
+        return got
     if r.path == "/stop" and post
         select
             sh.control.send("TERM") => return AdminReply(

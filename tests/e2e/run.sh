@@ -626,8 +626,8 @@ expect "websocket off" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' 
 expect "websocket then http" "$(code "$H/")" "200"
 # WebSocket over HTTP/2 (RFC 8441): extended CONNECT on an h2c connection,
 # with a plain request answered beside it.
-expect "websocket over h2" "$("$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
-expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
+expect "websocket over h2" "$(MSYS_NO_PATHCONV=1 "$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
+expect "websocket over h2, no proxy" "$(MSYS_NO_PATHCONV=1 "$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
@@ -937,19 +937,29 @@ expect "discover dns" "$(curl_ "http://127.0.0.1:$dq/byname/x" | grep -o '"name"
 eq=$((base + 33))
 # It also has a TLS port with `ciphers`: the server's order wins.
 ec=$((base + 34))
-errconf() { printf 'global\n    error_log %s/%s level %s\n\n127.0.0.1:%s\n    respond 200 "logged"\n\nhttps://localhost:%s\n    tls\n        cert %s/cert.pem\n        key %s/key.pem\n        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256\n    respond 200 "ciphered"\n' "$work" "$1" "$2" "$eq" "$ec" "$work" "$work" > "$work/errlog.conf"; }
+# Windows has no SIGHUP: there the reloads go through the admin API
+# (`allium reload`), and a log in use can't be renamed, so no rotation.
+ea=$((base + 44))
+errconf() { printf 'global\n    error_log %s/%s level %s\n%s\n127.0.0.1:%s\n    respond 200 "logged"\n\nhttps://localhost:%s\n    tls\n        cert %s/cert.pem\n        key %s/key.pem\n        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256\n    respond 200 "ciphered"\n' "$work" "$1" "$2" "${windows:+    admin 127.0.0.1:$ea
+}" "$eq" "$ec" "$work" "$work" > "$work/errlog.conf"; }
+errreload() { if [ -n "$windows" ]; then .build/allium reload "$work/errlog.conf" >/dev/null; else kill -HUP "$epid"; fi; }
 errconf error.log info
 .build/allium run "$work/errlog.conf" 2>>"$work/allium.err" & epid=$!; pids+=($epid)
 for _ in $(seq 100); do code "http://127.0.0.1:$eq/" | grep -q 200 && break; sleep 0.1; done
 expect "ciphers order" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384 2>/dev/null | grep -o 'Cipher is [A-Z0-9_]*' | head -1)" "Cipher is TLS_AES_256_GCM_SHA384"
 expect "ciphers refuse" "$(echo | openssl s_client -connect "127.0.0.1:$ec" -servername localhost -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 2>&1 | grep -c 'Cipher is TLS_CHACHA20')" "0"
 expect "error_log file" "$(grep -c 'allium: serving' "$work/error.log")" "1"
-mv "$work/error.log" "$work/error.log.1"
-kill -HUP "$epid"
-for _ in $(seq 50); do [ -s "$work/error.log" ] && break; sleep 0.1; done
-expect "error_log reopened" "$(grep -c 'allium: reloaded' "$work/error.log") $(grep -c reloaded "$work/error.log.1")" "1 0"
+if [ -n "$windows" ]; then
+    errreload
+    expect "error_log reload" "$(grep -c 'allium: reloaded' "$work/error.log")" "1"
+else
+    mv "$work/error.log" "$work/error.log.1"
+    errreload
+    for _ in $(seq 50); do [ -s "$work/error.log" ] && break; sleep 0.1; done
+    expect "error_log reopened" "$(grep -c 'allium: reloaded' "$work/error.log") $(grep -c reloaded "$work/error.log.1")" "1 0"
+fi
 errconf quiet.log warn
-kill -HUP "$epid"
+errreload
 for _ in $(seq 50); do [ -e "$work/quiet.log" ] && break; sleep 0.1; done
 sleep 0.3
 expect "error_log level" "$(wc -c < "$work/quiet.log" | tr -d ' ')" "0"
@@ -957,15 +967,21 @@ kill "$epid"
 
 # Unix sockets: a backend, a health check and the Docker provider reach a
 # server on a socket file.
+# The socket server is Python's, which has no AF_UNIX on Windows: those
+# checks need it, the admin API and `allium reload` over a socket do not.
+unix_py=""; python3 -c 'import socket; socket.AF_UNIX' 2>/dev/null && unix_py=1
 us=$((base + 35)); sockdir="$work"
-python3 tests/e2e/unixhttp.py "$sockdir/api.sock" "http://dock.test:$us" "$b1" & pids+=($!)
-for _ in $(seq 50); do [ -S "$sockdir/api.sock" ] && break; sleep 0.1; done
+if [ -n "$unix_py" ]; then
+    python3 tests/e2e/unixhttp.py "$sockdir/api.sock" "http://dock.test:$us" "$b1" & pids+=($!)
+    for _ in $(seq 50); do [ -S "$sockdir/api.sock" ] && break; sleep 0.1; done
+fi
 printf 'global\n    admin unix:%s/admin.sock\n    provider docker unix:%s/api.sock every 1s\n\nupstream sock\n    server unix:%s/api.sock\n    health /up every 1s\n\nhttp://127.0.0.1:%s\n    /sock/*\n        proxy -> sock\n' "$sockdir" "$sockdir" "$sockdir" "$us" > "$work/unix.conf"
 .build/allium run "$work/unix.conf" 2>>"$work/allium.err" & upid=$!; pids+=($upid)
-for _ in $(seq 100); do code "http://127.0.0.1:$us/sock/x" | grep -q 200 && break; sleep 0.1; done
-expect "unix backend" "$(curl_ "http://127.0.0.1:$us/sock/x?y=1" | grep -o '"path": "[^"]*"')" '"path": "/sock/x?y=1"'
-for _ in $(seq 100); do code -H 'Host: dock.test' "http://127.0.0.1:$us/" | grep -q 200 && break; sleep 0.1; done
-expect "docker over its socket" "$(curl_ -H 'Host: dock.test' "http://127.0.0.1:$us/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
+for _ in $(seq 100); do [ -e "$sockdir/admin.sock" ] && break; sleep 0.1; done
+[ -n "$unix_py" ] && for _ in $(seq 100); do code "http://127.0.0.1:$us/sock/x" | grep -q 200 && break; sleep 0.1; done
+[ -n "$unix_py" ] && expect "unix backend" "$(curl_ "http://127.0.0.1:$us/sock/x?y=1" | grep -o '"path": "[^"]*"')" '"path": "/sock/x?y=1"'
+[ -n "$unix_py" ] && for _ in $(seq 100); do code -H 'Host: dock.test' "http://127.0.0.1:$us/" | grep -q 200 && break; sleep 0.1; done
+[ -n "$unix_py" ] && expect "docker over its socket" "$(curl_ -H 'Host: dock.test' "http://127.0.0.1:$us/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "admin over a socket" "$(curl_ --unix-socket "$sockdir/admin.sock" http://localhost/history | grep -c '"source":"start"') $(code --unix-socket "$sockdir/admin.sock" http://evil.test/history)" "1 403"
 expect "allium reload over a socket" "$(.build/allium reload "$work/unix.conf")" "allium: reloaded $work/unix.conf"
 kill "$upid"

@@ -31,12 +31,23 @@ fn socket_split(rest str)(str, str)?
     parts := rest.replace("\\", "/").split("/")
     mut at := parts[0]
     for i in 1..parts.len()
+        parent := at
         at = "{at}/{parts[i]}"
-        meta := fs.metadata(at) else return none
+        # Windows can't read the attributes of a socket file, but its
+        # directory lists it.
+        meta := fs.metadata(at) else return listed(parent, parts, i)
         if not meta.is_dir
             tail := parts.slice(i + 1, parts.len()).join("/")
             return (at, "/{tail}")
     none
+
+## `(socket, rest)` when the directory `dir` lists `parts[i]`, the socket.
+fn listed(dir str, parts List[str], i int)(str, str)?
+    names := fs.list_dir(if dir == "" then "/" else dir) else return none
+    if not names.any(|n| path.base(n) == parts[i])
+        return none
+    tail := parts.slice(i + 1, parts.len()).join("/")
+    ("{dir}/{parts[i]}", "/{tail}")
 
 fn unix_request(method str, sock str, target str, o net.Options) net.Response ! Fail
     conn := net.connect_unix_within(sock, o.timeout_ms) else err
