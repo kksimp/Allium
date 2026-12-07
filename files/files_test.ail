@@ -223,3 +223,13 @@ fn go(o Options, r msg.Request) msg.Reply
         "/static/sub/index.html",
     )
     assert_eq(go(o, req("/other/a.txt", [])).status, 404)
+
+## A named route as try's last entry is an internal redirect to it, with
+## the request unchanged.
+@needs(fs) @test fn try_ends_in_a_named_route()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    o.try = ["\{path}", "@app"]
+    assert_eq(go(o, req("/a.txt", [])).length, 10)
+    assert_eq(serve(req("/nope", []), o, route.Vars(req: req("/nope", []))).reroute, "@app")

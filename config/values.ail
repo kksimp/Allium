@@ -369,6 +369,13 @@ pub fn read_match(toks List[Token], mut i int) Value ! str
         check_regex(re)?
         i += 2
         return Value.Where(Matcher.Pattern(re, t.text == "~*"))
+    if name := t.text.strip_prefix("@")
+        if name == "" or not name
+            .chars()
+            .all(|c| c.is_alpha() or c.is_digit() or c == '_' or c == '-')
+            return "\"{t.text}\" is not a route name; a named route is @ and letters, digits, - or _"
+        i += 1
+        return Value.Where(Matcher.Named(name))
     m := read_path_match(t.text)?
     i += 1
     Value.Where(m)

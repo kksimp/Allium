@@ -43,7 +43,8 @@ mkdir -p .build
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
 http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43))
-mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
+mkdir -p "$work/www/sub" "$work/logs" "$work/provided" "$work/named"
+printf 'here' > "$work/named/here.txt"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
 printf 'http://consul.test:%s\n    respond 200 "from consul"\n' "$http" > "$work/v1/kv/allium/consul"
@@ -198,6 +199,12 @@ chain tiny_limit
         respond 200 "from {country}"
     /whoami
         respond 200 "{remote_ip}"
+    /named/*
+        root $work
+        try {path}, @named
+        files
+    @named
+        respond 200 "named {uri}"
     /teapot
         respond 418 "short and stout"
     /chained
@@ -369,6 +376,9 @@ expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' 
 expect "deny" "$(code "$H/private/x")" "403"
 expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
 expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+expect "named route file" "$(curl_ "$H/named/here.txt")" "here"
+expect "named route" "$(curl_ "$H/named/gone?x=1")" "named /named/gone?x=1"
+expect "named route by path" "$(code "$H/@named")" "404"
 
 # Middleware: rate limits, CORS and error pages.
 codes="$(for i in 1 2 3; do code "$H/limited"; echo; done | tr '\n' ' ')"

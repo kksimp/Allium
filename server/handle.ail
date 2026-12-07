@@ -63,6 +63,17 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
         if rounds > MAX_REWRITES
             io.eprint("allium: internal redirect loop at {req.target} (from {req.uri()})")
             return msg.error_page(500)
+        if name := r.reroute.strip_prefix("@")
+            # A named route (`try ..., @app`): the request goes on as it
+            # is, path and query unchanged, to that route of its site.
+            if t.site < 0
+                return msg.error_page(500)
+            chosen := ctx.plan.sites[t.site].root.named_route(name) else
+                io.eprint("allium: no route @{name} for {req.uri()}")
+                return msg.error_page(500)
+            req.internal = true
+            t = Target(site: t.site, chosen: chosen)
+            continue
         req = mw.redirected(req, r.reroute)
         t = target_of(ctx, req)
     msg.error_page(500)
