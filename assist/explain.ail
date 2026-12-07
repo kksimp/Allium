@@ -199,8 +199,11 @@ pub fn say(st config.Setting, ctx str, c config.Config) str
                 return "Serves static files from {v("path")}."
             "Serves static files from the root directory."
         "root" => "Static files and scripts are looked up under {v("path")}."
-        "index" => "A request for a directory serves the first of {v("names")} found in it."
-        "try" => "Serves the first of {v("paths")} that exists."
+        "index" => "A request for a directory is routed again to the first of {v("names")} found in it."
+        "try" =>
+            if st.texts("paths") == ["off"]
+                return "Turns off the try fallback this route would inherit."
+            "Serves the first of {v("paths")} that exists; the last is not looked up, the request is routed again to it."
         "respond" =>
             if st.has("body")
                 return "Answers every request with status {v("status")} and the body {quoted(st.text("body", ""))}."
@@ -217,7 +220,8 @@ pub fn say(st config.Setting, ctx str, c config.Config) str
                     st.text("by", "ip"),
                 )
             burst := if st.has("burst") then ", with bursts of up to {v("burst")} more" else ""
-            "At most {rate_phrase(st.get("rate"), "requests")} from {who}{burst}; requests above that get 429 Too Many Requests."
+            refusal := if st.has("status") then "status {v("status")}" else "429 Too Many Requests"
+            "At most {rate_phrase(st.get("rate"), "requests")} from {who}{burst}; requests above that get {refusal}."
         "tokens" =>
             who := if st.text("by", "")
                 == "header" then "each value of the header {v("name")}" else by_phrase(
@@ -362,6 +366,8 @@ fn header_phrase(st config.Setting, on str) str
     name := slot(st, "name")
     if name.starts_with("-")
         return "Removes the header {name.slice(1, name.len())} from {on}."
+    if name.starts_with("+")
+        return "Adds another {name.slice(1, name.len())} header, {quoted(st.text("value", ""))}, to {on}."
     if st.has("value")
         return "Sets the header {name} to {quoted(st.text("value", ""))} on {on}."
     "Sets the header {name} on {on}."
