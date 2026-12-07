@@ -143,7 +143,8 @@ pub fn fastcgi(
             break
         b := choose(pool, g, req, tried) else break
         tried.push(b.key)
-        r := attempt_cgi(pool, g, b, req, params, h.name) else err
+        began := time.mono_ns()
+        mut r := attempt_cgi(pool, g, b, req, params, h.name) else err
             note_failure(pool, g, b)
             last = if err.status == 504 then 504 else 502
             if not err.retry
@@ -151,6 +152,9 @@ pub fn fastcgi(
             continue
         note_success(pool, b)
         note_outcome(pool, g, r.status >= 500)
+        r.upstream_status = r.status
+        r.upstream_headers = r.headers
+        r.upstream_ms = (time.mono_ns() - began).to_float() / 1000000.0
         return r
     note_outcome(pool, g, true)
     msg.error_page(last)

@@ -93,6 +93,11 @@ fn serve(c net.Conn, name str, sick Atomic[bool], traces str)
         if path == "/proxied"
             c.write("HTTP/1.1 200 OK\r\ncontent-length: {proxy_line.byte_len()}\r\n\r\n{proxy_line}") else break
             continue
+        if path.contains("accel/")
+            # X-Accel-Redirect to a protected file, or to a named route.
+            to := if path.ends_with("/named") then "@pulled" else "/protected/here.txt"
+            c.write("HTTP/1.1 200 OK\r\nx-accel-redirect: {to}\r\ncontent-type: text/x-accel\r\ncontent-disposition: attachment\r\nx-user: ann\r\ncontent-length: 0\r\n\r\n") else break
+            continue
         if path == "/auth"
             good := (hdrs.get("authorization") else "") == "Bearer letmein"
             reply := if good then "HTTP/1.1 200 OK\r\nremote-user: alice\r\ncontent-length: 0\r\n\r\n" else "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n"

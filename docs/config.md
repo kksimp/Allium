@@ -166,7 +166,13 @@ A named route sits directly in a site, has one name of letters, digits, `-`
 and `_`, and holds no routes of its own. It inherits the site's settings like
 any route. `allium check` reports a `try` that names a route the site doesn't
 have, and a name anywhere but last in `try`. nginx's named locations
-(`location @app`) convert to named routes.
+(`location @app`) convert to named routes. A backend's `X-Accel-Redirect` can
+name one too ([proxy.md](proxy.md#x-accel-redirect)).
+
+A route with `internal on` is like a named route reached by path: it answers
+only requests that `try`, an index file or a backend's `X-Accel-Redirect`
+routed to it, and a client's own request gets `404`. Routes inside it inherit
+the setting unless they say `internal off`.
 
 ### Which route wins
 
@@ -273,7 +279,8 @@ header_up X-Real-IP {remote_ip}
 | `{header.NAME}`, `{cookie.NAME}`, `{arg.NAME}` | a request header, cookie or query parameter |
 | `{1}` to `{9}` | the groups captured by a route's or rewrite's pattern |
 | `{root}` | the `root` directory |
-| `{time}`, `{time_iso}`, `{time_ms}`, `{duration}`, `{status}`, `{bytes_sent}`, `{request_line}`, `{upstream}`, `{upstream_duration}`, `{tls_version}` | for log templates |
+| `{tls_version}` | the TLS version, or empty over plain HTTP |
+| `{status}`, `{duration}`, `{upstream_status}`, `{upstream_header.NAME}`, `{response_header.NAME}` and the like | in log templates only; see [access logs](serving.md#access-logs) |
 
 Write `{{` and `}}` for literal braces in these values.
 
@@ -473,6 +480,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
+| `media_type` | `media_type EXTS... -> TYPE` | a site, a route | Serve files with these extensions as this media type, in place of the built-in one. |
+| `default_media_type` | `default_media_type TYPE` | a site, a route | The media type of files whose extension isn't known (application/octet-stream by default). |
 | `index` | `index NAMES...` | a site, a route, a files block, a fastcgi, scgi or uwsgi block | The files tried for a directory request. |
 | `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; the last is routed again, =404 ends with a status, off turns it off. |
 | `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
@@ -518,6 +527,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
 | `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block, a fastcgi, scgi or uwsgi block | How long to wait for a backend connection. |
 | `generation_timeout` | `generation_timeout DURATION` | a proxy block, an mcp block | How long an LLM response may stream, separate from read_timeout. |
+| `accel_redirect` | `accel_redirect on\|off` | a proxy block, a fastcgi, scgi or uwsgi block | Follow the backend's X-Accel-Redirect header: route the request again to the path or named route it gives, in place of the reply. |
 | `stream` | `stream on\|off` | a proxy block, an mcp block | Pass the response through unbuffered (Server-Sent Events, token streams). |
 | `stream_requests` | `stream_requests on\|off` | a proxy block, an upstream block | Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients). |
 | `websocket` | `websocket on\|off` | a proxy block, an upstream block | Whether WebSocket upgrades are proxied (on by default). |

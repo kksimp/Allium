@@ -105,8 +105,9 @@ Allium answer differently is a bug in Allium or in `allium import`.
 [tests/nginx/apps/compare.py](../tests/nginx/apps/compare.py) does the same
 for the patterns application configurations use: certbot's host redirects,
 proxy headers a location inherits from its server or replaces, `alias`, the
-WebSocket map, `try_files` falling back to a named location, and error pages
-on proxied replies.
+WebSocket map, `try_files` falling back to a named location, error pages
+on proxied replies, and downloads sent by `X-Accel-Redirect` from an
+internal location, with media types and a `set` constant.
 
 ## How the conversion keeps nginx's behaviour
 
@@ -118,7 +119,8 @@ The converted file says what nginx did, even where Allium's defaults differ.
   start redirecting to HTTPS on its own. Once it works, you can replace both
   with a plain `example.com` and let Allium manage the certificate.
 - **`location /` is the site itself.** Its settings become the site's own,
-  which every other route inherits. Where nginx's other locations would not
+  which every other route inherits, and the locations nested in it become
+  routes of the site. Where nginx's other locations would not
   have them, the routes say so: a route of a site with `try` gets `try off`
   unless its location had a `try_files` of its own.
 - **Internal redirects work the same way.** The last entry of `try`, and a
@@ -173,6 +175,25 @@ The converted file says what nginx did, even where Allium's defaults differ.
   reaches the client, and only the 502 and 504 nginx makes when the backend
   fails get the page. Allium's `errors` apply to every reply, so a route that
   passes requests on gets `errors` for 502 and 504 only, or `errors off`.
+- **Internal locations and X-Accel-Redirect.** An `internal` location becomes
+  a route with `internal on`, which only internal redirects reach. nginx
+  follows a backend's `X-Accel-Redirect` header unless told not to; Allium
+  does with `accel_redirect on`, which the conversion writes in the proxy and
+  FastCGI blocks of each server that has an internal location (Discourse's
+  and GitLab's downloads), unless `proxy_ignore_headers X-Accel-Redirect`
+  turns it off. Routes nested in an internal one get `internal off`, since
+  nginx locations don't inherit it.
+- **Log formats.** A `log_format` becomes a log `template`, including the
+  backend's status, time and headers (`$upstream_status`,
+  `$upstream_response_time`, `$upstream_http_*`) and the reply's headers
+  (`$sent_http_*`). Times keep nginx's unit, seconds with three decimals.
+  `/dev/stdout` and `/dev/stderr` become `stdout` and `stderr`.
+- **Media types.** A `types` block adds `media_type` lines to Allium's
+  built-in table, which has nginx's usual types already; `default_type`
+  becomes `default_media_type`.
+- **Constants.** A server-level `set $public /var/www/app/public;` whose
+  variable is set nowhere else is written in where it is used, so
+  `root $public;` becomes `root /var/www/app/public`.
 - **Cache times.** Allium caches every cacheable status for one `ttl`; the
   conversion keeps the time nginx's `proxy_cache_valid` gives 200 replies.
 - **One error log.** Allium writes one error log, in the global block. Of
@@ -201,6 +222,8 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `proxy_set_header` | `header_up` (Host, Upgrade and Connection are handled for you) |
 | `proxy_hide_header`, `fastcgi_hide_header` | `header_down -NAME`; `header -NAME` |
 | `alias` (in a prefix location) | `files PATH` with `strip_prefix` |
+| `internal` | `internal on`; `accel_redirect on` for the server's backends |
+| `types { text/javascript mjs; }`, `default_type` | `media_type mjs -> text/javascript`, `default_media_type` |
 | `listen ... proxy_protocol` | `proxy_protocol on` in the site |
 | `proxy_connect_timeout`, `proxy_read_timeout` | `connect_timeout`, `read_timeout` in the proxy block |
 | `fastcgi_connect_timeout`, `fastcgi_read_timeout` (and scgi, uwsgi) | `connect_timeout`, `read_timeout` in the fastcgi block |
@@ -250,12 +273,13 @@ table sizes, `resolver`, `ssl_session_cache`, `log_not_found`,
 
 These are reported as not converted, because Allium has no equivalent yet or
 they change behaviour in ways a converter shouldn't guess: `if` (except
-certbot's host redirects), `set`, `map` (except the WebSocket
+certbot's host redirects), `set` (except a server-level constant), `map` (except the WebSocket
 `$http_upgrade` map, under any name), `geo`, an `error_page` that goes to a
 named location, `limit_conn`, `limit_rate`, `limit_except` blocks other than `deny all`,
 `ssi`, `return 444` outside a catch-all server, regular-expression server
 names, variables in `proxy_pass`, TLS versions older than 1.2, unlimited
-`client_max_body_size 0`, and timeouts that Allium sets per site
+`client_max_body_size 0`, log formats with variables Allium doesn't have
+(`$upstream_cache_status`, `$pipe`, or one a `map` defines), and timeouts that Allium sets per site
 (`send_timeout`, `client_body_timeout`) inside a location.
 
 Some nginx configurations can't load in Allium as written, so these are

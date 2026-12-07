@@ -28,6 +28,10 @@ pub struct Options
     pub extra List[msg.Header] = []
     ## The open-file cache, or none to ask the file system every time.
     pub cache Cache? = none
+    ## Media types by extension (`media_type`), over the built-in table, and
+    ## the type for an unknown extension (`default_media_type`).
+    pub types Map[str, str] = {}
+    pub default_type str = ""
 
 ## A file found for a request.
 struct Found
@@ -201,7 +205,7 @@ fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
 fn send(req msg.Request, o Options, f0 Found) msg.Reply
-    ctype := type_of(f0.path)
+    ctype := type_with(f0.path, o.types, o.default_type)
     mut f := f0
     mut encoding := ""
     if o.precompressed
