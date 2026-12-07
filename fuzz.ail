@@ -433,3 +433,34 @@ fn positionless(c config.Config) str
     _ := server.issuer_key(der)
     for c in server.pem_certs(pem)
         _ := server.leaf_info(c)
+
+## QUIC Initial packets: any datagram's header protection and payload
+## decryption fail cleanly or give frames that are read without trapping;
+## and an Initial this server protects is split, opened and read back the
+## same.
+@test fn fuzz_quic_initial(d bytes, payload bytes, dcid bytes, pn int)
+    for h in quic.split_datagram(d, 8) else List[quic.Header]()
+        if h.kind != quic.Kind.Initial
+            continue
+        keys, _ := quic.initial_keys(h.dcid)
+        o := quic.unprotect(d, h, keys, -1) else continue
+        _ := quic.parse_frames(o.payload) else continue
+    id := if dcid.len() > 20 then dcid[0..20] else dcid
+    body := if payload.len() < 4 then payload + b"\x00\x00\x00\x00" else payload
+    n := pn.abs() % 1073741824
+    mut head := [0xc3.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), 1.to_u8(), id.len().to_u8()]
+    head.push_bytes(id)
+    head.push(0)
+    head.push(0)
+    quic.put_varint(mut head, 4 + body.len() + 16)
+    for i in 0..4
+        head.push(((n >> (8 * (3 - i))) & 255).to_u8())
+    keys, _ := quic.initial_keys(id)
+    pkt := quic.protect(bytes.from_list(head), 4, n, body, keys)
+    hs := quic.split_datagram(pkt, 8) else err
+        unreachable("our own Initial does not split: {err}")
+    assert_eq(hs.len(), 1)
+    o := quic.unprotect(pkt, hs[0], keys, n - 1) else err
+        unreachable("our own Initial does not open: {err}")
+    assert_eq(o.pn, n)
+    assert_eq(o.payload, body)
