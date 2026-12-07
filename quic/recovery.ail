@@ -185,6 +185,8 @@ pub fn Recovery.detect_lost(mut self, now int) List[Sent]
         for p in lost
             if p.ack_eliciting
                 self.in_flight -= p.size
+                if not p.probe
+                    self.b.round_lost += p.size
             if p.at_us > newest and not p.probe
                 newest = p.at_us
         if newest >= 0

@@ -676,8 +676,10 @@ reasons other than congestion, such as a weak wireless link, slows it down
 a lot: at 1% loss and a 50 ms round trip it moves about 2.5 Mbit/s. BBR
 (version 1) instead measures the path's bandwidth and shortest round trip,
 sends at that rate and keeps about two bandwidth-delay products in flight,
-so random loss costs it little. In exchange it can fill a short queue
-that NewReno would leave room in. The setting applies to every HTTP/3
+so random loss costs it little. A round trip that loses more than 2% of
+what it sent does slow it, as in BBR version 2: the window is held to 70%
+of what was in flight and grows back a quarter each round trip. In
+exchange it can fill a short queue that NewReno would leave room in. The setting applies to every HTTP/3
 connection on the site's port.
 
 An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
