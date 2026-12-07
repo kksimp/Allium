@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), HTTP/3 (`http3 on`, new) | WebSocket over HTTP/2 and HTTP/3, QUIC connection migration |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | QUIC connection migration, a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -469,6 +469,26 @@ On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
 so it never passes through Allium's memory. Over TLS and on Windows it is read
 and sent in 64 KiB parts.
 
+### The open-file cache
+
+Serving a file means checking every directory on its path for symbolic links
+that leave `root`, looking for its precompressed neighbours, and looking the
+file up. Allium keeps what those lookups found for a short while: whether
+each request path stays inside `root`, and which paths are directories or
+don't exist, so a busy file costs one lookup and one open per request, and a flood
+of requests for missing files costs one lookup per path. The file itself is
+looked up and opened for every request, so its size, `ETag` and body always
+agree, even right after a deploy replaces it. It is on by default:
+
+```
+global
+    file_cache on max 16384 valid 1s
+```
+
+`max` is how many paths are kept and `valid` how long each is trusted: a
+file that appears where there was none, or a link that changes, is seen
+within that time. `file_cache off` asks the file system every time.
+
 `try` lists paths to test in order; the first that names an existing file (or,
 ending in `/`, a directory with an index) is served. `=404` (or any status)
 ends the list with that status. `try {path}, {path}/, /index.html` is the
@@ -564,11 +584,19 @@ the others. One task owns the UDP socket and every QUIC connection on it;
 each request is answered in a task of its own. What is built: the QUIC
 handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno
-congestion control, flow control, and HTTP/3 requests and replies with
-QPACK's static table. Not built yet: connection migration, Retry, 0-RTT,
-key updates started by the client, a QPACK dynamic table, and WebSocket
-over HTTP/3. The packet protection is checked against RFC 9001's test
-vectors; the server has not yet been tested against a full HTTP/3 client.
+congestion control, flow control, and HTTP/3 requests and replies.
+
+Request headers are decoded with a QPACK dynamic table of 4 KiB, so a
+client can send a repeated header once and refer to it afterwards; a
+request whose headers need table entries that are still on their way
+waits for them (up to 16 such requests per connection). Replies are
+encoded with QPACK's static table and plain literals.
+
+Not built yet: connection migration, Retry, 0-RTT, and key updates started
+by the client. WebSockets over HTTP/3 (RFC 9220) are proxied as
+[proxy.md](proxy.md#over-http2-and-http3) describes. The packet protection is checked
+against RFC 9001's test vectors and QPACK against RFC 9204's examples;
+`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client.
 
 ## Compression
 

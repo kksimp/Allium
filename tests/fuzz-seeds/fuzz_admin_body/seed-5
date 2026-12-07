@@ -1,1 +1,1 @@
-=*.example.com\n    respond 200 "hi"\n
+=api.example.com\n    proxy /v1/* -> app1:8080, app2:8080\n        balence least-conn\n

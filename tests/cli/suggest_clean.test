@@ -1,0 +1,5 @@
+# A configuration with nothing to improve says so.
+args: suggest -c tests/cli/data/minimal.conf
+exit: 0
+---
+tests/cli/data/minimal.conf: nothing to suggest. Name a goal for settings that reach it, such as: allium suggest rate limit

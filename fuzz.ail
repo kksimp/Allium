@@ -135,6 +135,21 @@ fn positionless(c config.Config) str
     if pair := got
         assert(pair.1 <= section.len())
 
+## The QPACK dynamic table: any encoder stream bytes, fed in two pieces,
+## then any field section against the table they built: neither
+## crashes, and a section that decodes re-encodes to one that decodes the
+## same.
+@test fn fuzz_qpack_dynamic(encoder bytes, cut int, section bytes)
+    mut d := h3.decoder(h3.TABLE_CAPACITY)
+    at := if encoder.len() == 0 then 0 else (cut & 0xffff) % (encoder.len() + 1)
+    d.feed_encoder(encoder[0..at]) else return
+    d.feed_encoder(encoder[at..encoder.len()]) else return
+    got := d.decode(4, section) else return
+    fields := got else return
+    again := h3.decode(h3.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+
 ## QUIC stream reassembly: pieces of a stream, overlapping and in any
 ## order, come out whole and in order; and the packet-number ranges hold
 ## each number once.
@@ -501,28 +516,17 @@ fn positionless(c config.Config) str
     got := http1.head_end_from(data, from)
     assert_eq(got.0, whole)
 
-## An HTTP/3 request stream read in any pieces gives what it gives read
-## whole: the same fields, body and limit, or the same refusal.
-@test fn fuzz_h3_stream(data bytes, cuts List[int], max int)
-    limit := max.abs() % 300
-    mut whole := h3.req_stream(limit)
-    whole_ok := if _ := whole.feed(data) then true else false
-    mut parts := h3.req_stream(limit)
-    mut parts_ok := true
-    mut at := 0
-    for c in cuts
-        to := at + c.abs() % 32
-        if to > data.len() or not parts_ok
-            break
-        parts.feed(data[at..to]) else
-            parts_ok = false
-        at = to
-    if parts_ok
-        parts.feed(data[at..]) else
-            parts_ok = false
-    assert_eq(parts_ok, whole_ok)
-    if whole_ok
-        assert_eq(parts.body(), whole.body())
-        assert_eq(parts.too_big, whole.too_big)
-        assert_eq((parts.fields else []).len(), (whole.fields else []).len())
-        assert(whole.body().len() <= limit)
+## A DATA frame's start, read before its payload has arrived, agrees with
+## the whole frame: the same header length and payload length.
+@allow("expr.match.3") @test fn fuzz_h3_data_start(data bytes)
+    start := h3.data_start(data) else return
+    used, n := start
+    assert(used >= 2 and n >= 0)
+    if data.len() < used + n
+        return
+    next := h3.next_frame(data) else return
+    f, took := next else return
+    assert_eq(took, used + n)
+    match f
+        h3.H3Frame.Data(p) => assert_eq(p.len(), n)
+        _ => assert(false)

@@ -1,0 +1,127 @@
+use config
+
+## The first recipe each goal finds, as people might word it.
+@test fn goals_find_their_recipe()
+    cases := [
+        ("rate limit my api", "rate-limit"),
+        ("put my node app behind allium", "reverse-proxy"),
+        ("password protect the site", "basic-auth"),
+        ("wordpress", "php"),
+        ("block AI crawlers and scrapers", "ai-crawlers"),
+        ("load balance across three servers", "load-balance"),
+        ("gzip responses", "compression"),
+        ("react single page app", "single-page-app"),
+        ("websockets", "websocket"),
+        ("redirect www to the bare domain", "www-redirect"),
+        ("limit LLM tokens per customer", "llm-quota"),
+        ("postgres tcp proxy", "tcp-stream"),
+        ("wildcard certificate for subdomains", "wildcard-certificate"),
+        ("prometheus metrics", "metrics"),
+        ("allow uploads up to 1gb", "upload-size"),
+        ("health-checks", "health-checks"),
+    ]
+    for c in cases
+        got := matches(c.0, 3)
+        assert(got.len() > 0, "no recipe for \"{c.0}\"")
+        assert_eq(got[0].name, c.1)
+
+@test fn unknown_goals_find_nothing()
+    assert_eq(matches("flying saucers", 3).len(), 0)
+    assert_eq(matches("the a my", 3).len(), 0)
+
+@test fn goal_words_drop_noise()
+    assert_eq(goal_words("Rate-limit MY api, please!"), ["rate-limit", "api"])
+    assert_eq(goal_words("serve llms.txt."), ["serve", "llms.txt"])
+
+fn review_of(text str) List[str]
+    c := config.parse_with(text, "t.conf", {}) else err
+        assert(false, "{err}")
+        return List[str]()
+    ["{f.at.line} {f.kind}: {f.text}" for f in review(c)]
+
+@test fn review_finds_unchecked_backends()
+    got := review_of("app.test:8080\n    proxy -> https://10.0.0.1:443\n        tls_verify off\n")
+    assert(got.any(|l| l.starts_with("3 fix: backend certificates are not verified")), "{got}")
+
+@test fn review_finds_passwords_in_clear()
+    got := review_of(":8080\n    auth basic /etc/users\n    files /srv\n")
+    assert(got.any(|l| l.starts_with("2 fix: passwords and keys cross the network")), "{got}")
+    local := review_of("localhost:8080\n    auth basic /etc/users\n    files /srv\n")
+    assert(not local.any(|l| l.contains("clear text")), "{local}")
+
+@test fn review_finds_made_up_keys()
+    got := review_of(":8080\n    tokens 1000/day per key\n    proxy -> 127.0.0.1:9\n")
+    assert(got.any(|l| l.starts_with("2 fix: tokens counts by API key")), "{got}")
+    ok := review_of(":8080\n    auth keys /etc/keys\n    tokens 1000/day per key\n    proxy -> 127.0.0.1:9\n")
+    assert(not ok.any(|l| l.contains("made-up key")), "{ok}")
+
+@test fn review_finds_unused_blocks()
+    got := review_of("upstream spare -> 10.0.0.1:80\n\nchain extra\n    header X-A 1\n\n:8080\n    files /srv\n")
+    assert(
+        got.any(|l| l == "1 consider: upstream spare is never used; send requests to it with `proxy -> spare`, or remove it"),
+        "{got}",
+    )
+    assert(got.any(|l| l.starts_with("3 consider: chain extra is never used")), "{got}")
+
+@test fn review_finds_a_site_with_no_handler()
+    got := review_of(":8080\n    header X-A 1\n")
+    assert(got.any(|l| l.starts_with("1 fix: nothing answers requests here")), "{got}")
+
+@test fn review_finds_cors_any_with_credentials()
+    got := review_of(":8080\n    cors *\n        credentials on\n    files /srv\n")
+    assert(got.any(|l| l.starts_with("2 fix: browsers refuse credentials")), "{got}")
+
+@test fn a_clean_configuration_has_no_findings()
+    assert_eq(review_of(":8080\n    files /srv\n"), List[str]())
+
+@test fn wrap_keeps_lines_short()
+    assert_eq(wrap("one two three", 7), ["one two", "three"])
+    assert_eq(wrap("", 10), [""])
+    assert_eq(wrap("averyveryverylongword x", 5), ["averyveryverylongword", "x"])
+
+@test fn urls_read_with_or_without_scheme()
+    u := parse_url("https://Example.com:8443/a/b?x=1")?
+    assert_eq(
+        (u.scheme, u.host, u.port, u.path, u.query),
+        ("https", "example.com", 8443, "/a/b", "x=1"),
+    )
+    v := parse_url("example.com")?
+    assert_eq((v.host, v.port, v.path), ("example.com", 0, "/"))
+    w := parse_url("/only/a/path")?
+    assert_eq((w.host, w.path), ("", "/only/a/path"))
+    bad := parse_url("ftp://x/") else err
+        assert(err.contains("http:// or https://"), err)
+        return
+    assert(false, "ftp is refused, not read as {bad.host}")
+
+@test fn explain_names_the_route_a_request_takes()
+    c := config.parse_with(
+        "example.com\n    files /srv\n\n    /api/*\n        proxy -> 127.0.0.1:9000\n",
+        "t.conf",
+        {},
+    ) else err
+        assert(false, "{err}")
+        return
+    text := explain_request(c, Ask(url: "https://example.com/api/x"))?
+    assert(text.contains("Route: /api/* (t.conf:4)."), text)
+    assert(text.contains("Answered by: proxy -> http://127.0.0.1:9000"), text)
+    home := explain_request(c, Ask(url: "example.com/"))?
+    assert(home.contains("Answered by: files /srv"), home)
+    nobody := explain_request(c, Ask(url: "other.test/"))?
+    assert(
+        nobody.contains("No site takes it: no site answers other.test on port 443 or 80"),
+        nobody,
+    )
+
+@test fn explain_says_what_each_block_does()
+    c := config.parse_with(
+        "upstream app -> 10.0.0.1:80, 10.0.0.2:80\n\n:8080\n    proxy -> app\n    limit 10/s per ip\n",
+        "t.conf",
+        {},
+    ) else err
+        assert(false, "{err}")
+        return
+    text := explain(c)
+    assert(text.contains("Answers any host over plain HTTP on port 8080."), text)
+    assert(text.contains("Requests are sent to upstream app (2 backends, round-robin)."), text)
+    assert(text.contains("At most 10 requests a second from each client address"), text)

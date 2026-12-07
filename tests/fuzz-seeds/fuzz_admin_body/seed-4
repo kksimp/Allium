@@ -1,1 +1,1 @@
-=:8080\n    tokens 1000/min per key\n    /api/*\n        proxy -> wss://app:9000\n            balance queue-depth\n\nstream :6432\n    tls\n    proxy -> 10.0.1.5:5432\n
+=example.com\n    proxy_protocol on\n    respond 200 "secure"\n\n:8081\n    proxy_protocol on\n    respond 200 "a"\n\nhttp://b.example:8081\n    respond 200 "b"\n

@@ -1,1 +1,1 @@
-={"sites":[{"address":"example.com","settings":[],"routes":[]}]}
+=# Row 18: an MCP gateway in front of the mock tool server, with a tool rule.\n:8080\n    log off\n    mcp /mcp -> 127.0.0.1:9100\n        deny_tools wipe\n

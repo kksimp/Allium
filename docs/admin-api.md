@@ -170,12 +170,25 @@ global
 | `http` | a URL | the body of a `GET` |
 | `consul` | Consul's HTTP API | the value at `key` (`GET /v1/kv/KEY?raw`) |
 | `etcd` | etcd's HTTP gateway (v3) | the value at `key` (`POST /v3/kv/range`) |
-| `redis` | `HOST:PORT` or `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]` | the string at `key` (`GET`) |
+| `redis` | `HOST:PORT`, `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`, or `rediss://...` for TLS | the string at `key` (`GET`) |
 | `docker` | the Docker Engine API over HTTP | the labels of the running containers (below) |
-| `kubernetes` | the Kubernetes API over HTTP | the Ingress resources and Gateway API HTTPRoutes (below) |
+| `kubernetes` | none in a pod, or the API server's URL | the Ingress resources, Gateway API HTTPRoutes and their TLS secrets (below) |
 
 `key` is `allium/config` unless set. A key that is not set is an empty
 configuration.
+
+A `rediss://` address reaches Redis over TLS, checking its certificate
+against the system's roots. A provider line takes a block with the same
+TLS settings as a backend, for a private CA, a name to check other than the
+host, or a client certificate:
+
+```
+global
+    provider redis rediss://:PASSWORD@10.0.0.9:6380/0 key allium/config
+        tls_ca /etc/allium/redis-ca.pem
+        tls_server_name redis.internal
+        tls_client /etc/allium/redis-client.pem /etc/allium/redis-client.key
+```
 
 The endpoint, or the value at the key, holds sites, routes, upstreams, chains and stream blocks,
 as `allium.conf` text or as the JSON model `GET /config` gives. They are
@@ -218,21 +231,50 @@ Redis.
 
 ### Kubernetes
 
+Run in a pod, Allium needs only the provider line:
+
 ```
 global
-    provider kubernetes http://127.0.0.1:8001
+    provider kubernetes
+```
+
+With no address, it reaches the API server the way every in-cluster client
+does: `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` over HTTPS,
+with the pod's service-account token and CA from
+`/var/run/secrets/kubernetes.io/serviceaccount`, checking the server's
+certificate for `kubernetes.default.svc`. The token is read again at every
+poll, so the projected tokens the kubelet rotates keep working. The service
+account needs `get` and `list` on `ingresses`, `gateways`, `httproutes` and
+`referencegrants`, and `get` on the `secrets` that TLS entries name.
+
+An address names the API server instead. `https://HOST[:PORT]` is read
+over HTTPS, with the service-account token and CA when they are mounted;
+`http://` or `unix:` addresses are read as they are, such as `kubectl proxy`
+beside Allium. The provider's block can name a token or tune TLS, with the
+same `tls_*` settings as a backend:
+
+```
+global
+    provider kubernetes https://k8s.example.com:6443 every 30s
+        token_file /etc/allium/k8s-token
+        tls_ca /etc/allium/k8s-ca.pem
 ```
 
 Allium reads `networking.k8s.io/v1` Ingress resources whose
 `ingressClassName` is `allium` or unset. Each rule's host becomes a site
 (with automatic HTTPS), each path a route, and each backend the service's
 cluster name, `SERVICE.NAMESPACE.svc:PORT`. A `Prefix` path matches itself
-and everything under it; `Exact` matches itself. The address is the API
-server over HTTP, as `kubectl proxy` serves it beside Allium in the same pod;
-reading the API server's HTTPS port directly, with the pod's service
-account token and CA, is not built yet. Service
-ports must be numbers, and TLS secrets are not read yet: certificates come
-from ACME.
+and everything under it; `Exact` matches itself. Service ports must be
+numbers.
+
+An Ingress's `tls` entries are honoured: each names a `kubernetes.io/tls`
+secret in the Ingress's namespace and the hosts it serves. Allium reads the
+secret, writes its certificate and key under the storage directory
+(`STORAGE/kubernetes/`, the key readable by Allium alone), and serves those
+hosts with it instead of an ACME certificate. A wildcard host such as
+`*.example.com` covers one more label. A secret that changes is picked up
+at the next poll and loaded without a restart; one that can't be read is
+logged, and its hosts keep automatic HTTPS.
 
 Gateway API resources (`gateway.networking.k8s.io/v1`) are read too. An
 HTTPRoute attached to a Gateway whose `gatewayClassName` is `allium` is
@@ -241,8 +283,13 @@ hostnames) become sites, each rule's `PathPrefix` or `Exact` path match a
 route, and the rule's `backendRefs` an upstream block whose servers carry
 the refs' weights, so a 90/10 canary split works as written. Rules with
 filters, or matches on headers, query parameters or methods, are passed over
-with a message for now. A cluster without the Gateway API installed serves
-its Ingress resources alone.
+with a message for now. A listener with a `hostname` and
+`tls.certificateRefs` serves its hosts with the secret it names, as an
+Ingress `tls` entry does. A secret in another namespace is used only when a
+ReferenceGrant in that namespace lets Gateways from the Gateway's namespace
+refer to it (to every Secret there, or to that one by name); otherwise the
+listener's hosts keep automatic HTTPS and the refusal is logged. A cluster without the Gateway API installed serves its Ingress
+resources alone.
 
 ### Ports and certificates
 
@@ -253,6 +300,4 @@ get their automatic certificates within seconds, without a restart.
 
 ## Not built yet
 
-- Kubernetes over the API server's HTTPS port (above).
-- TLS to Redis (`rediss://`), and watching a key instead of reading it on a
-  timer.
+- Watching a key instead of reading it on a timer.

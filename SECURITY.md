@@ -28,7 +28,7 @@ that a stream read in pieces reads as it does whole, and that limits hold.
 | nginx files (`allium import`) | the operator | `fuzz_nginx` |
 | HTTP/1.1 request heads, bodies, chunked framing, paths, `Range`, dates, addresses | clients | `fuzz_http1_request`, `fuzz_http1_body_stream`, `fuzz_http1_head_end`, `fuzz_http1_path`, `fuzz_ranges`, `fuzz_dates_and_addresses`, `fuzz_traceparent` |
 | HTTP/2: HPACK, the h2c `Upgrade` | clients | `fuzz_hpack`, `fuzz_h2c_upgrade` |
-| HTTP/3 and QUIC: packets, Initial protection, frames, reassembly, transport parameters, QPACK, request streams | clients | `fuzz_quic_packets`, `fuzz_quic_initial`, `fuzz_quic_frames`, `fuzz_quic_reassembly`, `fuzz_h3`, `fuzz_h3_request`, `fuzz_h3_stream` |
+| HTTP/3 and QUIC: packets, Initial protection, frames, reassembly, transport parameters, QPACK, request streams | clients | `fuzz_quic_packets`, `fuzz_quic_initial`, `fuzz_quic_frames`, `fuzz_quic_reassembly`, `fuzz_h3`, `fuzz_h3_request`, `fuzz_h3_data_start`, `fuzz_qpack_dynamic` |
 | PROXY protocol v1 and v2, TLS ClientHello (SNI) | load balancers, clients | `fuzz_proxy_header`, `fuzz_sni` |
 | HTTP, FastCGI, SCGI and uwsgi replies; Redis replies | backends | `fuzz_http1_response`, `fuzz_fastcgi_records`, `fuzz_cgi_head`, `fuzz_redis_reply` |
 | JWTs | clients | `fuzz_jwt` |

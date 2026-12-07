@@ -21,6 +21,10 @@ pub fn reader(conn net.Conn) Reader
 pub fn reader_of(data bytes) Reader
     Reader(conn: net.Conn(handle: -1), buf: data)
 
+## A reader whose first bytes are `early`, read from `conn` already.
+pub fn reader_with(conn net.Conn, early bytes) Reader
+    Reader(conn: conn, buf: early)
+
 ## Reads more bytes. False when the client closed its side.
 fn Reader.more(mut self) bool ! Bad
     got := self.conn.read_bytes(65536) else err

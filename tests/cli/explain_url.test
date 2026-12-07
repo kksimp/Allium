@@ -1,0 +1,26 @@
+# `explain --url` names the site and route a request takes, and every setting in force.
+args: explain tests/cli/data/explain.conf --url https://example.com/api/users
+exit: 0
+---
+GET /api/users for host example.com
+  Site: example.com, www.example.com (tests/cli/data/explain.conf:13), port 443
+  over HTTPS.
+  Route: /api/* (tests/cli/data/explain.conf:19).
+    It takes paths that start with /api/.
+    Routes are tried in a fixed order: `when` routes first, then exact paths,
+    then the longest prefix, then patterns. The order in the file never matters.
+
+  Settings in force (the route's own, and those it inherits):
+    - header X-Frame-Options DENY
+        Sets the header X-Frame-Options to "DENY" on the response.
+    - root /srv/site
+        Static files and scripts are looked up under /srv/site.
+    - limit 100/min per ip burst 20
+        At most 100 requests a minute from each client address, with bursts of
+        up to 20 more; requests above that get 429 Too Many Requests.
+    - proxy -> app
+        Requests are sent to upstream app (2 backends, least-conn).
+    - max_body 10mb
+        Request bodies larger than 10mb are refused with 413 Content Too Large.
+
+  Answered by: proxy -> app

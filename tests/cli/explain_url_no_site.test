@@ -1,0 +1,7 @@
+# A host no site answers is explained, not an error.
+args: explain tests/cli/data/explain.conf --url https://other.test/
+exit: 0
+---
+GET / for host other.test
+  No site takes it: no site answers other.test on port 443, so a client gets no
+  answer from Allium for it.

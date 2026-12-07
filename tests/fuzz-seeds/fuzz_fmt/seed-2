@@ -1,1 +1,1 @@
-=# The smallest useful site: serve a directory on a port.\n:8080\n    files /var/www\n
+=example.com,www.example.com\n  root   /srv/site\n  files\n

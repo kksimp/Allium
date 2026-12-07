@@ -28,6 +28,10 @@ struct Source
     endpoint str
     key str
     every int
+    ## The settings of its block (TLS for `rediss://` and Kubernetes).
+    opts List[config.Setting] = []
+    ## The storage directory (Kubernetes TLS secrets are written there).
+    root str = ""
 
 ## The built `provider` lines of a global block.
 fn http_providers(g List[config.Setting]) List[Source]
@@ -41,6 +45,8 @@ fn http_providers(g List[config.Setting]) List[Source]
                     # An extension's provider is named where a key would be.
                     key: if kind == "plugin" then p.text("name", "") else p.text("key", "allium/config"),
                     every: p.duration("every", PROVIDER_EVERY_MS),
+                    opts: p.children,
+                    root: storage_root(config.Config(global: g)),
                 ))
     out
 
@@ -64,9 +70,9 @@ fn provider_value(p Source) str ! Fail
     match p.kind
         "consul" => consul_value(p.endpoint, p.key)
         "etcd" => etcd_value(p.endpoint, p.key)
-        "redis" => redis_value(p.endpoint, p.key)
+        "redis" => redis_value(p.endpoint, p.key, p.opts)
         "docker" => docker_value(p.endpoint)
-        "kubernetes" => kube_value(p.endpoint)
+        "kubernetes" => kube_value(p.endpoint, p.opts, p.root)
         "plugin" => plugin_value(p.key, p.endpoint)
         _ => http_value(p.endpoint)
 

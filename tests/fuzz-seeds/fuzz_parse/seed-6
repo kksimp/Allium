@@ -1,1 +1,1 @@
-=# Row 16: token streams from the mock model, passed through piece by piece.\n:8080\n    log off\n    proxy -> 127.0.0.1:9100\n        generation_timeout 10m\n
+=:8080\n    tokens 1000/min per key\n    /api/*\n        proxy -> wss://app:9000\n            balance queue-depth\n\nstream :6432\n    tls\n    proxy -> 10.0.1.5:5432\n

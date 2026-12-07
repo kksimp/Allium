@@ -1,1 +1,1 @@
-=# Row 17: a token quota per API key, high enough that no key reaches it, so the\n# row measures the cost of counting.\n:8080\n    log off\n    tokens 1000000000/min per key\n    proxy -> 127.0.0.1:9100\n
+=# Row 16: token streams from the mock model, passed through piece by piece.\n:8080\n    log off\n    proxy -> 127.0.0.1:9100\n        generation_timeout 10m\n

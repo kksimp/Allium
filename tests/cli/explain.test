@@ -1,0 +1,58 @@
+# `explain` describes every block of a configuration in plain language.
+args: explain tests/cli/data/explain.conf
+exit: 0
+---
+tests/cli/data/explain.conf: 2 sites, 3 routes, 1 upstream, 1 chain
+
+Server-wide settings (the global block)
+  - metrics 127.0.0.1:9100
+      Prometheus metrics are served on 127.0.0.1:9100.
+
+Site example.com, www.example.com (tests/cli/data/explain.conf:13)
+  Answers example.com and www.example.com over HTTPS on port 443, with a
+  certificate Allium gets and renews by itself over ACME (automatic HTTPS).
+  Plain HTTP on port 80 is redirected to HTTPS.
+  - use secure
+      Applies the middleware of chain secure here.
+  - root /srv/site
+      Static files and scripts are looked up under /srv/site.
+  - files
+      Serves static files from the root directory.
+  - limit 100/min per ip burst 20
+      At most 100 requests a minute from each client address, with bursts of up
+      to 20 more; requests above that get 429 Too Many Requests.
+
+  Route /api/* (tests/cli/data/explain.conf:19)
+    Takes paths that start with /api/.
+    - proxy -> app
+        Requests are sent to upstream app (2 backends, least-conn).
+    - max_body 10mb
+        Request bodies larger than 10mb are refused with 413 Content Too Large.
+
+  Route /login (tests/cli/data/explain.conf:23)
+    Takes the path /login exactly.
+    - limit 5/min per ip
+        At most 5 requests a minute from each client address; requests above
+        that get 429 Too Many Requests.
+
+  Route when header X-Beta = 1 (tests/cli/data/explain.conf:26)
+    Takes requests where the header X-Beta is 1.
+    - proxy -> http://127.0.0.1:9000
+        Requests are sent to 127.0.0.1:9000 over plain HTTP.
+
+Site :8080 (tests/cli/data/explain.conf:29)
+  Answers any host over plain HTTP on port 8080.
+  - respond 200 ok
+      Answers every request with status 200 and the body "ok".
+
+Upstream app (tests/cli/data/explain.conf:5)
+  2 backends, picked by the fewest open requests (least-conn).
+    - 10.0.0.11:8080 over plain HTTP
+    - 10.0.0.12:8080 over plain HTTP (weight 2)
+  - balance least-conn
+      Backends are picked by the fewest open requests (least-conn).
+
+Chain secure (tests/cli/data/explain.conf:10)
+  Middleware applied wherever a block says `use secure`.
+  - header X-Frame-Options DENY
+      Sets the header X-Frame-Options to "DENY" on the response.
