@@ -75,6 +75,9 @@ pub enum Matcher
     Pattern(regex str, ignore_case bool)
     ## Every condition holds: `when header X-Beta = 1 and method GET`.
     When(conds List[Cond])
+    ## A named route, `@app`: no request path reaches it; the last entry of
+    ## `try` sends a request to it, as nginx's named locations.
+    Named(name str)
 
 impl ToJson for Matcher
 impl FromJson for Matcher
@@ -264,6 +267,7 @@ pub fn Matcher.text(self) str
         Matcher.Prefix(p) => "{p}*"
         Matcher.Pattern(re, ic) => if ic then "~* {re}" else "~ {re}"
         Matcher.When(conds) => "when {[c.text() for c in conds].join(" and ")}"
+        Matcher.Named(name) => "@{name}"
 
 ## The text a condition is written as: `header X-Beta = 1, 2`.
 pub fn Cond.text(self) str

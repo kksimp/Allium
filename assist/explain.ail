@@ -156,6 +156,7 @@ fn matcher_phrase(m config.Matcher) str
                 return "paths the regular expression {re} matches, ignoring case"
             "paths the regular expression {re} matches"
         config.Matcher.When(conds) => "requests where {[cond_phrase(x) for x in conds].join(" and ")}"
+        config.Matcher.Named(name) => "requests that a try line sends to @{name}"
 
 fn cond_phrase(c config.Cond) str
     vs := c.values.join(" or ")

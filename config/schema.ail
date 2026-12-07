@@ -133,7 +133,7 @@ fn all_specs() List[Spec]
         s("maintenance", "SRC", ["bool [retry duration]"], "Answer 503 instead of running the handler, with Retry-After when retry is set."),
         many("replace", "SRC", ["from:any to:any"], "Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML)."),
         many("rewrite", "SRC", ["match -> to:any"], "Change the request path before routing goes on."),
-        many("errors", "SR", ["status:status... -> page:any [template]"], "Serve this page for these error statuses; `template` fills in its placeholders."),
+        many("errors", "SR", ["status:status... -> page:any [template]", "mode:off"], "Serve this page for these error statuses; `template` fills in its placeholders; off turns off the pages a route would inherit."),
         blk("cache", "SR", "K", ["[bool]"], "Cache responses in memory (and on disk)."),
         s("expires", "SRC", ["max_age:duration|off"], "Set Cache-Control max-age (and Expires) on responses."),
         # Middleware.

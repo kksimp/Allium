@@ -53,7 +53,8 @@ pub fn serve(req msg.Request, o Options, v route.Vars) msg.Reply
 ## ends the list with that status. The last entry, unless it is a status,
 ## is not looked up: the request is routed again to it (an internal
 ## redirect, as nginx's `try_files`), so `/index.php?{query}` reaches the
-## route that runs PHP.
+## route that runs PHP, and `@app` the named route `@app`, with the request
+## unchanged.
 fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
     last := o.try.len() - 1
     for i, t in o.try.enumerate()
@@ -62,9 +63,10 @@ fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
             return msg.error_page(n)
         want := route.expand(t, v)
         if i == last
-            if not want.starts_with("/")
+            # A path, or a named route (`@app`) the request goes to as it is.
+            if not want.starts_with("/") and not t.starts_with("@")
                 return msg.error_page(404)
-            return msg.reroute(want)
+            return msg.reroute(if t.starts_with("@") then t else want)
         p := clean(want) else continue
         if p.ends_with("/")
             if found_index(o, p) != none

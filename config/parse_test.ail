@@ -275,3 +275,15 @@ SPEC_EXAMPLE := """
     c := ok(SPEC_EXAMPLE)
     back := Config.from_json(parse_json(c.to_json().to_text())?)?
     assert_eq(back, c)
+
+## A named route (`@app`) is reached only by the last entry of `try`, as
+## nginx's named locations.
+@test fn named_routes() !
+    c := ok(":80\n    root /srv\n    try \{path}, @app\n    files\n    @app\n        proxy -> 127.0.0.1:3000\n        errors off\n")
+    assert_eq(c.sites[0].routes[0].matchers, [Matcher.Named("app")])
+    p := problems(":80\n    root /srv\n    try @app, \{path}\n    files\n    /a/*\n        try \{path}, @gone\n        @inner\n            respond 200\n    @app, /x\n        respond 200\n    @bad.name\n        respond 200\n")
+    assert(p.contains("only the last entry of try may be a named route"))
+    assert(p.contains("this site has no route @gone"))
+    assert(p.contains("a named route belongs directly in a site"))
+    assert(p.contains("a named route has one name and no paths"))
+    assert(p.contains("\"@bad.name\" is not a route name"))

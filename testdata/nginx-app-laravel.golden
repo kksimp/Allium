@@ -17,6 +17,7 @@ http://app.example.com
     ~ ^/index\.php(/|$)
         fastcgi -> unix:/var/run/php/php8.2-fpm.sock
         header -X-Powered-By
+        errors off
         try off
     # Dot files, except .well-known; PCRE lookahead, which allium import reports.
     # nginx line 33, not converted: location ~ /\.(?!well-known).* (the regular expression uses a feature Allium's linear-time engine doesn't have (lookahead isn't supported: the engine runs in linear time))

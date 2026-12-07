@@ -22,6 +22,8 @@ pub struct Node
     ## Child indexes by kind, in the order they are tried.
     whens List[int] = []
     exact Map[str, int] = {}
+    ## Named routes (`@app`), by name: reached only through `try`.
+    named Map[str, int] = {}
     prefixes List[Pre] = []
     patterns List[Pat] = []
     ## The conditions of each child that is a `when` route (empty for others).
@@ -82,6 +84,7 @@ fn compile(
                 config.Matcher.When(cs) =>
                     n.conds[idx] = cs
                     whens.push((cs.len(), idx))
+                config.Matcher.Named(name) => n.named[name] = idx
     n.whens = [w.1 for w in whens.sorted(by: |w| (-w.0, w.1))]
     n.prefixes = n.prefixes.sorted(by: |p| -p.path.len())
     n.patterns = pats.sorted(by: |p| -p.len)
@@ -138,6 +141,13 @@ pub fn Node.choose(self, req msg.Request) Chosen
             caps = got
         node = node.children[i]
     Chosen(settings: node.settings, captures: caps, label: node.label)
+
+## The named route `name` (`@app`, without the @) of this site, if it has
+## one.
+pub fn Node.named_route(self, name str) Chosen?
+    i := self.named.get(name)?
+    c := self.children[i]
+    Chosen(settings: c.settings, label: c.label)
 
 ## The child of this node that matches `req`, with any captures; -1 when
 ## none does.

@@ -104,8 +104,9 @@ Allium answer differently is a bug in Allium or in `allium import`.
 
 [tests/nginx/apps/compare.py](../tests/nginx/apps/compare.py) does the same
 for the patterns application configurations use: certbot's host redirects,
-proxy headers a location inherits from its server or replaces, `alias`, and
-the WebSocket map.
+proxy headers a location inherits from its server or replaces, `alias`, the
+WebSocket map, `try_files` falling back to a named location, and error pages
+on proxied replies.
 
 ## How the conversion keeps nginx's behaviour
 
@@ -166,6 +167,14 @@ The converted file says what nginx did, even where Allium's defaults differ.
 - **`alias`.** `location /static/ { alias /srv/app/static/; }` becomes
   `files /srv/app/static/` with `strip_prefix /static/`, so the file is looked
   up without the route's prefix.
+- **Error pages and backends.** nginx puts its `error_page` pages on a
+  proxied or FastCGI reply only with `proxy_intercept_errors on`
+  (`fastcgi_intercept_errors on`); otherwise a backend's own 404 or 500
+  reaches the client, and only the 502 and 504 nginx makes when the backend
+  fails get the page. Allium's `errors` apply to every reply, so a route that
+  passes requests on gets `errors` for 502 and 504 only, or `errors off`.
+- **Cache times.** Allium caches every cacheable status for one `ttl`; the
+  conversion keeps the time nginx's `proxy_cache_valid` gives 200 replies.
 - **One error log.** Allium writes one error log, in the global block. Of
   several `error_log` lines at the main and `http` levels the last is used;
   with none there, the first server's moves to the global block.
@@ -187,6 +196,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `root`, `index`, `try_files` | `root`, `index`, `try` |
 | `location = /x`, `location /x/`, `location ^~ /x/` | routes `/x`, `/x/*` |
 | `location ~ re`, `location ~* re` | routes `~ re`, `~* re` |
+| `location @name`, `try_files $uri @name` | the named route `@name`, `try {path}, @name` |
 | `proxy_pass`, `grpc_pass` | `proxy ->` (an upstream name, or the URL) |
 | `proxy_set_header` | `header_up` (Host, Upgrade and Connection are handled for you) |
 | `proxy_hide_header`, `fastcgi_hide_header` | `header_down -NAME`; `header -NAME` |
@@ -220,7 +230,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `client_max_body_size` | `max_body` |
 | `keepalive_timeout`, `client_header_timeout`, `client_body_timeout`, `send_timeout` | `idle_timeout`, `header_timeout`, `read_timeout`, `write_timeout` |
 | `access_log`, `log_format`, `error_log` | `log` (with a `template` for custom formats), `error_log` |
-| `error_page 404 /404.html` | `errors 404 -> /404.html` |
+| `error_page 404 /404.html` | `errors 404 -> /404.html` (see below for proxied routes) |
 | `autoindex on` | `files` with `browse on` |
 | `user`, `worker_processes` | `user`, `workers` in `global` |
 | `stream { server { listen; proxy_pass; ssl_certificate; } }` | `stream :PORT` with `proxy` and `tls` |
@@ -241,8 +251,8 @@ table sizes, `resolver`, `ssl_session_cache`, `log_not_found`,
 These are reported as not converted, because Allium has no equivalent yet or
 they change behaviour in ways a converter shouldn't guess: `if` (except
 certbot's host redirects), `set`, `map` (except the WebSocket
-`$http_upgrade` map, under any name), `geo`, named locations (`@name`),
-`limit_conn`, `limit_rate`, `limit_except` blocks other than `deny all`,
+`$http_upgrade` map, under any name), `geo`, an `error_page` that goes to a
+named location, `limit_conn`, `limit_rate`, `limit_except` blocks other than `deny all`,
 `ssi`, `return 444` outside a catch-all server, regular-expression server
 names, variables in `proxy_pass`, TLS versions older than 1.2, unlimited
 `client_max_body_size 0`, and timeouts that Allium sets per site
