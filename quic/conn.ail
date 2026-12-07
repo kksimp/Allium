@@ -42,6 +42,14 @@ BIDI_STREAMS := 100
 ## The idle timeout Allium announces (RFC 9000 10.1).
 IDLE_MS := 30000
 
+## The handshake bytes Allium buffers from a client in one number space:
+## enough for a ClientHello and a client certificate chain, and no more,
+## so a client can't make it hold much (RFC 9000 7.5).
+CRYPTO_MAX := 65536
+
+## The QUIC error for CRYPTO data past that (RFC 9000 20.1).
+pub CRYPTO_BUFFER_EXCEEDED := 13
+
 ## Datagrams sent per `poll` at most.
 POLL_MAX := 64
 
@@ -76,7 +84,7 @@ struct Space
     discarded bool = false
 
 fn space() Space
-    Space(recv: Received(), rec: recovery(), crypto_in: reassembly(16777216))
+    Space(recv: Received(), rec: recovery(), crypto_in: reassembly(CRYPTO_MAX))
 
 ## One stream.
 struct Stream
@@ -522,7 +530,10 @@ pub fn Conn.close(mut self, code int, reason str)
         Frame.Crypto(off, data) =>
             if sp == APP
                 return true
-            got := self.spaces[sp].crypto_in.add(off, data, false)?
+            got := self.spaces[sp].crypto_in.add(off, data, false) else err
+                if off + data.len() > CRYPTO_MAX
+                    return qerr(CRYPTO_BUFFER_EXCEEDED, "more than {CRYPTO_MAX} bytes of handshake")
+                return err
             if got.len() > 0
                 self.feed(sp, got)?
         Frame.Stream(id, off, data, fin) => self.on_stream(sp, id, off, data, fin)?
@@ -693,6 +704,11 @@ pub fn Conn.quiet(self) bool
         if st.out.len() > 0 or (st.fin and not st.fin_sent)
             return false
     self.spaces[APP].rec.in_flight == 0
+
+## Asks the client to stop sending on stream `id` (STOP_SENDING with
+## `code`): Allium answered without the rest of the request.
+pub fn Conn.stop_sending(mut self, id int, code int)
+    self.spaces[APP].queue.push(Frame.StopSending(id: id, code: code))
 
 ## Forgets a stream both sides are done with.
 pub fn Conn.forget(mut self, id int)

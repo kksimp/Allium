@@ -12,6 +12,11 @@ Usage: client.py PORT CA [OPTION...] PATH...
                 packets that came before the handshake
   --key-update  before each round after the first, update the 1-RTT keys,
                 and after it print `key-phase N` (the client's key phase)
+  --post N      POST a body of N bytes to each path instead of GET; a line
+                ends in `stop-sending` when Allium asked the client to
+                stop sending the body
+  --open        with --post, leave the request stream open after the body
+                (so only a reply that doesn't wait for its end comes)
   --migrate     before each round after the first, move to a new local port
                 with a new connection id, closing the old socket, and after
                 it print `moved`"""
@@ -22,6 +27,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic import tls
 from aioquic.quic.connection import QuicConnection
+from aioquic.quic.events import StopSendingReceived
 
 
 class Relay(asyncio.DatagramProtocol):
@@ -50,6 +56,8 @@ class Client(QuicConnectionProtocol):
         self.h3._encode_headers = counted
 
     def quic_event_received(self, event):
+        if isinstance(event, StopSendingReceived) and event.stream_id in self.waiting:
+            self.waiting[event.stream_id]["stopped"] = True
         for e in self.h3.handle_event(event):
             got = self.waiting.get(e.stream_id)
             if got is None:
@@ -61,10 +69,21 @@ class Client(QuicConnectionProtocol):
             if getattr(e, "stream_ended", False):
                 got["done"].set_result(None)
 
-    async def get(self, path):
+    async def get(self, path, post=-1, open_=False):
         sid = self._quic.get_next_available_stream_id()
         got = {"status": "?", "body": b"", "done": asyncio.get_event_loop().create_future()}
         self.waiting[sid] = got
+        if post >= 0:
+            self.h3.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
+                                       (b":authority", b"localhost"), (b":path", path.encode()),
+                                       (b"content-length", str(post).encode())])
+            try:
+                self.h3.send_data(sid, b"p" * post, end_stream=not open_)
+            except Exception:
+                pass  # Allium may stop the stream before all of it went
+            self.transmit()
+            await asyncio.wait_for(got["done"], 20)
+            return got
         self.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"),
                                    (b":authority", b"localhost"), (b":path", path.encode()),
                                    (b"user-agent", b"allium-tests-h3-client"),
@@ -77,7 +96,7 @@ class Client(QuicConnectionProtocol):
 
 async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-    rounds, stats, key_update, migrate, paths = 1, False, False, False, []
+    rounds, stats, key_update, migrate, post, open_, paths = 1, False, False, False, -1, False, []
     while args:
         a = args.pop(0)
         if a == "--rounds":
@@ -88,6 +107,10 @@ async def main():
             key_update = True
         elif a == "--migrate":
             migrate = True
+        elif a == "--post":
+            post = int(args.pop(0))
+        elif a == "--open":
+            open_ = True
         else:
             paths.append(a)
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
@@ -109,9 +132,10 @@ async def main():
                 c._transport = transport
                 c._quic.change_connection_id()
                 old.close()
-            results = await asyncio.gather(*[c.get(p) for p in paths])
+            results = await asyncio.gather(*[c.get(p, post, open_) for p in paths])
             for r in results:
-                print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
+                print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "),
+                      *(["stop-sending"] if r.get("stopped") else []))
             if n > 0 and key_update:
                 print("key-phase", c._quic._cryptos[tls.Epoch.ONE_RTT].recv.key_phase)
             if n > 0 and migrate:
