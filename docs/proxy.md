@@ -312,7 +312,26 @@ header. `proxy_protocol v2` sends the binary version 2 header instead
 read. Such a connection carries that one client's requests, so it is
 never put back in the pool. Allium's own address in the header is the one
 the client reached, even when Allium listens on every address.
-Stream blocks can also read it from their clients (below).
+
+Allium can also read the header from a load balancer in front of it.
+`proxy_protocol on` in a site makes its port expect a PROXY protocol header
+(version 1 or 2, whichever arrives) at the start of every connection, and
+the address it names becomes the client's: `{remote_ip}`, the access log,
+`allow` and `deny`, rate limits and the headers sent to backends all use
+it. A connection that starts without a header is closed. The header comes
+before the request names a site, so every site on that port must say
+`proxy_protocol on`; `allium run` names the ones that don't. HTTP/1.1 and
+cleartext HTTP/2 (`http2 on`) work this way:
+
+```
+:8080
+    proxy_protocol on
+    proxy -> 127.0.0.1:3000
+```
+
+A site on a TLS port can't read the header yet, since the TLS handshake
+happens first ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)).
+Stream blocks read it from their clients too (below).
 
 ## Stream blocks (TCP and UDP)
 
@@ -342,7 +361,7 @@ connection, and the balancing policy skips backends that fail.
 or v2) from each client, as sent by a load balancer in front, and uses its
 address for `allow`, `deny` and balancing; in the `proxy` block it sends one
 to the backend (version 2 with `proxy_protocol v2`). A stream with `tls` can't read one yet, since the TLS
-handshake happens first. A stream listens on all addresses (or the `bind`
+handshake happens first ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)). A stream listens on all addresses (or the `bind`
 address) unless its address names a host. Changing stream blocks needs a
 restart; a reload that changes them is refused.
 
@@ -488,8 +507,12 @@ a connect fails, a breaker is open), it answers the way gRPC clients
 understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 `grpc-message`, instead of an HTML error page.
 
-- Each request opens its own backend connection; connections are not yet
-  pooled or multiplexed.
+- Connections are reused as for HTTP/1.1 backends: after a reply has been
+  read to its end, the connection goes back to the pool (up to `keepalive`
+  idle connections per backend) and carries the next request on its next
+  stream. A connection carries one request at a time; requests are not yet
+  multiplexed onto one connection. A pooled connection the backend has
+  closed, or sent `GOAWAY` on, is replaced without failing the request.
 - The request body is read whole before it is sent, so a bidirectional
   call whose client waits for a reply before it finishes sending does not
   work yet; unary, server-streaming and client-streaming calls do.

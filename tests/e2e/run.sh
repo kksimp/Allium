@@ -41,7 +41,7 @@ mkdir -p .build
 # Below the kernel's ephemeral ports (32768 and up on Linux), so an outgoing
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
@@ -252,6 +252,11 @@ chain tiny_limit
 
 stream :$st1
     proxy -> 127.0.0.1:$b1
+
+:$ppp
+    proxy_protocol on
+    http2 on
+    respond 200 "{remote_ip}"
 
 stream :$st2
     proxy_protocol on
@@ -496,6 +501,15 @@ expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")"
 expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
 expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
+# The three calls above went over one pooled HTTP/2 connection to the
+# backend, which stays open for the next request (Linux only: it counts
+# the backend's established sockets in /proc/net/tcp).
+if [ -r /proc/net/tcp ]; then
+    grp="$(printf ':%04X' "$gr")"
+    expect "grpc backend connection reused" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+    "$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say again > /dev/null
+    expect "grpc backend connection still one" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+fi
 if command -v python3 >/dev/null; then
     # gRPC-Web: a browser-style call over HTTP/1.1 becomes gRPC to the backend,
     # and the trailers come back as the body's last frame.
@@ -660,6 +674,19 @@ expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')"
 # no `timeout` command).
 got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; last=""; while IFS= read -r -t 5 line <&3 || { [ -n "$line" ] && last="$line"; false; }; do last="$line"; done; printf '%s\n' "$last")"
 expect "stream proxy protocol" "$(echo "$got" | cut -d' ' -f1-3,5)" "PROXY TCP4 198.51.100.7 40000"
+# A site that reads PROXY headers takes the client's address from them,
+# version 1 or 2, and drops a connection that starts without one.
+pp_get() { # HEADER-PRINTF-FORMAT
+    exec 3<>"/dev/tcp/127.0.0.1/$ppp"
+    printf "$1"'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3
+    last=""; while IFS= read -r -t 5 line <&3 || { [ -n "$line" ] && last="$line"; false; }; do last="$line"; done
+    exec 3<&-
+    printf '%s\n' "$last"
+}
+expect "site proxy protocol v1" "$(pp_get 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 80\r\n')" "198.51.100.7"
+expect "site proxy protocol v2" "$(pp_get '\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\xcb\x00\x71\x09\x0a\x00\x00\x01\x9c\x40\x00\x50')" "203.0.113.9"
+expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
+expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
