@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | QUIC connection migration, a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -592,11 +592,37 @@ request whose headers need table entries that are still on their way
 waits for them (up to 16 such requests per connection). Replies are
 encoded with QPACK's static table and plain literals.
 
-Not built yet: connection migration, Retry, 0-RTT, and key updates started
-by the client. WebSockets over HTTP/3 (RFC 9220) are proxied as
-[proxy.md](proxy.md#over-http2-and-http3) describes. The packet protection is checked
-against RFC 9001's test vectors and QPACK against RFC 9204's examples;
-`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client.
+Clients can move. A phone that switches from Wi-Fi to mobile data, or a
+client behind a NAT that changes its port, keeps its connection: Allium
+gives each client spare connection ids, follows its packets to the new
+address, and checks the new path with a PATH_CHALLENGE before it sends
+more than three times what arrived there. When the address itself changed
+(not only the port), congestion control starts again for the new path.
+
+Keys are renewed during a connection. When a client updates its 1-RTT
+keys Allium follows, and Allium updates them itself after about four
+million packets in one key phase, well within AES-GCM's limit (RFC 9001
+6.6).
+
+Retry protects the handshake from spoofed addresses. While more than 64
+handshakes are pending on a port, as under a flood of Initial packets
+with forged source addresses, each new client first gets a Retry with a
+token, and Allium does no work for it until the client comes back with
+the token from the same address. `http3_retry on` does this for every new
+client, at the cost of one more round trip:
+
+```
+example.com
+    http3 on
+    http3_retry on
+```
+
+Not built yet: 0-RTT and stateless resets. WebSockets over HTTP/3 (RFC
+9220) are proxied as [proxy.md](proxy.md#over-http2-and-http3) describes.
+The packet protection is checked against RFC 9001's test vectors, Retry
+against its Retry example, and QPACK against RFC 9204's examples;
+`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client,
+including key updates, a client that moves twice, and Retry.
 
 ## Compression
 

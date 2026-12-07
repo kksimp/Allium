@@ -2,8 +2,9 @@
 # HTTP/3 against a real client: aioquic (BSD-3-Clause, a test tool only) in
 # a throwaway virtual environment asks a running Allium for a small reply,
 # a static file of 2 MB, several requests at once on one connection,
-# requests whose headers use the QPACK dynamic table, and a WebSocket over
-# HTTP/3 (tests/h3/ws.py).
+# requests whose headers use the QPACK dynamic table, a WebSocket over
+# HTTP/3 (tests/h3/ws.py), key updates started by the client, a client
+# that moves to a new address, and Retry.
 # Needs python3 with venv and network access to PyPI. Run from the
 # repository root: tests/h3/run.sh
 set -euo pipefail
@@ -22,15 +23,20 @@ mkdir -p "$work/www"
 head -c 2000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
 port=$(( 20000 + RANDOM % 20000 ))
 back=$((port + 1))
+retry_port=$((port + 2))
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
     "$port" "$work" "$work" "$back" "$work" > "$work/allium.conf"
+# The second port checks every new client's address with a Retry first.
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_retry on\n    respond 200 "after a retry"\n' \
+    "$retry_port" "$work" "$work" >> "$work/allium.conf"
 "$work/backend" one "127.0.0.1:$back" & bpid=$!
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; kill "$bpid" 2>/dev/null; rm -rf "$work"' EXIT
 "$work/allium" run "$work/allium.conf" 2> "$work/allium.err" & pid=$!
 sleep 1
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got [$2], want [$3]"; fail=1; fi; }
-client() { timeout 60 "$work/venv/bin/python" -I tests/h3/client.py "$port" "$work/cert.pem" "$@" 2>&1 || true; }
+client() { client_on "$port" "$@"; }
+client_on() { local p=$1; shift; timeout 60 "$work/venv/bin/python" -I tests/h3/client.py "$p" "$work/cert.pem" "$@" 2>&1 || true; }
 check "small reply" "$(client /hello)" "200 13 hello over h3"
 check "2 MB file" "$(client /big.txt | cut -d' ' -f1,2)" "200 2000000"
 # WebSocket over HTTP/3 (RFC 9220): extended CONNECT, echoes through the
@@ -43,5 +49,13 @@ check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 |
 qp=$(client --rounds 2 --stats /hello /hello)
 check "QPACK dynamic table" "$(echo "$qp" | head -4 | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 200 "
 check "QPACK encoder stream used" "$(echo "$qp" | awk '/^qpack-encoder-bytes/ { print ($2 > 1) ? "yes" : "no: " $2 }')" "yes"
+# Key updates started by the client: two, so the key phase is back at 0;
+# the 2 MB file needs many packets after each.
+check "key updates" "$(client --rounds 3 --key-update /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 2000000 200 2000000 key-phase 1 200 2000000 key-phase 0 "
+# Connection migration: the client moves to a new port and connection id
+# twice, closing the old socket, and the replies follow it.
+check "connection migration" "$(client --rounds 3 --migrate /hello /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 13 200 2000000 200 13 200 2000000 moved 200 13 200 2000000 moved "
+# Retry: the handshake starts again with the token, and the request works.
+check "Retry" "$(client_on "$retry_port" --stats / | grep -v qpack | tr '\n' ' ')" "200 13 after a retry retries 1 "
 if [ "$fail" = 1 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi
 echo "h3: all passed"

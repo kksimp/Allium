@@ -884,6 +884,7 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     self.drop(d, "TLS follows from the listen line")
             "http2" => out.push(self.mapped(d, ["http2", a[0]]))
             "http3" => out.push(self.mapped(d, ["http3", a[0]]))
+            "quic_retry" => out.push(self.mapped(d, ["http3_retry", a[0]]))
             "sub_filter" =>
                 if a.len() == 2
                     out.push(self.mapped(d, ["replace", a[0], a[1]]))

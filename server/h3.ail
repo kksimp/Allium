@@ -22,6 +22,10 @@ use quic
 use route
 use std.net.http2
 
+## Handshakes that may be pending (the client's address not yet
+## validated) before every new client gets a Retry first.
+RETRY_PENDING := 64
+
 ## The longest the loop waits for a datagram before it looks at its timers
 ## and the replies of request tasks.
 H3_TICK_MS := 5
@@ -116,17 +120,34 @@ fn open_h3(c config.Config, plan route.Plan, opened List[Open]) List[(net.Udp, O
 ## listener `l` holds the certificates, until the server stops.
 fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
     mut conns := Map[str, H3Conn]()
-    # A client's retransmitted first Initial still carries the id it chose.
+    # Other ids that lead to a connection: the one a client's first Initial
+    # was sent to (a resent Initial still carries it), and the spare ids
+    # Allium gave the client.
     mut first_ids := Map[str, str]()
     out := Channel[H3Out](1024)
     g := TaskGroup()
+    tokens := quic.token_key()
+    retry_all := sh.live.get().plan.ports[index].http3_retry
     while not sh.stopping.load()
         got := u.recv(H3_TICK_MS) else err
             io.eprint("allium: http3: {err}")
             break
         now := time.mono_ns() / 1000
         if d := got
-            h3_datagram(u, l, index, sh, d, now, mut conns, mut first_ids, out, g)
+            h3_datagram(
+                u,
+                l,
+                index,
+                sh,
+                d,
+                now,
+                mut conns,
+                mut first_ids,
+                out,
+                g,
+                tokens,
+                retry_all,
+            )
         # Replies from request tasks.
         while true
             piece := out.try_recv() else break
@@ -147,6 +168,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 hc.q.on_timer(now)
             for dg in hc.q.poll(now)
                 u.send_to(hc.q.peer, dg) else break
+            for pr in hc.q.take_probes()
+                u.send_to(pr.0, pr.1) else break
             if hc.q.closed
                 gone.push(key)
                 while hc.tuns.len() > 0
@@ -158,6 +181,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
         for key in gone
             if hc := conns.get(key)
                 first_ids.remove(hc.q.odcid.hex())
+                for cid in hc.q.cids()
+                    first_ids.remove(cid.hex())
             conns.remove(key)
     for key in conns.keys()
         if hc := conns.get(key)
@@ -179,6 +204,8 @@ fn h3_datagram(
     mut first_ids Map[str, str],
     out Channel[H3Out],
     g TaskGroup,
+    tokens quic.TokenKey,
+    retry_all bool,
 )
     hs := quic.split_datagram(d.data, quic.CID_LEN) else return
     if hs.len() == 0
@@ -197,7 +224,21 @@ fn h3_datagram(
         # Only a client's first Initial, padded to 1200 bytes, opens one.
         if h.kind != quic.Kind.Initial or d.data.len() < 1200
             return
-        q := quic.accept(l, h, d.from, ["h3"], now) else err
+        # Retry (RFC 9000 8.1.2): an Initial with a token Allium made for
+        # this address is validated; without one, the client gets a Retry
+        # first when the port asks for it or many handshakes are pending.
+        retried := quic.check_token(tokens, h, d.from, now / 1000)
+        if retried == none and (retry_all or pending(conns) >= RETRY_PENDING)
+            pkt := quic.retry_packet(
+                tokens,
+                h,
+                d.from,
+                crypto.random_bytes(quic.CID_LEN),
+                now / 1000,
+            )
+            u.send_to(d.from, pkt) else return
+            return
+        q := quic.accept(l, h, d.from, ["h3"], retried, now) else err
             io.eprint("allium: http3: {err.reason}")
             return
         key = q.scid.hex()
@@ -205,7 +246,13 @@ fn h3_datagram(
         conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))
     mut hc := conns.get(key) else return
     was_done := hc.q.done
-    hc.q.on_datagram(d.data, now)
+    hc.q.on_datagram_from(d.data, d.from, now)
+    # The connection's other ids route its packets too (RFC 9000 5.1).
+    new_ids, old_ids := hc.q.take_cids()
+    for cid in new_ids
+        first_ids[cid.hex()] = key
+    for cid in old_ids
+        first_ids.remove(cid.hex())
     if hc.q.done and not was_done
         # Every endpoint opens a control stream and sends SETTINGS first
         # (RFC 9114 6.2.1).
@@ -223,6 +270,15 @@ fn h3_datagram(
         if acks.len() > 0
             hc.q.send(hc.decoder, acks, false)
     conns[key] = hc
+
+## Connections whose client's address is not validated yet.
+fn pending(conns Map[str, H3Conn]) int
+    mut n := 0
+    for key in conns.keys()
+        if c := conns.get(key)
+            if not c.q.validated
+                n += 1
+    n
 
 ## Stream data for HTTP/3: a request stream's frames, or a client's
 ## unidirectional stream (control, QPACK encoder).
