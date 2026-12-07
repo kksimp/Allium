@@ -11,6 +11,8 @@ A web server, reverse proxy and load balancer written in AIL.
   import                convert an nginx configuration to allium.conf
   reload                ask the running server to load its configuration again
   stop                  ask the running server to finish its requests and stop
+  explain               say in plain language what the configuration, or one request to it, does
+  suggest               propose settings for a goal, or fixes for the configuration
   version               print the Allium version and its AIL commit
   service               print a systemd unit or launchd property list that runs this Allium
   hash-password         read a password on standard input and print its hash for an auth basic file

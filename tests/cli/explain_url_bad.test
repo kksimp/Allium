@@ -1,0 +1,5 @@
+# A URL that is not HTTP is a usage error.
+args: explain tests/cli/data/explain.conf --url ftp://example.com/
+exit: 2
+---
+allium explain: "ftp://example.com/": the URL must start with http:// or https://

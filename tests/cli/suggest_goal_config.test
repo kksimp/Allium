@@ -1,0 +1,15 @@
+# With a configuration, `suggest` says where the lines go and what is already there.
+args: suggest -c tests/cli/data/explain.conf rate limit
+exit: 0
+---
+1. Rate-limit clients (rate-limit)
+  Each client address may make 100 requests a minute, with bursts of 20 more;
+  requests above that get 429 Too Many Requests. Use per key to count by API key
+  instead.
+
+  Add to the site (or route) it is for, such as example.com
+  (tests/cli/data/explain.conf:13):
+
+      limit 100/min per ip burst 20
+
+  Your configuration already has limit at tests/cli/data/explain.conf:17.

@@ -1,0 +1,190 @@
+## `allium explain --url`: which site and route answer one request, and every
+## setting in force for it. It uses the server's own plan (route.build_plan)
+## and route choice (route.Node.choose), so the answer is the one Allium
+## would give.
+use config
+use msg
+use route
+
+## A request to explain, as given on the command line.
+pub struct Ask
+    ## `https://example.com/api/x?y=1`, `example.com/api/x` or `/api/x`.
+    pub url str
+    pub method str = "GET"
+    ## Headers as `Name:value`.
+    pub headers List[str] = []
+    ## The client address, for `ip` conditions and allow/deny.
+    pub from str = ""
+
+## Where the request goes once its URL is read.
+struct Parsed
+    scheme str = ""
+    host str = ""
+    port int = 0
+    path str = "/"
+    query str = ""
+
+## Explains the route `ask` takes through `c`, or says why no site takes it.
+pub fn explain_request(c config.Config, ask Ask) str ! Fail
+    u := parse_url(ask.url)?
+    plan := route.build_plan(c)?
+    mut out := List[str]()
+    shown := if u.query == "" then u.path else "{u.path}?{u.query}"
+    out.push("{ask.method} {shown} for host {if u.host == "" then "(any)" else u.host}")
+    picked := pick_site(plan, c, u) else err
+        line(1, "No site takes it: {err}.", mut out)
+        return "{out.join("\n")}\n"
+    si, port, tls := picked
+    if si == route.REDIRECT
+        line(
+            1,
+            "Port 80 answers this host with a redirect to https://{u.host}{shown} (automatic HTTPS).",
+            mut out,
+        )
+        return "{out.join("\n")}\n"
+    site := c.sites[si]
+    over := if tls then "HTTPS" else "plain HTTP"
+    line(
+        1,
+        "Site: {[a.text for a in site.addresses].join(", ")} ({where(site.at)}), port {port} over {over}.",
+        mut out,
+    )
+    req := request_of(ask, u, port, tls)
+    chosen := plan.sites[si].root.choose(req)
+    if chosen.label == ""
+        line(
+            1,
+            "Route: none of the site's routes takes it, so the site's own settings apply.",
+            mut out,
+        )
+    else
+        r := find_route(site.routes, chosen.label)
+        at := if x := r then " ({where(x.at)})" else ""
+        line(1, "Route: {chosen.label}{at}.", mut out)
+        if x := r
+            line(2, "It takes {[matcher_phrase(m) for m in x.matchers].join("; or ")}.", mut out)
+        line(
+            2,
+            "Routes are tried in a fixed order: `when` routes first, then exact paths, then the longest prefix, then patterns. The order in the file never matters.",
+            mut out,
+        )
+    out.push("")
+    if chosen.settings.len() == 0
+        line(1, "No settings apply.", mut out)
+    else
+        line(1, "Settings in force (the route's own, and those it inherits):", mut out)
+        for st in chosen.settings
+            ctx := ctx_of(st.name)
+            line(2, "- {config.written(st, ctx)}", mut out)
+            line(4, say(st, ctx, c), mut out)
+            if st.children.len() > 0
+                inner := if sp := config.spec_in(st.name, ctx) then sp.block else ctx
+                settings_out(st.children, inner, c, 4, mut out)
+    out.push("")
+    if h := chosen.settings.find(|x| route.is_handler(x))
+        line(1, "Answered by: {config.written(h, ctx_of(h.name))}", mut out)
+    else
+        line(1, "Answered by: nothing, so the reply is 404 Not Found.", mut out)
+    "{out.join("\n")}\n"
+
+## The context letter a merged setting was most likely written in, for
+## writing it back: a route's, a site's, then a chain's.
+fn ctx_of(name str) str
+    for ctx in ["R", "S", "C"]
+        if config.spec_in(name, ctx) != none
+            return ctx
+    "S"
+
+## The site for the URL: its index (or REDIRECT), its port and whether that
+## port is TLS.
+fn pick_site(plan route.Plan, c config.Config, u Parsed)(int, int, bool) ! str
+    if u.host == ""
+        for i in 0..c.sites.len()
+            for a in c.sites[i].addresses
+                if a.host == ""
+                    return (i, a.port, a.https)
+        if c.sites.len() == 1
+            a := c.sites[0].addresses[0]
+            return (0, a.port, a.https)
+        return "no site answers any host, so give the URL with a host, such as example.com/path"
+    mut ports := List[int]()
+    if u.port != 0
+        ports.push(u.port)
+    elif u.scheme == "https"
+        ports.push(443)
+    elif u.scheme == "http"
+        ports.push(80)
+    else
+        ports = [443, 80]
+    for want in ports
+        for p in plan.ports
+            if p.port != want
+                continue
+            i := p.site_for(u.host)
+            if i != -1
+                return (i, p.port, p.tls)
+    return "no site answers {u.host} on port {["{p}" for p in ports].join(" or ")}, so a client gets no answer from Allium for it"
+
+fn request_of(ask Ask, u Parsed, port int, tls bool) msg.Request
+    mut hs := List[msg.Header]()
+    for h in ask.headers
+        i := h.find(":") else continue
+        hs.push(msg.Header(
+            name: h.slice(0, i).trim().to_lower(),
+            value: h.slice(i + 1, h.len()).trim(),
+        ))
+    target := if u.query == "" then u.path else "{u.path}?{u.query}"
+    peer := if ask.from == "" then "" else "{ask.from}:50000"
+    msg.Request(
+        method: ask.method.to_upper(),
+        target: target,
+        path: u.path,
+        query: u.query,
+        version: "HTTP/1.1",
+        headers: hs,
+        host: u.host,
+        peer: peer,
+        tls: tls,
+        port: port,
+    )
+
+## Reads `scheme://host:port/path?query`; scheme, host and port may be left out.
+fn parse_url(s0 str) Parsed ! str
+    mut s := s0
+    mut p := Parsed()
+    if i := s.find("://")
+        p.scheme = s.slice(0, i).to_lower()
+        s = s.slice(i + 3, s.len())
+        if p.scheme != "http" and p.scheme != "https"
+            return "\"{s0}\": the URL must start with http:// or https://"
+    if not s.starts_with("/")
+        slash := s.find("/") else s.len()
+        hostport := s.slice(0, slash)
+        s = s.slice(slash, s.len())
+        mut host := hostport
+        if c := hostport.rfind(":")
+            if not hostport.ends_with("]")
+                host = hostport.slice(0, c)
+                p.port = hostport.slice(
+                    c + 1,
+                    hostport.len(),
+                ).to_int() else return "\"{s0}\": the port is not a number"
+        host = host.strip_prefix("[") else host
+        host = host.strip_suffix("]") else host
+        p.host = host.to_lower()
+    if s == ""
+        s = "/"
+    if q := s.find("?")
+        p.query = s.slice(q + 1, s.len())
+        s = s.slice(0, q)
+    p.path = s
+    p
+
+## The route written with `label` as its matchers, searching nested routes too.
+fn find_route(rs List[config.Route], label str) config.Route?
+    for r in rs
+        if [m.text() for m in r.matchers].join(", ") == label
+            return r
+        if x := find_route(r.routes, label)
+            return x
+    none

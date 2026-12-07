@@ -59,6 +59,15 @@ fn settings_lines(ss List[Setting], ctx str, depth int, mut out List[str])
             inner := if sp := spec_in(st.name, ctx) then sp.block else ctx
             settings_lines(st.children, inner, depth + 1, mut out)
 
+## One setting's line as it is written in a block of context `ctx` (a letter
+## of `CONTEXTS`), without its block: `limit 100/min per ip`.
+pub fn written(st Setting, ctx str) str
+    setting_text(st, ctx)
+
+## A value as it is written in a file: `10s`, `64kb`, `app:8080`.
+pub fn value_written(v Value) str
+    value_text(v)
+
 ## One setting's line: its name and its values in the first form they fit.
 fn setting_text(st Setting, ctx str) str
     sp := spec_in(st.name, ctx) else return st.name
