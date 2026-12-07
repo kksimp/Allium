@@ -995,6 +995,7 @@ fn serve_conn(conn net.Conn, index int, sh Shared)
     if conn.alpn() == "h2"
         serve_h2(conn, index, sh, b"", conn.peer())
         return
+    ver := sh.version.load()
     live := sh.live.get()
     mut peer := conn.peer()
     mut early := b""
@@ -1019,7 +1020,7 @@ fn serve_conn(conn net.Conn, index int, sh Shared)
         if is_h2
             serve_h2(conn, index, sh, rd.take(), peer)
             return
-    serve_h1_with(conn, index, sh, rd, peer)
+    serve_h1_with(conn, index, sh, rd, peer, ver, live)
 
 ## Whether the sites on `port` read a PROXY protocol header from each
 ## connection.
@@ -1049,36 +1050,102 @@ fn conn_ctx(live Live, index int, sh Shared) Ctx
         files: sh.files,
     )
 
-fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer str)
-    mut live := sh.live.get()
-    mut ver := sh.version.load()
+fn serve_h1_with(
+    conn net.Conn,
+    index int,
+    sh Shared,
+    start http1.Reader,
+    peer str,
+    ver0 int,
+    first Live,
+)
     mut rd := start
-    rd.idle_ms = live.idle_ms
-    rd.read_ms = live.header_ms
+    rd.idle_ms = first.idle_ms
+    rd.read_ms = first.header_ms
     tls_ver := conn.tls_version()
-    client := if tls_ver == "" then "" else conn.client_name()
-    here := conn.local()
+    on := On(
+        peer: peer,
+        tls_ver: tls_ver,
+        client: if tls_ver == "" then "" else conn.client_name(),
+        here: conn.local(),
+    )
+    mut ver := ver0
+    # A head read when a reload had just happened, for the next round.
+    mut next := List[http1.Head]()
+    # `first` and the context are parameters, so neither is copied again;
+    # only a reload takes a new copy of the configuration.
+    if not h1_rounds(
+        conn,
+        index,
+        sh,
+        mut rd,
+        on,
+        first,
+        conn_ctx(first, index, sh),
+        mut ver,
+        mut next,
+    )
+        return
+    while true
+        live := sh.live.get()
+        if not h1_rounds(
+            conn,
+            index,
+            sh,
+            mut rd,
+            on,
+            live,
+            conn_ctx(live, index, sh),
+            mut ver,
+            mut next,
+        )
+            return
+
+## What `serve_h1_with` knows about its connection.
+struct On
+    peer str
+    tls_ver str
+    client str
+    here str
+
+## Answers requests with one configuration, `live`. True when a reload
+## happened: the head already read is in `next`, for a round with the new
+## configuration. False when the connection is closed.
+fn h1_rounds(
+    conn net.Conn,
+    index int,
+    sh Shared,
+    mut rd http1.Reader,
+    on On,
+    live Live,
+    ctx Ctx,
+    mut ver int,
+    mut next List[http1.Head],
+) bool
+    peer := on.peer
     # The body being streamed for the request in hand (`stream_requests`).
     mut uploads := List[ref Uploading]()
-    # Built once per connection and again after a reload, not per request:
-    # it holds the whole plan, and building it copies that.
-    mut ctx := conn_ctx(live, index, sh)
     while not sh.stopping.load()
-        got := rd.next_head(live.limits) else err
-            refuse(conn, err, sh, live, peer, index)
-            break
-        h := got else break
-        if sh.version.load() != ver
-            ver = sh.version.load()
-            live = sh.live.get()
-            ctx = conn_ctx(live, index, sh)
+        mut hs := next
+        next = []
+        if hs.len() == 0
+            got := rd.next_head(live.limits) else err
+                refuse(conn, err, sh, live, peer, index)
+                break
+            h0 := got else break
+            if sh.version.load() != ver
+                ver = sh.version.load()
+                next.push(h0)
+                return true
+            hs.push(h0)
+        h := hs[0]
         mut req := h.req
         req.peer = peer
         req.tls = ctx.port.tls
         req.port = ctx.port.port
-        req.tls_version = tls_ver
-        req.client_name = client
-        req.local = local_addr(here, live.bind, ctx.port.port)
+        req.tls_version = on.tls_ver
+        req.client_name = on.client
+        req.local = local_addr(on.here, live.bind, ctx.port.port)
         req.start_ns = time.mono_ns()
         real_client(mut req, live.plan.global)
         req.country = mw.country_of(live.geo, req.remote_ip())
@@ -1089,19 +1156,19 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
             if streams_requests(t, live)
-                st := start_upload(rd, h.framing, max_body(t)) else err
+                st := start_upload(rd, h.framing, max_body(t, live)) else err
                     refuse(conn, err, sh, live, peer, index)
                     break
                 uploads.push(st)
                 req.upload = upload_of(st, h.framing)
             else
-                req.body = rd.read_body(h.framing, max_body(t)) else err
+                req.body = rd.read_body(h.framing, max_body(t, live)) else err
                     refuse(conn, err, sh, live, peer, index)
                     break
         if live.h2c[index] and uploads.len() == 0
             if settings := h2c_settings(req)
                 serve_upgraded(conn, rd.take(), index, sh, req, settings, peer)
-                return
+                return false
         sh.inflight.add(1)
         mut reply := challenge(sh, req) else answer(ctx, req, t)
         if alt := alt_svc(ctx.port)
@@ -1140,6 +1207,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
         if not keep
             break
     conn.close()
+    false
 
 fn drop_tunnel(t msg.Tunnel)
     t.conn.close()
@@ -1149,7 +1217,7 @@ fn drop_tunnel(t msg.Tunnel)
 ## A timeout setting of the route (or its site), else the global one, else
 ## `fallback` (milliseconds).
 fn timeout_of(t Target, live Live, name str, fallback int) int
-    if st := config.find(t.chosen.settings, name)
+    if st := config.find(live.plan.routes[route_of(t, live)], name)
         return st.duration("duration", fallback)
     ms_of(live.plan.global, name, fallback)
 
@@ -1176,18 +1244,23 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
     ka := m.get(req.path)?
     msg.data(200, "text/plain", ka.to_bytes())
 
+## Where `t`'s settings are in `live.plan.routes`: `t` was chosen in the
+## same plan, but an index from another would only lose the settings.
+fn route_of(t Target, live Live) int
+    if t.chosen.id < live.plan.routes.len() then t.chosen.id else 0
+
 fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, bytes int)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
     site := if t.site >= 0
         and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
     count(sh.metrics, site, reply.status, ms, bytes)
     end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, bytes)
-    if log_to(t.chosen.settings, live.plan.global) == "off"
+    if log_to(live.plan.routes[route_of(t, live)], live.plan.global) == "off"
         # No entry to build: it would copy the request.
         return
     mut r := req
     r.user = reply.user
-    record(sh.logs, t.chosen.settings, live.plan.global, Entry(
+    record(sh.logs, live.plan.routes[route_of(t, live)], live.plan.global, Entry(
         req: r,
         status: reply.status,
         bytes: bytes,
@@ -1300,7 +1373,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         return
     body := s.read_all() else err
         return
-    if body.len() > max_body(t)
+    if body.len() > max_body(t, live)
         h2_send(s, method, msg.error_page(413))
         return
     req.body = body

@@ -30,13 +30,20 @@ fn least_time(g Group, live List[int], stats Map[str, Stat], now int) int
             best = i
     best
 
-## Records that `b` sent its reply head `us` microseconds after the request.
-fn note_time(pool Pool, b Backend, us int)
+## Records that `b` answered: its run of failures ends, and its reply head
+## took `us` microseconds (for `least-time`).
+fn note_answer(pool Pool, b Backend, us int)
     t := if us < 1 then 1 else us
+    # One lock: the success (proxy.note_success) and the time together.
     with pool.stats as mut m
-        mut s := m.get(b.key) else Stat()
-        s.time_us = if s.time_us == 0 then t else (s.time_us * (8 - EWMA_NEW) + t * EWMA_NEW) / 8
-        m[b.key] = s
+        if not m.contains(b.key)
+            m[b.key] = Stat()
+        if m[b.key].fails != 0 or m[b.key].said != ""
+            m[b.key].fails = 0
+            m[b.key].down_until = 0
+            m[b.key].said = ""
+        old := m[b.key].time_us
+        m[b.key].time_us = if old == 0 then t else (old * (8 - EWMA_NEW) + t * EWMA_NEW) / 8
 
 @test fn least_time_prefers_the_faster()
     g := Group(

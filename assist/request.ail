@@ -69,11 +69,11 @@ pub fn explain_request(c config.Config, ask Ask) str ! Fail
             mut out,
         )
     out.push("")
-    if chosen.settings.len() == 0
+    if plan.routes[chosen.id].len() == 0
         line(1, "No settings apply.", mut out)
     else
         line(1, "Settings in force (the route's own, and those it inherits):", mut out)
-        for st in chosen.settings
+        for st in plan.routes[chosen.id]
             ctx := ctx_of(st.name)
             line(2, "- {config.written(st, ctx)}", mut out)
             line(4, say(st, ctx, c), mut out)
@@ -81,7 +81,7 @@ pub fn explain_request(c config.Config, ask Ask) str ! Fail
                 inner := if sp := config.spec_in(st.name, ctx) then sp.block else ctx
                 settings_out(st.children, inner, c, 4, mut out)
     out.push("")
-    if h := chosen.settings.find(|x| route.is_handler(x))
+    if h := plan.routes[chosen.id].find(|x| route.is_handler(x))
         line(1, "Answered by: {config.written(h, ctx_of(h.name))}", mut out)
     else
         line(1, "Answered by: nothing, so the reply is 404 Not Found.", mut out)
