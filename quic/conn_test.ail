@@ -234,3 +234,16 @@ fn test_key() str
         "-----END PRIVATE KEY-----",
         "",
     ].join("\n")
+
+## Unsent stream data comes off the front of its pieces in order, a frame
+## may span pieces, and what is left is counted.
+@test fn unsent_data_comes_off_in_order()
+    mut st := Stream(id: 0, recv: reassembly(1024))
+    st.out = [b"abc", b"defgh", b"i"]
+    st.out_len = 9
+    assert_eq(take_unsent(mut st, 2).to_str(), "ab")
+    assert_eq(take_unsent(mut st, 4).to_str(), "cdef")
+    assert_eq(st.out_len, 3)
+    assert_eq(take_unsent(mut st, 10).to_str(), "ghi")
+    assert_eq(st.out_len, 0)
+    assert_eq(st.out.len(), 0)
