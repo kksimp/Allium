@@ -25,8 +25,11 @@ pub fn parse_cidr(s str) Cidr?
 
 ## The 16 bytes of an IPv4 or IPv6 address (IPv4 mapped as ::ffff:a.b.c.d).
 pub fn parse_ip(s0 str) List[u8]?
-    s := s0.strip_prefix("[") else s0
-    t := s.strip_suffix("]") else s
+    # Brackets come in a pair, around the whole address.
+    mut t := s0
+    if s0.starts_with("[") or s0.ends_with("]")
+        inner := s0.strip_prefix("[") else return none
+        t = inner.strip_suffix("]") else return none
     if not t.contains(":")
         o := t.split(".")
         if o.len() != 4
@@ -155,3 +158,9 @@ pub fn in_any(ranges List[Cidr], ip List[u8]) bool
     assert_eq(parse_ip("1::2::3"), none)
     m := parse_ip("::ffff:1.2.3.4")?
     assert_eq(m, parse_ip("1.2.3.4")?)
+
+@test fn brackets_come_in_pairs()
+    assert(parse_ip("[::1]") != none)
+    assert(parse_ip("[2.7.0.2") == none)
+    assert(parse_ip("2.7.0.2]") == none)
+    assert(parse_ip("::1]") == none)
