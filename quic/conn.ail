@@ -50,6 +50,13 @@ CRYPTO_MAX := 65536
 ## The QUIC error for CRYPTO data past that (RFC 9000 20.1).
 pub CRYPTO_BUFFER_EXCEEDED := 13
 
+## The datagram size a path MTU probe tries (RFC 9000 14.3, RFC 8899):
+## what fits a 1500-byte Ethernet MTU under IPv6 and UDP headers.
+pub PROBE_SIZE := 1452
+
+## Probes of one size sent before Allium keeps the smaller size.
+PROBE_TRIES := 3
+
 ## Datagrams sent per `poll` at most.
 POLL_MAX := 64
 
@@ -185,6 +192,12 @@ pub struct Conn
     probes List[(str, bytes)] = []
     ## The client moved to a new address this many times.
     pub migrations int = 0
+    ## Path MTU discovery (RFC 8899, packetization layer): the largest
+    ## datagram Allium sends on this path, the packet number of the probe
+    ## in flight (-1 for none), and how many probes were lost.
+    pub mtu int = 1200
+    probe_pn int = -1
+    probe_tries int = 0
 
 ## A connection for the client whose first Initial is `h`, from `peer`,
 ## answered with the certificates of TLS listener `l` and offering the
@@ -335,6 +348,36 @@ fn Conn.update_keys(mut self, first_pn int)
     self.phase_tx_pn = self.spaces[APP].next_pn
     self.key_updates += 1
 
+## The datagram size to probe for: `PROBE_SIZE`, or the client's
+## max_udp_payload_size when that is smaller.
+fn Conn.probe_target(self) int
+    theirs := self.peer_params.max_udp_payload
+    if theirs < PROBE_SIZE
+        return theirs
+    PROBE_SIZE
+
+## A PING padded to the probe size (RFC 9000 14.4), when the handshake is
+## done, the path is validated, no probe is in flight, a larger size is
+## worth trying and the congestion window has room; none otherwise.
+fn Conn.mtu_probe(mut self, now int) bytes?
+    target := self.probe_target()
+    if not self.done or not self.validated or self.closing != none
+        return none
+    if self.probe_pn >= 0 or self.probe_tries >= PROBE_TRIES or target <= self.mtu
+        return none
+    if not self.spaces[APP].rec.can_send(target)
+        return none
+    pad := target - self.overhead(APP) - 1
+    pn := self.spaces[APP].next_pn
+    pkt := self.packet(APP, [Frame.Ping, Frame.Padding(pad)], 0, now)
+    last := self.spaces[APP].rec.sent.len() - 1
+    if last >= 0 and self.spaces[APP].rec.sent[last].pn == pn
+        mut s := self.spaces[APP].rec.sent[last]
+        s.probe = true
+        self.spaces[APP].rec.sent[last] = s
+    self.probe_pn = pn
+    pkt
+
 ## Starts a key update once `KEY_UPDATE_PACKETS` went out in this phase,
 ## and only after the client acknowledged one of them (RFC 9001 6.1).
 fn Conn.maybe_update_keys(mut self)
@@ -389,6 +432,10 @@ fn Conn.migrate(mut self, from str, size int, now int)
         self.spaces[APP].rec.recovery_start = -1
     self.peer = from
     self.migrations += 1
+    # A new path: its MTU is found again.
+    self.mtu = MAX_DATAGRAM
+    self.probe_pn = -1
+    self.probe_tries = 0
     self.validated = false
     self.bytes_in = size
     self.bytes_out = 0
@@ -526,6 +573,10 @@ pub fn Conn.close(mut self, code int, reason str)
                 self.done,
                 now,
             )
+            if self.probe_pn >= 0 and sp == APP and r.acked.any(|p| p.pn == self.probe_pn)
+                # The probe arrived: the path carries datagrams that large.
+                self.mtu = self.probe_target()
+                self.probe_pn = -1
             self.requeue(sp, r.lost)
         Frame.Crypto(off, data) =>
             if sp == APP
@@ -725,6 +776,11 @@ pub fn Conn.take_events(mut self) List[Event]
 ## Puts the frames of lost packets back to be sent again.
 fn Conn.requeue(mut self, sp int, lost List[Sent])
     for p in lost
+        if p.probe
+            # The path did not carry a datagram that large.
+            self.probe_pn = -1
+            self.probe_tries += 1
+            continue
         for f in p.frames
             self.spaces[sp].queue.push(f)
 
@@ -772,7 +828,7 @@ pub fn Conn.on_timer(mut self, now int)
             self.spaces[sp].rec.pto_count += 1
             mut again := List[Frame]()
             for p in self.spaces[sp].rec.sent
-                if p.ack_eliciting
+                if p.ack_eliciting and not p.probe
                     again.extend(p.frames)
             if again.len() == 0
                 again.push(Frame.Ping)
@@ -788,6 +844,9 @@ pub fn Conn.poll(mut self, now int) List[bytes]
         self.closed = true
         return out
     self.maybe_update_keys()
+    if probe := self.mtu_probe(now)
+        out.push(probe)
+        self.bytes_out += probe.len()
     while out.len() < POLL_MAX
         d := self.datagram(now)
         if d.len() == 0
@@ -819,7 +878,7 @@ fn Conn.close_datagram(mut self, close Frame, now int) bytes
 ## The next datagram: a packet from each space that has something to send,
 ## coalesced (RFC 9000 12.2). Empty when nothing is due.
 fn Conn.datagram(mut self, now int) bytes
-    mut room := MAX_DATAGRAM
+    mut room := self.mtu
     if not self.validated
         allowed := 3 * self.bytes_in - self.bytes_out
         if allowed < room
@@ -891,7 +950,7 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
                 out.push(a)
                 size += n
                 self.spaces[sp].ack_due = false
-    if not self.spaces[sp].rec.can_send(MAX_DATAGRAM) and self.spaces[sp].rec.pto_count == 0
+    if not self.spaces[sp].rec.can_send(self.mtu) and self.spaces[sp].rec.pto_count == 0
         return out
     mut rest := List[Frame]()
     for f in self.spaces[sp].queue

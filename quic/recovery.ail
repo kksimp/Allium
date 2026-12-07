@@ -21,6 +21,9 @@ pub struct Sent
     pub ack_eliciting bool
     ## What it carried, to send again if it is lost.
     pub frames List[Frame] = []
+    ## A path MTU probe: its loss says the path is too narrow, not
+    ## congested, so it doesn't shrink the window (RFC 8899 3).
+    pub probe bool = false
 
 ## The round-trip estimate (RFC 9002 5).
 pub struct Rtt
@@ -146,13 +149,14 @@ pub fn Recovery.detect_lost(mut self, now int) List[Sent]
             keep.push(p)
     self.sent = keep
     if lost.len() > 0
-        mut newest := 0
+        mut newest := -1
         for p in lost
             if p.ack_eliciting
                 self.in_flight -= p.size
-            if p.at_us > newest
+            if p.at_us > newest and not p.probe
                 newest = p.at_us
-        self.on_congestion(newest, now)
+        if newest >= 0
+            self.on_congestion(newest, now)
     lost
 
 ## When the loss timer next fires, or -1: the earliest time a packet
@@ -236,3 +240,13 @@ fn in_ranges(pn int, ranges List[AckRange]) bool
     assert_eq(rc.cwnd, 13200)
     assert_eq(rc.in_flight, 0)
     assert_eq(rc.pto_time(25000), -1)
+
+@test fn a_lost_probe_keeps_the_window()
+    mut rc := recovery()
+    rc.on_sent(Sent(pn: 0, at_us: 0, size: 1452, ack_eliciting: true, probe: true))
+    for pn in 1..4
+        rc.on_sent(Sent(pn: pn, at_us: pn * 1000, size: 1200, ack_eliciting: true))
+    # 3 acknowledged: the probe (0) is 3 below it, so lost.
+    got := rc.on_ack([AckRange(lo: 3, hi: 3)], 0, 25000, true, 50000)
+    assert_eq([p.pn for p in got.lost], [0])
+    assert_eq(rc.cwnd, 12000 + 1200)
