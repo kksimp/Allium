@@ -5,9 +5,8 @@
 ## round trips) and its shortest round trip (in the last ten seconds),
 ## paces at about that bandwidth, and keeps about two bandwidth-delay
 ## products in flight. Random loss that is not congestion doesn't slow it
-## down; a round trip that loses more than 2% of what it sent does, as in
-## BBR version 2: Startup ends, and the window is held to 70% of what was in
-## flight, then grows back a quarter each round trip without such loss.
+## down. Startup also ends on a round trip that loses more than 2% of what
+## it sent, as in BBR version 2 (a receiver or queue that can't keep up).
 ## Rates are bytes per second, times microseconds, gains thousandths.
 
 ## Startup's gain, 2/ln 2: the rate doubles each round trip.
@@ -48,11 +47,10 @@ pub struct Bbr
     cycle_at int = 0
     ## When ProbeRTT ends (-1: not yet timed).
     probe_rtt_done int = -1
-    ## Bytes lost in this round trip, the delivered count when it began,
-    ## and the window cap after heavy loss (-1: none).
+    ## Bytes lost in this round trip, and the delivered count when it
+    ## began.
     pub round_lost int = 0
     round_delivered int = 0
-    pub loss_cap int = -1
     pub pacing_gain int = 2885
     pub cwnd_gain int = 2885
 
@@ -90,7 +88,7 @@ pub fn Bbr.on_ack(
         self.next_round = delivered
         self.round += 1
         round_start = true
-        self.end_round(delivered, in_flight, mss)
+        self.end_round(delivered, mss)
     if rate > 0
         self.add_sample(rate)
     if round_start and not self.filled and self.bw > 0
@@ -133,24 +131,16 @@ pub fn Bbr.on_ack(
                 self.cwnd_gain = BBR_HIGH_GAIN
 
 ## At the end of a round trip: more than 2% lost (and at least three
-## datagrams) ends Startup and caps the window; otherwise a cap grows a
-## quarter, and goes once it is well above what the model wants.
-fn Bbr.end_round(mut self, delivered int, in_flight int, mss int)
+## datagrams) ends Startup. A window cap after such loss, as BBR version 2
+## keeps, cost a third of the throughput on a narrow link with a short
+## queue, where BBR version 1 does well; it is left out.
+fn Bbr.end_round(mut self, delivered int, mss int)
     got := delivered - self.round_delivered
     lost := self.round_lost
     self.round_lost = 0
     self.round_delivered = delivered
     if lost >= 3 * mss and lost * 50 > got + lost
         self.filled = true
-        bdp := self.bdp(in_flight)
-        mut base := if in_flight < 2 * bdp then in_flight else 2 * bdp
-        base = base * 7 / 10
-        if self.loss_cap < 0 or base < self.loss_cap
-            self.loss_cap = if base > BBR_MIN_PACKETS * mss then base else BBR_MIN_PACKETS * mss
-    elif self.loss_cap > 0
-        self.loss_cap += self.loss_cap / 4
-        if self.loss_cap > 4 * self.bdp(self.loss_cap)
-            self.loss_cap = -1
 
 fn Bbr.enter_probe_bw(mut self, now int)
     self.state = BBR_PROBE_BW
@@ -185,8 +175,6 @@ pub fn Bbr.window(self, cwnd int, acked int, mss int, initial int) int
         # Startup grows the window only while it is under its target, so a
         # queue that stretches the round trips can't grow it without bound.
         w = cwnd + acked
-    if self.loss_cap > 0 and w > self.loss_cap
-        w = self.loss_cap
     if w < floor
         w = floor
     w
@@ -198,21 +186,16 @@ pub fn Bbr.pace(self, srtt int) int
         return -1
     self.bw * self.pacing_gain / 1000 * srtt / 1000000
 
-@test fn bbr_backs_off_on_heavy_loss_only()
+@test fn bbr_startup_ends_on_heavy_loss_only()
     mut b := Bbr()
     b.round_lost = 1200 * 2
-    b.end_round(100000, 50000, 1200)
+    b.end_round(100000, 1200)
     # 2.3% lost, but under three datagrams: random loss, no change.
     assert(not b.filled)
-    assert_eq(b.loss_cap, -1)
     b.round_lost = 1200 * 5
-    b.end_round(200000, 50000, 1200)
-    # 5.7%: Startup ends and the window is held to 70% of the flight.
+    b.end_round(200000, 1200)
+    # 5.7%: Startup ends.
     assert(b.filled)
-    assert_eq(b.loss_cap, 35000)
-    assert_eq(b.window(100000, 1200, 1200, 12000), 35000)
-    b.end_round(300000, 30000, 1200)
-    assert_eq(b.loss_cap, 43750)
 
 @test fn bbr_keeps_the_largest_recent_rate()
     mut b := Bbr()
