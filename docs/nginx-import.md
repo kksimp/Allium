@@ -72,7 +72,21 @@ The five reference configurations of the v1 acceptance suite, and what each
 converts to, are in [tests/nginx/](../tests/nginx/) and
 [testdata/](../testdata/) (`nginx-*.golden`). The same sites written by hand,
 the way you would write them for Allium from the start, are in
-[examples/](../examples/).
+[examples/](../examples/). Configurations in the shape applications ship
+(WordPress, Laravel, a certbot-managed site, an application proxy) are in
+[tests/nginx/apps/](../tests/nginx/apps/), with their conversions in
+`testdata/nginx-app-*.golden`.
+
+## Tried on real configurations
+
+Beyond the reference sites, `allium import` is tried on the configurations
+people actually run: the defaults of Debian, Ubuntu and Alpine and nginx's
+own, what `certbot --nginx` writes, and the nginx configurations that
+Mastodon, Nextcloud, GitLab, Discourse, PeerTube, Magento, WordPress,
+Laravel, Django with gunicorn, Grafana, Jenkins, Vaultwarden, Synapse,
+Immich and the h5bp server configs publish. Every conversion loads with
+`allium check`; what it can't convert is listed, never written as a setting
+that would fail to load.
 
 ## Checked against nginx
 
@@ -85,6 +99,11 @@ fallback, the API proxy and its headers, load balancing and failover,
 WebSockets, PHP through a real PHP-FPM, the TLS and UDP streams, and the rate
 limit's burst) and must give the same answers. A conversion that nginx and
 Allium answer differently is a bug in Allium or in `allium import`.
+
+[tests/nginx/apps/compare.py](../tests/nginx/apps/compare.py) does the same
+for the patterns application configurations use: certbot's host redirects,
+proxy headers a location inherits from its server or replaces, `alias`, and
+the WebSocket map.
 
 ## How the conversion keeps nginx's behaviour
 
@@ -128,6 +147,31 @@ The converted file says what nginx did, even where Allium's defaults differ.
   512 bytes), and an `add_header Cache-Control` beside `expires` becomes
   `header +Cache-Control`, adding to the max-age as nginx does rather than
   replacing it.
+- **Backend settings are inherited as nginx inherits them.** A location
+  gets its server's `proxy_set_header`, `fastcgi_param` and timeout lines
+  unless it sets its own, so each converted route's proxy or FastCGI block
+  holds what nginx would send. As in nginx, a location with any
+  `proxy_set_header` of its own inherits none of the server's.
+- **certbot's redirects.** The `if ($host = example.com) { return 301
+  https://$host$request_uri; }` blocks that `certbot --nginx` writes become a
+  redirecting site for each host, and certbot's
+  `/etc/letsencrypt/options-ssl-nginx.conf` is converted even on a machine
+  that doesn't have the file.
+- **Catch-all servers that refuse unknown hosts.** A default server whose
+  only job is `return 444` or `ssl_reject_handshake on` needs no site:
+  Allium answers hosts that no site names with 404 (421 over TLS). The
+  conversion leaves a comment where the server was.
+- **`alias`.** `location /static/ { alias /srv/app/static/; }` becomes
+  `files /srv/app/static/` with `strip_prefix /static/`, so the file is looked
+  up without the route's prefix.
+- **One error log.** Allium writes one error log, in the global block. Of
+  several `error_log` lines at the main and `http` levels the last is used;
+  with none there, the first server's moves to the global block.
+- **Include files.** Standard include files are recognised by name or full
+  path (`/etc/nginx/mime.types`), and Debian's `snippets/fastcgi-php.conf`
+  becomes `split .php`. A file of one server's settings, as some applications
+  ship for `include` (Magento's `nginx.conf.sample`), converts as one server
+  on port 80.
 - **The listen address.** When every `listen` names the same address
   (`listen 127.0.0.1:8080`), it becomes the global `bind`. Allium listens on
   one address for all its ports, so listen lines naming different addresses
@@ -143,8 +187,11 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `location ~ re`, `location ~* re` | routes `~ re`, `~* re` |
 | `proxy_pass`, `grpc_pass` | `proxy ->` (an upstream name, or the URL) |
 | `proxy_set_header` | `header_up` (Host, Upgrade and Connection are handled for you) |
-| `proxy_hide_header` | `header_down -NAME` |
+| `proxy_hide_header`, `fastcgi_hide_header` | `header_down -NAME`; `header -NAME` |
+| `alias` (in a prefix location) | `files PATH` with `strip_prefix` |
+| `listen ... proxy_protocol` | `proxy_protocol on` in the site |
 | `proxy_connect_timeout`, `proxy_read_timeout` | `connect_timeout`, `read_timeout` in the proxy block |
+| `fastcgi_connect_timeout`, `fastcgi_read_timeout` (and scgi, uwsgi) | `connect_timeout`, `read_timeout` in the fastcgi block |
 | `proxy_buffering off` | `stream on` |
 | `proxy_request_buffering off` | `stream_requests on` |
 | `proxy_next_upstream_tries`, `proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_name` | `retries`, `tls_verify`, `tls_ca`, `tls_server_name` (a name with a variable is dropped) |
@@ -156,11 +203,13 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `scgi_pass`, `uwsgi_pass` and their `_param` lines | `scgi ->`, `uwsgi ->` with `param` |
 | `sub_filter A B` | `replace A B` (every match, in every text type) |
 | `limit_except GET { deny all; }` | `methods GET` |
-| `set_real_ip_from`, `real_ip_header` | `trusted_proxies`, `client_ip_header` in `global` |
+| `set_real_ip_from`, `real_ip_header` (at any level) | `trusted_proxies`, `client_ip_header` in `global` |
 | `return 301 URL`, `return 200 "text"` | `redirect -> URL 301`, `respond 200 text` |
 | `rewrite re to permanent`, `redirect`, `last`, `break` | `redirect ~ re -> to 301`, `302`, or `rewrite ~ re -> to` |
 | `add_header`, `expires` | `header` (`+Cache-Control` beside `expires`), `expires` |
 | `gzip`, `gzip_types`, `gzip_comp_level`, `gzip_min_length`, `gzip_static` | `compress gzip` with `types`, `level`, `min_size`; `precompressed` |
+| `brotli`, `zstd` and their `_comp_level`, `_min_length`, `_static` | `br`, `zstd` in `compress`, sharing gzip's `level` and `min_size` |
+| `etag off` | `etag off` in the files block |
 | `limit_req_zone`, `limit_req`, `limit_req_status` | `limit RATE per ip burst N nodelay status 503` |
 | `allow`, `deny` | `allow`, `deny` |
 | `auth_basic`, `auth_basic_user_file` | `auth basic FILE realm "..."` |
@@ -182,12 +231,31 @@ nginx variables become placeholders: `$host` is `{host}`, `$request_uri`
 ## What is left out
 
 Directives that tune nginx's own machinery are dropped, because Allium does
-the work without being told: `sendfile`, `tcp_nopush`, `worker_connections`,
-`pid`, buffer sizes, hash table sizes, `ssl_session_cache` and the like.
-`--all` lists each one with the reason.
+the work without being told: `sendfile`, `tcp_nopush`, `aio`,
+`worker_connections`, `pid`, buffer sizes, temporary file settings, hash
+table sizes, `resolver`, `ssl_session_cache`, `log_not_found`,
+`charset utf-8` and the like. `--all` lists each one with the reason.
 
 These are reported as not converted, because Allium has no equivalent yet or
-they change behaviour in ways a converter shouldn't guess: `if`, `set`, `map`
-(except the usual WebSocket `$connection_upgrade` map), `geo`, named locations
-(`@name`), `limit_conn`, `limit_except` blocks other than `deny all`, `ssi`, `return 444`, regular-expression
-server names, variables in `proxy_pass`, and TLS versions older than 1.2.
+they change behaviour in ways a converter shouldn't guess: `if` (except
+certbot's host redirects), `set`, `map` (except the WebSocket
+`$http_upgrade` map, under any name), `geo`, named locations (`@name`),
+`limit_conn`, `limit_rate`, `limit_except` blocks other than `deny all`,
+`ssi`, `return 444` outside a catch-all server, regular-expression server
+names, variables in `proxy_pass`, TLS versions older than 1.2, unlimited
+`client_max_body_size 0`, and timeouts that Allium sets per site
+(`send_timeout`, `client_body_timeout`) inside a location.
+
+Some nginx configurations can't load in Allium as written, so these are
+reported too rather than converted:
+
+- **Regular expressions that need PCRE.** Allium's engine runs in linear
+  time, so it has no lookahead (`(?!...)`) or backreferences. Nextcloud's
+  `rewrite ^/(?!index|remote|...)` and Laravel's
+  `location ~ /\.(?!well-known)` are examples; write the rule another way,
+  usually as a route for the exception next to a pattern for the rest.
+- **Template placeholders.** A `server_name` such as `${NGINX_HOST}` or
+  `YOUR_SERVER_FQDN` comes from a template that was never filled in. Fill it
+  in and import again.
+- A location whose every directive is unconverted stays in the output as
+  comments, since a route with no settings is not a valid configuration.

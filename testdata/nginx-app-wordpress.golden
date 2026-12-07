@@ -1,0 +1,25 @@
+# The WordPress recipe from the nginx and WordPress documentation.
+upstream php
+    server unix:/run/php/php8.2-fpm.sock
+    server 127.0.0.1:9000
+
+http://example.com
+    root /var/www/wordpress
+    index index.php
+    try {path}, {path}/, /index.php?{query}
+    files
+    /favicon.ico
+        log off
+        try off
+    /robots.txt
+        allow all
+        log off
+        try off
+    ~ \.php$
+        fastcgi -> php
+        try off
+    ~* \.(js|css|png|jpg|jpeg|gif|ico)$
+        expires 3650d
+        try off
+    ~ /\.ht
+        deny all

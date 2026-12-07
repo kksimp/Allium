@@ -324,6 +324,7 @@ fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Option
             "precompressed" => o.precompressed = c.on("bool", false)
             "etag" => o.etag = c.on("bool", true)
             "hide" => o.hide = c.texts("patterns")
+            "strip_prefix" => o.strip = c.text("path", "")
             "index" => o.index = c.texts("names")
             _ => continue
     o

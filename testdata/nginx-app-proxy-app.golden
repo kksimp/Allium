@@ -1,0 +1,33 @@
+# A Node or Python application behind nginx, in the shape most application
+# guides give: TLS, a catch-all that drops unknown hosts, shared proxy
+# headers in the server, and a WebSocket path.
+global
+    error_log /var/log/nginx/app.error.log
+
+upstream app
+    server 127.0.0.1:3000
+    keepalive 32
+
+# nginx line 15: a catch-all server that refused unknown hosts; Allium answers them with 404 (421 over TLS) without a site
+
+http://app.example.com
+    redirect -> https://{host}{uri} 301
+
+https://app.example.com
+    tls /etc/ssl/app.example.com.pem /etc/ssl/app.example.com.key
+    http2 on
+    max_body 50mb
+    log /var/log/nginx/app.access.log format combined
+    proxy -> app
+        header_up X-Real-IP {remote_ip}
+        header_up X-Forwarded-For {forwarded_for}
+        header_up X-Forwarded-Proto {scheme}
+        read_timeout 120s
+    /socket*
+        proxy -> app
+            read_timeout 1h
+    /static/*
+        expires 30d
+        log off
+        files /srv/app/static/
+            strip_prefix /static/

@@ -4,6 +4,15 @@
 
 use std.test
 
+## Configurations in the shape real applications ship (tests/nginx/apps/),
+## and the lines each is expected to leave unconverted.
+APPS := [
+    ("wordpress", List[int]()),
+    ("certbot", List[int]()),
+    ("laravel", [33]),
+    ("proxy-app", List[int]()),
+]
+
 REFERENCE := [
     "1-static-https",
     "2-spa-api",
@@ -28,6 +37,18 @@ fn reference(name str) str
             unreachable("{name}: the converted config is not valid:\n{err}\n{r.text}")
         assert(c.sites.len() + c.streams.len() > 0)
         test.golden("nginx-{name}", r.text)
+
+## Each application configuration converts to a valid Allium configuration
+## that matches its reviewed output (testdata/nginx-app-*.golden).
+@needs(fs) @test fn imports_application_configs() !
+    dir := env.get("AIL_TEST_DIR") else "."
+    for app in APPS
+        name, lines := app
+        r := import_nginx(path.join(dir, "tests/nginx/apps/{name}.conf"))?
+        assert_eq([u.line for u in r.unmapped], lines)
+        _ := parse_with(r.text, "{name}.allium.conf", {}) else err
+            unreachable("{name}: the converted config is not valid:\n{err}\n{r.text}")
+        test.golden("nginx-app-{name}", r.text)
 
 @test fn reports_what_it_cannot_convert() !
     text := "http \{\n    server \{\n        listen 80;\n        if ($bad) \{ return 403; }\n        location @named \{ proxy_pass http://a:1; }\n    }\n}\n"
@@ -102,3 +123,139 @@ fn reference(name str) str
     r := convert_nginx(text, "nginx.conf", false)?
     assert(r.text.contains("global\n    backlog 4096\n    reuse_port on\n"))
     assert_eq(r.unmapped.len(), 0)
+
+## The converted text, checked to be a valid Allium configuration.
+fn valid(r Imported) str
+    _ := parse_with(r.text, "t.conf", {}) else err
+        unreachable("not valid: {err}\n{r.text}")
+    r.text
+
+## What `certbot --nginx` writes: each `if ($host = NAME)` redirect becomes
+## a site of its own, and the server's `return 404` answers no host.
+@test fn certbot_redirects_become_sites() !
+    text := "server \{\n    if ($host = www.a.test) \{\n        return 301 https://$host$request_uri;\n    }\n    if ($host = a.test) \{\n        return 301 https://$host$request_uri;\n    }\n    listen 80;\n    server_name a.test www.a.test;\n    return 404;\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("http://www.a.test\n    redirect -> https://\{host}\{uri} 301\n"))
+    assert(out.contains("http://a.test\n    redirect -> https://\{host}\{uri} 301\n"))
+    assert(not out.contains("respond 404"))
+    assert_eq(r.unmapped.len(), 0)
+
+## certbot's options-ssl-nginx.conf is converted even where it isn't on disk.
+@needs(fs) @test fn certbot_tls_options_without_the_file() !
+    text := "server \{ listen 443 ssl; server_name a.test; ssl_certificate /etc/letsencrypt/live/a.test/fullchain.pem; ssl_certificate_key /etc/letsencrypt/live/a.test/privkey.pem; include /etc/letsencrypt/options-ssl-nginx.conf; ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem; root /srv; }\n"
+    r := convert_nginx(text, "site.conf", true)?
+    out := valid(r)
+    assert(out.contains("protocols tls1.2, tls1.3"))
+    assert(out.contains("ciphers ECDHE-ECDSA-AES128-GCM-SHA256,"))
+    assert_eq(r.unmapped.len(), 0)
+
+## A catch-all server that only answers 444 needs no site in Allium.
+@test fn a_catch_all_444_server_is_left_out() !
+    text := "server \{ listen 80 default_server; server_name _; return 444; }\nserver \{ listen 80; server_name a.test; root /srv; }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(not out.contains(":80"))
+    assert(out.contains("a catch-all server that refused unknown hosts"))
+    assert_eq(r.unmapped.len(), 0)
+
+## nginx locations inherit the server's proxy_set_header lines (all or
+## none) and fastcgi_param lines; Allium routes' own proxy blocks don't.
+@test fn locations_inherit_backend_settings() !
+    text := "server \{\n    listen 80;\n    proxy_set_header Host $host;\n    proxy_set_header X-Real-IP $remote_addr;\n    proxy_read_timeout 90;\n    location /a/ \{ proxy_pass http://127.0.0.1:1; }\n    location /b/ \{ proxy_pass http://127.0.0.1:2; proxy_set_header X-B 1; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    want_a := "    /a/*\n        proxy -> http://127.0.0.1:1\n            header_up X-Real-IP \{remote_ip}\n            read_timeout 90s\n"
+    assert(out.contains(want_a))
+    # /b/ sets its own proxy_set_header, so it gets none of the server's,
+    # and nginx sends the backend's own name as Host.
+    want_b := "    /b/*\n        proxy -> http://127.0.0.1:2\n            pass_host off\n            read_timeout 90s\n            header_up X-B 1\n"
+    assert(out.contains(want_b))
+
+@test fn fastcgi_settings_reach_the_php_route() !
+    text := "server \{\n    listen 80;\n    root /srv;\n    fastcgi_param APP_ENV prod;\n    fastcgi_read_timeout 300;\n    location ~ \\.php$ \{ fastcgi_pass 127.0.0.1:9000; fastcgi_connect_timeout 5s; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("fastcgi -> 127.0.0.1:9000\n            param APP_ENV prod\n            read_timeout 300s\n            connect_timeout 5s\n"))
+    assert_eq(r.unmapped.len(), 0)
+
+## Debian's snippet splits PATH_INFO, and its 404 for a missing script is
+## Allium's split's; standard include files may be named by full path.
+@test fn debian_php_snippet_becomes_split() !
+    text := "server \{\n    listen 80;\n    root /srv;\n    include /etc/nginx/mime.types;\n    location ~ \\.php$ \{\n        include snippets/fastcgi-php.conf;\n        fastcgi_pass unix:/run/php/php8.2-fpm.sock;\n    }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("fastcgi -> unix:/run/php/php8.2-fpm.sock\n            split .php\n"))
+    assert_eq(r.unmapped.len(), 0)
+
+## Patterns that need PCRE (lookahead, backreferences) are reported, not
+## written into a configuration that would not load.
+@test fn reports_regexes_allium_cannot_run() !
+    text := "server \{\n    listen 80;\n    location ~ ^/(?!index|remote) \{ return 404; }\n    rewrite ^/(?!index) /index.php$request_uri;\n    location / \{ root /srv; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    _ := valid(r)
+    assert_eq([u.line for u in r.unmapped].sorted(), [3, 4])
+
+## Timeouts Allium sets per site are reported in a location; a location with
+## nothing convertible stays as comments, so the output still loads.
+@test fn route_only_problems_keep_the_output_valid() !
+    text := "server \{\n    listen 80;\n    root /srv;\n    location /up/ \{ send_timeout 10m; }\n    location /x/ \{ if ($http_user_agent ~ bot) \{ return 403; } }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert_eq([u.line for u in r.unmapped], [4, 5])
+    assert(out.contains("# nginx line 5: location /x/ \{ ... }, with nothing Allium could convert:"))
+
+## Allium writes one error log: a server's moves to the global block, and of
+## several at the main and http levels the last is used.
+@test fn one_error_log() !
+    site := "server \{ listen 80; root /srv; error_log /var/log/site.err warn; }\n"
+    r := convert_nginx(site, "site.conf", false)?
+    assert(valid(r).contains("global\n    error_log /var/log/site.err level warn\n"))
+    main := "error_log stderr;\nhttp \{ error_log /var/log/http.err; server \{ listen 80; root /srv; } }\n"
+    r2 := convert_nginx(main, "nginx.conf", false)?
+    out := valid(r2)
+    assert(out.contains("error_log /var/log/http.err\n"))
+    assert(not out.contains("error_log stderr"))
+
+## Template placeholders in server_name are reported rather than written
+## as host names.
+@test fn reports_template_host_names() !
+    text := "server \{ listen 80; server_name $\{NGINX_HOST} YOUR_SERVER_FQDN; root /srv; }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    _ := valid(r)
+    assert_eq(r.unmapped.len(), 2)
+
+## A file of one server's settings, as apps ship for `include`, is read as
+## a server.
+@test fn converts_an_include_file_of_server_settings() !
+    text := "root /srv/app/pub;\nlocation /static/ \{ expires 30d; }\n"
+    r := convert_nginx(text, "app.sample", false)?
+    out := valid(r)
+    assert(out.contains(":80\n    root /srv/app/pub\n"))
+    assert(out.contains("    /static/*\n        expires 30d\n"))
+
+@test fn proxies_to_a_unix_socket_url() !
+    text := "server \{ listen 80; location / \{ proxy_pass http://unix:/run/app.sock; proxy_set_header Host $host; } location /api/ \{ proxy_pass http://unix:/run/api.sock:/v1/; proxy_set_header Host $host; } }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("proxy -> unix:/run/app.sock\n"))
+    assert(out.contains("proxy -> unix:/run/api.sock\n            strip_prefix /api/\n            add_prefix /v1\n"))
+
+## `listen ... proxy_protocol`, a server's own real_ip lines, and the
+## WebSocket map under another name.
+@test fn maps_proxy_protocol_real_ip_and_upgrade_maps() !
+    text := "map $http_upgrade $connection_upgrade_app \{ default upgrade; '' close; }\nserver \{\n    listen 80 proxy_protocol;\n    set_real_ip_from 10.0.0.0/8;\n    real_ip_header proxy_protocol;\n    location / \{\n        proxy_pass http://127.0.0.1:3000;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade_app;\n    }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("trusted_proxies 10.0.0.0/8"))
+    assert(out.contains(":80\n    proxy_protocol on\n"))
+    assert_eq(r.unmapped.len(), 0)
+
+## `alias` in a prefix location: the files are under the alias, with the
+## prefix removed.
+@test fn alias_becomes_files_with_strip_prefix() !
+    text := "server \{ listen 80; root /srv; location /static/ \{ alias /opt/app/static/; expires 30d; } location ~ ^/x/(.*)$ \{ alias /opt/x/$1; } }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("    /static/*\n        expires 30d\n        files /opt/app/static/\n            strip_prefix /static/\n"))
+    assert_eq([u.line for u in r.unmapped], [1])
