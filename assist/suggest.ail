@@ -1,0 +1,436 @@
+## `allium suggest`: settings for a goal described in words, and fixes for a
+## configuration. Goals are matched against the recipes in `recipes.ail` by
+## their words; fixes come from fixed rules over the checked model. Nothing is
+## guessed by a model and nothing leaves the machine.
+use config
+use route
+
+## One suggestion about a configuration.
+pub struct Finding
+    pub at config.Pos
+    ## `fix` for a likely mistake, `consider` for an improvement.
+    pub kind str
+    pub text str
+    ## The line to add or change, if one fits.
+    pub add str = ""
+
+## A setting found anywhere in a configuration, with the letter of the block
+## it is in (see config.CONTEXTS) and the site it belongs to (-1 for none).
+struct Found
+    s config.Setting
+    ctx str
+    site int = -1
+
+## Words that say nothing about the goal.
+STOP := {
+    "a",
+    "an",
+    "the",
+    "my",
+    "our",
+    "your",
+    "i",
+    "we",
+    "to",
+    "for",
+    "of",
+    "on",
+    "in",
+    "at",
+    "and",
+    "or",
+    "with",
+    "from",
+    "by",
+    "it",
+    "is",
+    "be",
+    "can",
+    "how",
+    "do",
+    "does",
+    "want",
+    "need",
+    "should",
+    "make",
+    "set",
+    "up",
+    "use",
+    "using",
+    "allium",
+    "please",
+    "some",
+    "all",
+    "every",
+    "this",
+    "that",
+    "add",
+    "enable",
+    "turn",
+    "get",
+    "let",
+    "me",
+    "only",
+    "so",
+    "into",
+    "like",
+    "would",
+    "what",
+}
+
+## The goal's words: lower case, without punctuation or words that say
+## nothing; a size such as `10mb` becomes the word `size`.
+pub fn goal_words(goal str) List[str]
+    mut out := List[str]()
+    for w0 in goal.to_lower().split(" ")
+        mut w := ""
+        for ch in w0.chars()
+            if ch.is_alnum() or ch == '-' or ch == '.' or ch == '/'
+                w = "{w}{ch}"
+        w = w.strip_suffix(".") else w
+        if is_size(w)
+            w = "size"
+        if w == "" or STOP.contains(w) or out.contains(w)
+            continue
+        out.push(w)
+    out
+
+## Whether `w` is written like a size, such as `10mb`: the goal is then
+## about a size.
+fn is_size(w str) bool
+    for unit in ["kb", "mb", "gb", "tb"]
+        if n := w.strip_suffix(unit)
+            return n != "" and n.chars().all(|c| c.is_digit())
+    false
+
+## How well recipe `r` fits the goal's words: 3 for each word it is asked
+## by, 1 for each word only in its title, 5 more when a word is its name.
+pub fn score(r Recipe, words List[str]) int
+    title := goal_words(r.title)
+    mut n := 0
+    for w in words
+        if w == r.name
+            n += 5
+        single := if w.len() > 3 and w.ends_with("s") and not w.ends_with("ss") then w.slice(
+            0,
+            w.len() - 1,
+        ) else w
+        if r.words.contains(w) or r.words.contains(single)
+            n += 3
+        elif title.contains(w) or title.contains(single)
+            n += 1
+    n
+
+## The recipes that fit the goal, best first: at most `max`, each scoring at
+## least 3 and more than half the best score.
+pub fn matches(goal str, max int) List[Recipe]
+    words := goal_words(goal)
+    mut scored := List[(int, int)]()
+    for i in 0..RECIPES.len()
+        n := score(RECIPES[i], words)
+        if n >= 3
+            scored.push((n, i))
+    if scored.len() == 0
+        return List[Recipe]()
+    scored = scored.sorted(by: |x| (-x.0, x.1))
+    best := scored[0].0
+    mut out := List[Recipe]()
+    for x in scored
+        if out.len() >= max or x.0 * 2 <= best
+            break
+        out.push(RECIPES[x.1])
+    out
+
+## The suggestions for a goal: each recipe that fits, with where its lines
+## go in `c` when a configuration is given.
+pub fn suggest_goal(goal str, c config.Config?) str
+    found := matches(goal, 3)
+    mut out := List[str]()
+    if found.len() == 0
+        return ""
+    for i in 0..found.len()
+        r := found[i]
+        if i > 0
+            out.push("")
+        out.push("{i + 1}. {r.title} ({r.name})")
+        line(1, r.why, mut out)
+        out.push("")
+        line(1, "{place_phrase(r, c)}:", mut out)
+        out.push("")
+        for l in r.lines
+            out.push(if l == "" then "" else "      {l}")
+        if cfg := c
+            if have := already(cfg, r)
+                out.push("")
+                line(1, have, mut out)
+    "{out.join("\n")}\n"
+
+## Where a recipe's lines go, naming the place in `c` when there is one.
+fn place_phrase(r Recipe, c config.Config?) str
+    cfg := c else
+        return match r.place
+            "site" => "Add to the site (or route) it is for"
+            "global" => "Add to the global block"
+            _ => "Add to the configuration file"
+    match r.place
+        "site" =>
+            if cfg.sites.len() == 1
+                s := cfg.sites[0]
+                return "Add to site {s.addresses[0].text} ({where(s.at)}), or to one of its routes"
+            if cfg.sites.len() > 1
+                return "Add to the site (or route) it is for, such as {cfg.sites[0].addresses[0].text} ({where(cfg.sites[0].at)})"
+            "Add to a site"
+        "global" =>
+            if g := cfg.global.first()
+                return "Add to the global block ({where(g.at)}), which starts before it"
+            "Add a global block at the top of {name_of(cfg)}"
+        _ => "Add to {name_of(cfg)}, changing the names to yours"
+
+fn name_of(c config.Config) str
+    if c.path == ""
+        return "the configuration"
+    c.path
+
+## A note when `c` already has the recipe's first setting.
+fn already(c config.Config, r Recipe) str?
+    first := r.lines.find(|l| l != "" and not l.starts_with(" ") and not l.starts_with("/") and not l.starts_with("~")) else return none
+    name := first.split(" ")[0]
+    if name == "upstream"
+        or name == "chain"
+        or name == "stream"
+        or name == "global"
+        or name.contains(".")
+        return none
+    for f in all_settings(c)
+        if f.s.name == name
+            return "Your configuration already has {name} at {where(f.s.at)}."
+    none
+
+## Every setting in `c`, with the block it is in.
+fn all_settings(c config.Config) List[Found]
+    mut out := List[Found]()
+    add_all(c.global, "G", -1, mut out)
+    for i in 0..c.sites.len()
+        add_all(c.sites[i].settings, "S", i, mut out)
+        add_routes(c.sites[i].routes, i, mut out)
+    for u in c.upstreams
+        add_all(u.settings, "U", -1, mut out)
+    for ch in c.chains
+        add_all(ch.settings, "C", -1, mut out)
+    for st in c.streams
+        add_all(st.settings, "T", -1, mut out)
+    out
+
+fn add_routes(rs List[config.Route], site int, mut out List[Found])
+    for r in rs
+        add_all(r.settings, "R", site, mut out)
+        add_routes(r.routes, site, mut out)
+
+fn add_all(ss List[config.Setting], ctx str, site int, mut out List[Found])
+    for s in ss
+        out.push(Found(s: s, ctx: ctx, site: site))
+        if s.children.len() > 0
+            inner := if sp := config.spec_in(s.name, ctx) then sp.block else ctx
+            add_all(s.children, inner, site, mut out)
+
+## The suggestions for a valid configuration, in file order: likely mistakes
+## (`fix`) and improvements (`consider`).
+pub fn review(c config.Config) List[Finding]
+    mut out := List[Finding]()
+    all := all_settings(c)
+    for f in all
+        check_setting(f, c, mut out)
+    for i in 0..c.sites.len()
+        check_site(c.sites[i], i, all, mut out)
+    used := used_names(c)
+    for u in c.upstreams
+        if u.name != "" and not used.contains("upstream {u.name}")
+            out.push(Finding(
+                at: u.at,
+                kind: "consider",
+                text: "upstream {u.name} is never used; send requests to it with `proxy -> {u.name}`, or remove it",
+            ))
+        if u.servers.len() > 1 and config.find(u.settings, "health") == none
+            out.push(Finding(
+                at: u.at,
+                kind: "consider",
+                text: "upstream {u.name} has {u.servers.len()} backends and no health check, so a backend that is down still gets requests until they fail",
+                add: "health /healthz every 10s",
+            ))
+    for ch in c.chains
+        if not used.contains("chain {ch.name}")
+            out.push(Finding(
+                at: ch.at,
+                kind: "consider",
+                text: "chain {ch.name} is never used; apply it with `use {ch.name}`, or remove it",
+            ))
+    if c.sites.any(|s| s.addresses.any(|a| a.https and a.host != ""))
+        and c.setting("email") == none
+        and not all.any(|f| f.s.name == "email")
+        if s := c.sites.find(|s| s.addresses.any(|a| a.https and a.host != ""))
+            if auto_cert(s)
+                out.push(Finding(
+                    at: s.at,
+                    kind: "consider",
+                    text: "no email is set for the ACME account, so nobody is told when a certificate can't be renewed; add it to the global block",
+                    add: "email admin@example.com",
+                ))
+    out.sorted(by: |f| (f.at.file, f.at.line, f.at.col))
+
+fn auto_cert(s config.Site) bool
+    t := s.setting("tls") else return true
+    not t.has("cert") and t.text("mode", "on") == "on"
+
+fn check_setting(f Found, c config.Config, mut out List[Finding])
+    s := f.s
+    match s.name
+        "tls_verify" =>
+            if not s.on("bool", true)
+                out.push(Finding(
+                    at: s.at,
+                    kind: "fix",
+                    text: "backend certificates are not verified, so anyone between Allium and the backend can pose as it; trust the backend's CA instead",
+                    add: "tls_ca /etc/allium/backend-ca.pem",
+                ))
+        "cors" =>
+            if s.texts("origins").contains("*") and s.children.any(
+                |x| x.name == "credentials" and x.on("bool", false),
+            )
+                out.push(Finding(
+                    at: s.at,
+                    kind: "fix",
+                    text: "browsers refuse credentials for any origin (*); name the origins that may call this site",
+                    add: "cors https://app.example.com",
+                ))
+        "browse" =>
+            if s.on("bool", false)
+                out.push(Finding(
+                    at: s.at,
+                    kind: "consider",
+                    text: "directory listings show every file a directory holds; hide what must stay private",
+                    add: "hide .* *.bak *.sql",
+                ))
+        "mcp" =>
+            if not s.children.any(|x| x.name == "allow_tools")
+                out.push(Finding(
+                    at: s.at,
+                    kind: "consider",
+                    text: "every tool of the MCP server may be called; list the ones agents need",
+                    add: "allow_tools search, fetch",
+                ))
+        "proxy" =>
+            if f.ctx != "T" and dest_count(s) > 1 and not s.children.any(|x| x.name == "health")
+                out.push(Finding(
+                    at: s.at,
+                    kind: "consider",
+                    text: "{dest_count(s)} backends and no health check, so a backend that is down still gets requests until they fail",
+                    add: "health /healthz every 10s",
+                ))
+        "tokens" | "limit" =>
+            if s.text("by", "") == "key" and f.site >= 0 and not has_keys(
+                c.sites[f.site],
+                all_settings(c),
+                f.site,
+            )
+                out.push(Finding(
+                    at: s.at,
+                    kind: "fix",
+                    text: "{s.name} counts by API key, but keys are not checked here, so a client can send a new made-up key for a fresh budget; require known keys",
+                    add: "auth keys /etc/allium/api-keys",
+                ))
+        _ => return
+
+fn has_keys(s config.Site, all List[Found], site int) bool
+    all.any(|f| f.site == site and f.s.name == "auth" and f.s.text("kind", "") == "keys")
+
+fn check_site(s config.Site, i int, all List[Found], mut out List[Finding])
+    mine := all.filter(|f| f.site == i)
+    plain := not s.addresses.any(|a| a.https)
+    if plain
+        if a := mine.find(|f| f.s.name == "auth" and (f.s.text("kind", "") == "basic" or f.s.text("kind", "") == "keys"))
+            local := s.addresses.all(|x| x.host == "localhost" or x.host == "127.0.0.1" or x.host == "::1")
+            if not local
+                out.push(Finding(
+                    at: a.s.at,
+                    kind: "fix",
+                    text: "passwords and keys cross the network in clear text: this site has no HTTPS; name it by its domain to get a certificate",
+                ))
+    else
+        if s.setting("hsts") == none and s.addresses.any(|a| a.host != "")
+            out.push(Finding(
+                at: s.at,
+                kind: "consider",
+                text: "browsers are not told to keep to HTTPS (no hsts); after the first visit, hsts stops a downgrade to plain HTTP",
+                add: "hsts 365d",
+            ))
+    if c := mine.find(|f| f.s.name == "cache" and f.s.on("bool", true))
+        if mine.any(|f| f.s.name == "auth")
+            key := c.s.children.find(|x| x.name == "key")
+            personal := if k := key then k.texts("parts").any(|p| p.contains("user") or p.contains("auth")) else false
+            if not personal
+                out.push(Finding(
+                    at: c.s.at,
+                    kind: "consider",
+                    text: "this site signs users in and caches responses by URL alone, so one user's page could be served to another; add the user to the cache key or cache only public routes",
+                    add: "key \{method}\{host}\{uri}\{remote_user}",
+                ))
+    if not s.settings.any(|x| route.is_handler(x)) and s.routes.len() == 0
+        out.push(Finding(
+            at: s.at,
+            kind: "fix",
+            text: "nothing answers requests here (no proxy, files, respond or redirect), so every request gets 404",
+            add: "files /var/www/example",
+        ))
+
+## How many backends a proxy line names directly (an upstream counts as one).
+@allow("expr.match.3") fn dest_count(s config.Setting) int
+    x := s.get("to") else return 0
+    match x
+        config.Value.Many(items) => items.len()
+        _ => 1
+
+## `upstream NAME` and `chain NAME` for every upstream and chain referred to.
+fn used_names(c config.Config) Set[str]
+    mut out := Set[str]()
+    for f in all_settings(c)
+        if f.s.name == "use"
+            for n in f.s.texts("chains")
+                out.add("chain {n}")
+        if x := f.s.get("to")
+            mark_upstreams(x, mut out)
+    out
+
+@allow("expr.match.3") fn mark_upstreams(x config.Value, mut out Set[str])
+    match x
+        config.Value.Dest(t) =>
+            if t.upstream != ""
+                out.add("upstream {t.upstream}")
+        config.Value.Many(items) =>
+            for i in items
+                mark_upstreams(i, mut out)
+        _ => return
+
+## The findings as `FILE:LINE:COL: fix: ...` lines, each with the line to
+## add under it.
+pub fn findings_text(fs_ List[Finding]) str
+    mut out := List[str]()
+    for f in fs_
+        at := if f.at.file == "" then "line {f.at.line}" else "{f.at.file}:{f.at.line}:{f.at.col}"
+        out.push("{at}: {f.kind}: {f.text}")
+        if f.add != ""
+            out.push("    add: {f.add}")
+    if out.len() == 0
+        return ""
+    "{out.join("\n")}\n"
+
+## The list of goals, for `allium suggest` with nothing to go on.
+pub fn goals_text() str
+    mut out := ["Goals allium suggest knows (ask in your own words, or give a name):", ""]
+    for r in RECIPES
+        out.push("  {pad(r.name, 22)}{r.title}")
+    "{out.join("\n")}\n"
+
+fn pad(s str, n int) str
+    if s.len() >= n
+        return "{s} "
+    "{s}{" ".repeat(n - s.len())}"

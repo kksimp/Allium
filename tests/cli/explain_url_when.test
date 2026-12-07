@@ -1,0 +1,24 @@
+# A `when` route wins over a prefix when its conditions hold.
+args: explain tests/cli/data/explain.conf -u example.com/api -H X-Beta:1
+exit: 0
+---
+GET /api for host example.com
+  Site: example.com, www.example.com (tests/cli/data/explain.conf:13), port 443
+  over HTTPS.
+  Route: when header X-Beta = 1 (tests/cli/data/explain.conf:26).
+    It takes requests where the header X-Beta is 1.
+    Routes are tried in a fixed order: `when` routes first, then exact paths,
+    then the longest prefix, then patterns. The order in the file never matters.
+
+  Settings in force (the route's own, and those it inherits):
+    - header X-Frame-Options DENY
+        Sets the header X-Frame-Options to "DENY" on the response.
+    - root /srv/site
+        Static files and scripts are looked up under /srv/site.
+    - limit 100/min per ip burst 20
+        At most 100 requests a minute from each client address, with bursts of
+        up to 20 more; requests above that get 429 Too Many Requests.
+    - proxy -> http://127.0.0.1:9000
+        Requests are sent to 127.0.0.1:9000 over plain HTTP.
+
+  Answered by: proxy -> http://127.0.0.1:9000

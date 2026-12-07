@@ -1,11 +1,14 @@
 ## HTTP/2 to backends (spec 3.3): `h2c://` and `grpc://` targets get the
-## request over cleartext HTTP/2 with prior knowledge (RFC 9113 3.3), one
-## request per connection, and the reply comes back as it arrives, with
-## its trailers (which gRPC needs) passed on to HTTP/2 clients.
+## request over cleartext HTTP/2 with prior knowledge (RFC 9113 3.3), and
+## the reply comes back as it arrives, with its trailers (which gRPC needs)
+## passed on to HTTP/2 clients.
 ##
-## This is a small client: the connection carries stream 1 only, honours
-## the backend's flow-control windows and frame size, opens its own
-## receive window as data is passed on, and answers SETTINGS and PING.
+## This is a small client: a connection carries one stream at a time,
+## honours the backend's flow-control windows and frame size, opens its own
+## receive window as data is passed on, and answers SETTINGS and PING. A
+## connection whose stream ended cleanly goes back to the pool (up to
+## `keepalive` per backend) and carries the next request on the next
+## stream, so the HPACK table and the windows carry over.
 use config
 use http1
 use msg
@@ -29,9 +32,19 @@ H2_HEADERS_MAX := 262144
 
 H2_PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
-## One backend connection and its one stream.
-struct H2Up
+## Stream ids stop at 2^31 - 1 (RFC 9113 5.1.1); a connection near the end
+## is closed instead of pooled.
+H2_LAST_SID := 2147483000
+
+## One backend connection and its current stream.
+pub struct H2Up
     conn net.Conn
+    ## The current stream's id: 1, 3, 5 and on as the connection is reused.
+    sid int = 1
+    ## The backend sent GOAWAY, so no new stream may start.
+    gone bool = false
+    ## The connection came from the pool.
+    pooled bool = false
     buf bytes = b""
     hp http2.Hpack
     conn_win int = 65535
@@ -129,40 +142,49 @@ fn H2Up.pump(mut self) ! Fail
         inc := p.u32_be(0) & 2147483647
         if sid == 0
             self.conn_win += inc
-        elif sid == 1
+        elif sid == self.sid
             self.stream_win += inc
     elif ty == FRAME_PING
         if (flags & 1) == 0
             self.put(frame_of(FRAME_PING, 1, 0, p))?
     elif ty == FRAME_GOAWAY
-        if p.len() >= 4 and (p.u32_be(0) & 2147483647) < 1 and not self.ended
+        self.gone = true
+        if p.len() >= 4 and (p.u32_be(0) & 2147483647) < self.sid and not self.ended
             return Fail(msg: "the backend refused the request (GOAWAY)")
-    elif ty == FRAME_RST and sid == 1
+    elif ty == FRAME_RST and sid == self.sid
         self.rst = if p.len() >= 4 then p.u32_be(0) else 0
         self.ended = true
-    elif ty == FRAME_HEADERS and sid == 1
+    elif ty == FRAME_HEADERS and sid == self.sid
         self.blk = h2_body(ty, flags, p)?
         self.blk_end = (flags & 1) != 0
         if (flags & 4) != 0
             self.block_done()?
         else
             self.in_blk = true
-    elif ty == FRAME_CONTINUATION and sid == 1 and self.in_blk
+    elif ty == FRAME_CONTINUATION and sid == self.sid and self.in_blk
         self.blk = self.blk.concat(p)
         if self.blk.len() > H2_HEADERS_MAX
             return Fail(msg: "the backend's header block is over {H2_HEADERS_MAX} bytes")
         if (flags & 4) != 0
             self.block_done()?
-    elif ty == FRAME_DATA and sid == 1
+    elif ty == FRAME_DATA and sid == self.sid
         body := h2_body(ty, flags, p)?
         if body.len() > 0
             self.data.push(body)
         if p.len() > 0
-            # The data is passed on as it comes, so the windows open again.
+            # The data is passed on as it comes, so the windows open again;
+            # the stream's own only while more is to come.
             n := u32_bytes(p.len())
-            self.put(frame_of(FRAME_WINDOW, 0, 0, n).concat(frame_of(FRAME_WINDOW, 0, 1, n)))?
+            mut w := frame_of(FRAME_WINDOW, 0, 0, n)
+            if (flags & 1) == 0
+                w = w.concat(frame_of(FRAME_WINDOW, 0, self.sid, n))
+            self.put(w)?
         if (flags & 1) != 0
             self.ended = true
+    elif ty == FRAME_DATA and p.len() > 0
+        # Data for a stream this connection has finished with (one reset
+        # or abandoned) still counts against the connection's window.
+        self.put(frame_of(FRAME_WINDOW, 0, 0, u32_bytes(p.len())))?
 
 fn H2Up.block_done(mut self) ! Fail
     fields := self.hp.decode(self.blk) else err
@@ -186,6 +208,30 @@ fn h2_open(conn net.Conn) H2Up ! str
     up.put(H2_PREFACE.concat(frame_of(FRAME_SETTINGS, 0, 0, b"")))?
     up
 
+## Whether the connection can carry another stream: the last one ended
+## cleanly, with its whole reply read, and the backend has not said GOAWAY.
+fn H2Up.reusable(self) bool
+    self.ended
+        and self.rst <= 0
+        and self.data.len() == 0
+        and not self.in_blk
+        and not self.gone
+        and self.sid + 2 < H2_LAST_SID
+
+## Moves the connection on to its next stream.
+fn H2Up.next_stream(mut self)
+    self.sid += 2
+    self.stream_win = self.init_win
+    self.head = []
+    self.trailers = []
+    self.blocks = 0
+    self.blk = b""
+    self.blk_end = false
+    self.in_blk = false
+    self.data = []
+    self.ended = false
+    self.rst = -1
+
 ## Sends the request: its header block (split into CONTINUATION frames as
 ## needed) and its body within the backend's windows.
 fn H2Up.send(mut self, fields List[http2.Field], body bytes) ! Fail
@@ -197,7 +243,7 @@ fn H2Up.send(mut self, fields List[http2.Field], body bytes) ! Fail
         last := at + n == block.len()
         flags := (if last then 4 else 0) | (if first and body.len() == 0 then 1 else 0)
         ty := if first then FRAME_HEADERS else FRAME_CONTINUATION
-        self.put(frame_of(ty, flags, 1, block[at..at + n]))?
+        self.put(frame_of(ty, flags, self.sid, block[at..at + n]))?
         at += n
         first = false
     mut sent := 0
@@ -208,7 +254,7 @@ fn H2Up.send(mut self, fields List[http2.Field], body bytes) ! Fail
                 return Fail(msg: "the backend ended the stream before the request was sent")
         n := (body.len() - sent).min(self.conn_win).min(self.stream_win).min(self.max_frame)
         fin := sent + n == body.len()
-        self.put(frame_of(FRAME_DATA, if fin then 1 else 0, 1, body[sent..sent + n]))?
+        self.put(frame_of(FRAME_DATA, if fin then 1 else 0, self.sid, body[sent..sent + n]))?
         self.conn_win -= n
         self.stream_win -= n
         sent += n
@@ -281,22 +327,26 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
     mut sent := whole_body(req)?
     if w := web
         sent = to_grpc(sent, w)?
-    conn := dial_backend(b, g.opts)?
-    begin(pool, b)
+    fields := h2_fields(sent, g, b, v)
     gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
-    conn.set_timeout(gap_ms)
-    mut up := h2_open(conn) else err
+    begin(pool, b)
+    mut up := h2_connect(pool, b, g.opts, gap_ms) else err
         end(pool, b)
-        conn.close()
-        return failed(502, "{b.key}: {err}", true)
-    up.send(h2_fields(sent, g, b, v), sent.body) else err
-        end(pool, b)
-        conn.close()
-        return failed(502, "{b.key}: {err}", true)
-    status := up.read_head() else err
-        end(pool, b)
-        conn.close()
-        return failed(502, "{b.key}: {err}", false)
+        return err
+    mut status := h2_exchange(mut up, fields, sent.body) else err
+        up.conn.close()
+        # A pooled connection the backend has closed before it saw the
+        # request (no reply for this stream at all) is replaced once.
+        if not up.pooled or up.blocks > 0 or up.data.len() > 0
+            end(pool, b)
+            return failed(502, "{b.key}: {err}", false)
+        up = h2_fresh(b, g.opts, gap_ms) else err2
+            end(pool, b)
+            return err2
+        h2_exchange(mut up, fields, sent.body) else err3
+            up.conn.close()
+            end(pool, b)
+            return failed(502, "{b.key}: {err3}", false)
     mut r := msg.Reply(status: status, handler: "proxy", upstream: b.target.text(), length: -1)
     for f in up.head
         if f.name.starts_with(":") or f.name == "content-length" or HOP.contains(f.name)
@@ -307,12 +357,75 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
     cell := Mutex(List[msg.Header]())
     st := ref H2Body(up: up, trailers: cell)
     r.trailers = msg.Trailers(cell: cell)
-    r.body = msg.Body.Stream(msg.Source(next: || h2_piece(st), done: |ok| h2_done(pool, b, st)))
+    r.body = msg.Body.Stream(msg.Source(next: || h2_piece(st), done: |ok| h2_done(pool, b, st, ok)))
     if req.method == "HEAD" or status == 204 or status == 304
         r.length = 0
     if w := web
         return to_grpc_web(r, w)
     r
+
+## Sends the request on the connection's current stream and reads the
+## reply head; its status.
+fn h2_exchange(mut up H2Up, fields List[http2.Field], body bytes) int ! str
+    up.send(fields, body) else err
+        return err.msg
+    up.read_head()
+
+## A connection to `b` for the next request: an idle one from the pool,
+## moved on to its next stream, or a new one.
+fn h2_connect(pool Pool, b Backend, opts List[config.Setting], gap_ms int) H2Up ! Failed
+    mut got := List[H2Up]()
+    k := pool_key(b)
+    with h2_shard(pool, k) as mut idle
+        if list := idle.get(k)
+            if list.len() > 0
+                mut l := list
+                c := l.pop() else unreachable("checked")
+                idle[k] = l
+                got.push(c)
+    if got.len() > 0
+        mut up := got[0]
+        up.next_stream()
+        up.pooled = true
+        up.conn.set_timeout(gap_ms)
+        return up
+    h2_fresh(b, opts, gap_ms)
+
+## A new connection to `b`, with the preface sent.
+fn h2_fresh(b Backend, opts List[config.Setting], gap_ms int) H2Up ! Failed
+    conn := dial_backend(b, opts)?
+    conn.set_timeout(gap_ms)
+    up := h2_open(conn) else err
+        conn.close()
+        return failed(502, "{b.key}: {err}", true)
+    up
+
+## The shard that holds the idle HTTP/2 connections of backend `key`.
+fn h2_shard(pool Pool, key str) Mutex[Map[str, List[H2Up]]]
+    pool.h2idle[hash.hash64(key).abs() % pool.h2idle.len()]
+
+## An empty set of idle HTTP/2 connection shards.
+pub fn new_h2idle() List[Mutex[Map[str, List[H2Up]]]]
+    [Mutex(Map[str, List[H2Up]]()) for _ in 0..IDLE_SHARDS]
+
+## Puts a connection whose stream has finished back in the pool, or
+## closes it.
+fn h2_finish(pool Pool, b Backend, up H2Up, ok bool)
+    if not ok or not up.reusable()
+        up.conn.close()
+        return
+    mut kept := false
+    k := pool_key(b)
+    with h2_shard(pool, k) as mut idle
+        mut l := idle.get(k) else List[H2Up]()
+        if l.len() < b.keep
+            mut c := up
+            c.pooled = false
+            l.push(c)
+            idle[k] = l
+            kept = true
+    if not kept
+        up.conn.close()
 
 fn h2_piece(st ref H2Body) bytes ! str
     p := st.up.next_data()?
@@ -324,8 +437,8 @@ fn h2_piece(st ref H2Body) bytes ! str
         st.trailers.set(ts)
     p
 
-fn h2_done(pool Pool, b Backend, st ref H2Body)
-    st.up.conn.close()
+fn h2_done(pool Pool, b Backend, st ref H2Body, ok bool)
+    h2_finish(pool, b, st.up, ok)
     end(pool, b)
 
 @test fn h2_frames_and_fields()

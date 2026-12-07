@@ -1,0 +1,413 @@
+## `allium explain`: what a configuration, or one request to it, does, in
+## plain language. Everything here reads the checked model (`config.Config`)
+## and the compiled routes the server itself uses, so the explanation can't
+## drift from what Allium does.
+use config
+use msg
+use route
+
+## Explains every block of `c`: the global settings, then each site with its
+## routes, then upstreams, chains and streams, in the order of the file.
+pub fn explain(c config.Config) str
+    mut out := List[str]()
+    name := if c.path == "" then "the configuration" else c.path
+    out.push("{name}: {c.summary()}")
+    if c.global.len() > 0
+        out.push("")
+        out.push("Server-wide settings (the global block)")
+        settings_out(c.global, "G", c, 1, mut out)
+    for s in c.sites
+        out.push("")
+        site_out(s, c, mut out)
+    for u in c.upstreams
+        out.push("")
+        upstream_out(u, c, mut out)
+    for ch in c.chains
+        out.push("")
+        out.push("Chain {ch.name} ({where(ch.at)})")
+        line(1, "Middleware applied wherever a block says `use {ch.name}`.", mut out)
+        settings_out(ch.settings, "C", c, 1, mut out)
+    for st in c.streams
+        out.push("")
+        out.push("Stream {[a.text for a in st.addresses].join(", ")} ({where(st.at)})")
+        line(1, "Relays TCP connections (not HTTP) on {ports_of(st.addresses)}.", mut out)
+        settings_out(st.settings, "T", c, 1, mut out)
+    "{out.join("\n")}\n"
+
+fn site_out(s config.Site, c config.Config, mut out List[str])
+    out.push("Site {[a.text for a in s.addresses].join(", ")} ({where(s.at)})")
+    for l in address_lines(s)
+        line(1, l, mut out)
+    settings_out(s.settings, "S", c, 1, mut out)
+    for r in s.routes
+        route_out(r, c, 1, mut out)
+    if not s.settings.any(|x| route.is_handler(x))
+        if s.routes.len() == 0
+            line(1, "Nothing here answers requests, so every request gets 404 Not Found.", mut out)
+        else
+            line(
+                1,
+                "Requests that no route takes get 404 Not Found: the site itself has no handler.",
+                mut out,
+            )
+
+fn route_out(r config.Route, c config.Config, depth int, mut out List[str])
+    out.push("")
+    label := [m.text() for m in r.matchers].join(", ")
+    line(depth, "Route {label} ({where(r.at)})", mut out)
+    line(depth + 1, "Takes {[matcher_phrase(m) for m in r.matchers].join("; or ")}.", mut out)
+    settings_out(r.settings, "R", c, depth + 1, mut out)
+    if r.settings.len() == 0 and r.routes.len() == 0
+        line(
+            depth + 1,
+            "Sets nothing of its own, so the enclosing block's settings apply.",
+            mut out,
+        )
+    for sub in r.routes
+        route_out(sub, c, depth + 1, mut out)
+
+fn upstream_out(u config.Upstream, c config.Config, mut out List[str])
+    out.push("Upstream {u.name} ({where(u.at)})")
+    line(1, upstream_phrase(u), mut out)
+    for sv in u.servers
+        mut extra := List[str]()
+        if sv.weight != 1
+            extra.push("weight {sv.weight}")
+        if sv.backup
+            extra.push("used only when the others are down")
+        if sv.down
+            extra.push("marked down, so never used")
+        if sv.max_fails > 0
+            extra.push("down after {sv.max_fails} failures")
+        tail := if extra.len() > 0 then " ({extra.join(", ")})" else ""
+        line(2, "- {target_phrase(sv.target, c)}{tail}", mut out)
+    settings_out(u.settings, "U", c, 1, mut out)
+
+## How a group of backends is balanced: `2 backends, picked round-robin.`
+fn upstream_phrase(u config.Upstream) str
+    n := u.servers.len()
+    mut policy := "round-robin"
+    if b := config.find(u.settings, "balance")
+        policy = b.text("policy", "round-robin")
+    if n == 1
+        return "1 backend."
+    if config.find_all(u.settings, "discover").len() > 0 and n == 0
+        return "Backends found in DNS (see discover), picked {policy_phrase(policy)}."
+    "{n} backends, picked {policy_phrase(policy)}."
+
+fn policy_phrase(p str) str
+    match p
+        "round-robin" => "in turn (round-robin)"
+        "least-conn" => "by the fewest open requests (least-conn)"
+        "least-time" => "by the fastest recent answers (least-time)"
+        "ip-hash" => "by the client's address, so a client keeps its backend (ip-hash)"
+        "random" => "at random"
+        "first" => "in order, the first one up (first)"
+        "queue-depth" => "by the shortest queue the backends report (queue-depth)"
+        "hash" => "by a hash of a key, so equal keys keep their backend"
+        _ => p
+
+## One line per kind of address (port, HTTPS or not, redirected or not),
+## naming the hosts of each.
+fn address_lines(s config.Site) List[str]
+    mut out := List[str]()
+    cert := cert_phrase(s)
+    mut done := List[int]()
+    for i in 0..s.addresses.len()
+        if done.contains(i)
+            continue
+        a := s.addresses[i]
+        mut hosts := List[str]()
+        for j in i..s.addresses.len()
+            b := s.addresses[j]
+            if b.port == a.port and b.https == a.https and b.redirect_http == a.redirect_http
+                done.push(j)
+                hosts.push(if b.host == "" then "any host" else b.host)
+        who := and_list(hosts)
+        if a.https
+            out.push("Answers {who} over HTTPS on port {a.port}, with {cert}.")
+        else
+            out.push("Answers {who} over plain HTTP on port {a.port}.")
+        if a.redirect_http
+            out.push("Plain HTTP on port 80 is redirected to HTTPS.")
+    out
+
+## `a`, `a and b`, `a, b and c`.
+fn and_list(xs List[str]) str
+    if xs.len() <= 1
+        return xs.join("")
+    "{xs.slice(0, xs.len() - 1).join(", ")} and {xs[xs.len() - 1]}"
+
+fn cert_phrase(s config.Site) str
+    t := s.setting("tls") else return "a certificate Allium gets and renews by itself over ACME (automatic HTTPS)"
+    if t.has("cert")
+        return "the certificate in {t.text("cert", "")}"
+    if t.text("mode", "on") == "internal"
+        return "a certificate from Allium's own local authority (for development and internal names)"
+    "a certificate Allium gets and renews by itself over ACME (automatic HTTPS)"
+
+## Which requests a matcher takes.
+fn matcher_phrase(m config.Matcher) str
+    match m
+        config.Matcher.Exact(p) => "the path {p} exactly"
+        config.Matcher.Prefix(p) => "paths that start with {p}"
+        config.Matcher.Pattern(re, ic) =>
+            if ic
+                return "paths the regular expression {re} matches, ignoring case"
+            "paths the regular expression {re} matches"
+        config.Matcher.When(conds) => "requests where {[cond_phrase(x) for x in conds].join(" and ")}"
+
+fn cond_phrase(c config.Cond) str
+    vs := c.values.join(" or ")
+    match c.field
+        "header" => if c.values.len()
+            == 0 then "the header {c.name} is present" else "the header {c.name} is {vs}"
+        "query" => if c.values.len()
+            == 0 then "the query has {c.name}" else "the query parameter {c.name} is {vs}"
+        "cookie" => if c.values.len()
+            == 0 then "the cookie {c.name} is set" else "the cookie {c.name} is {vs}"
+        "method" => "the method is {vs}"
+        "ip" => "the client address is in {vs}"
+        "protocol" => "the protocol is {vs}"
+        "host" => "the host is {vs}"
+        _ => c.text()
+
+fn settings_out(ss List[config.Setting], ctx str, c config.Config, depth int, mut out List[str])
+    for st in ss
+        line(depth, "- {config.written(st, ctx)}", mut out)
+        line(depth + 2, say(st, ctx, c), mut out)
+        if st.children.len() > 0
+            inner := if sp := config.spec_in(st.name, ctx) then sp.block else ctx
+            settings_out(st.children, inner, c, depth + 2, mut out)
+
+## What one setting does, in a sentence. The common settings get a sentence
+## written from their values; the rest use the table's line from
+## `config/schema.ail`, which docs/config.md also shows.
+pub fn say(st config.Setting, ctx str, c config.Config) str
+    v := |k str| slot(st, k)
+    match st.name
+        "proxy" | "mcp" =>
+            what := if st.name == "mcp" then "Model Context Protocol requests" else "Requests"
+            ts := dests(st)
+            pre := if st.has("match") then " for {v("match")}" else ""
+            if ts.len() == 1
+                return "{what}{pre} are sent to {target_phrase(ts[0], c)}."
+            "{what}{pre} are spread over {ts.len()} backends: {[target_phrase(t, c) for t in ts].join(", ")}."
+        "fastcgi" | "scgi" | "uwsgi" => "Requests are run by the {st.name.to_upper()} server at {v("to")}."
+        "files" =>
+            if st.has("path")
+                return "Serves static files from {v("path")}."
+            "Serves static files from the root directory."
+        "root" => "Static files and scripts are looked up under {v("path")}."
+        "index" => "A request for a directory serves the first of {v("names")} found in it."
+        "try" => "Serves the first of {v("paths")} that exists."
+        "respond" =>
+            if st.has("body")
+                return "Answers every request with status {v("status")} and the body {quoted(st.text("body", ""))}."
+            "Answers every request with status {v("status")}."
+        "redirect" =>
+            code := if st.has("status") then v("status") else "301"
+            if st.has("from")
+                return "Requests for {v("from")} are redirected to {v("to")} ({code})."
+            "Every request is redirected to {v("to")} ({code})."
+        "rewrite" => "Paths matching {v("match")} are rewritten to {v("to")} before routing goes on."
+        "limit" =>
+            who := if st.text("by", "")
+                == "header" then "each value of the header {v("name")}" else by_phrase(
+                    st.text("by", "ip"),
+                )
+            burst := if st.has("burst") then ", with bursts of up to {v("burst")} more" else ""
+            "At most {rate_phrase(st.get("rate"), "requests")} from {who}{burst}; requests above that get 429 Too Many Requests."
+        "tokens" =>
+            who := if st.text("by", "")
+                == "header" then "each value of the header {v("name")}" else by_phrase(
+                    st.text("by", "key"),
+                )
+            "At most {rate_phrase(st.get("rate"), "LLM tokens")} for {who}, counted from the model's replies; above that, 429."
+        "auth" =>
+            match st.text("kind", "")
+                "basic" => "Asks for a user name and password, checked against {v("file")}."
+                "keys" => "Requires an API key from {v("file")}."
+                "jwt" => "Requires a JSON Web Token signed with the key in {v("key")}."
+                "forward" => "Asks {v("url")} whether each request may pass (forward auth)."
+                "oidc" => "Requires a login through the OpenID Connect provider {v("issuer")}."
+                _ => doc(st, ctx)
+        "allow" =>
+            if ctx == "W"
+                return "These AI crawlers are allowed: {v("names")}."
+            "Allows only clients from {v("from")} (with any other allow lines); everyone else gets 403."
+        "deny" => "Refuses clients from {v("from")} with 403 Forbidden."
+        "header" => header_phrase(st, "the response")
+        "header_up" => header_phrase(st, "the request sent to the backend")
+        "header_down" => header_phrase(st, "the backend's response")
+        "max_body" => "Request bodies larger than {v("size")} are refused with 413 Content Too Large."
+        "tls" =>
+            if st.has("cert")
+                return "HTTPS with the certificate {v("cert")} and key {v("key")}."
+            match st.text("mode", "on")
+                "off" => "No HTTPS: this site is served over plain HTTP only."
+                "internal" => "HTTPS with a certificate from Allium's local authority."
+                _ => "HTTPS with a certificate Allium gets and renews by itself."
+        "hsts" =>
+            if v("max_age") == "off"
+                return "No Strict-Transport-Security header is sent."
+            "Tells browsers to use only HTTPS for this site for {v("max_age")} (Strict-Transport-Security)."
+        "cache" =>
+            if st.text("bool", "") == "off" or v("bool") == "off"
+                return "Responses are not cached here."
+            "Responses are cached in memory and served from the cache while fresh."
+        "compress" =>
+            if v("algorithms") == "off"
+                return "Responses are not compressed here."
+            "Responses are compressed with the first of {v("algorithms")} the client accepts."
+        "cors" =>
+            if v("origins") == "off"
+                return "No CORS headers are sent here."
+            "Browsers may call this from {v("origins")} (CORS)."
+        "crawlers" => "AI crawlers not listed below are {crawler_phrase(v("default"))}."
+        "use" => "Applies the middleware of chain {v("chains")} here."
+        "expires" => "Responses may be cached by browsers for {v("max_age")} (Cache-Control max-age)."
+        "maintenance" =>
+            if v("bool") == "on"
+                return "Answers 503 Service Unavailable instead of the handler: maintenance mode is on."
+            "Maintenance mode is off."
+        "log" =>
+            if v("to") == "off"
+                return "No access log is written."
+            "Access log lines are written to {v("to")}."
+        "balance" => "Backends are picked {policy_phrase(st.text("policy", "round-robin"))}."
+        "health" =>
+            every := if st.has("every") then v("every") else "10s"
+            "Each backend is checked by requesting {v("path")} every {every}; a backend that fails is skipped until it passes again."
+        "retries" => "When a backend fails, up to {v("int")} other backends are tried."
+        "server" => "A backend at {v("target")}."
+        "workers" => "Runs {v("count")} worker threads."
+        "admin" =>
+            if v("at") == "off"
+                return "The admin API is off."
+            "The admin API listens on {v("at")}."
+        "metrics" =>
+            if v("at") == "off"
+                return "The metrics endpoint is off."
+            "Prometheus metrics are served on {v("at")}."
+        _ => doc(st, ctx)
+
+fn slot(st config.Setting, key str) str
+    x := st.get(key) else return ""
+    config.value_written(x)
+
+## The schema's sentence for a setting.
+fn doc(st config.Setting, ctx str) str
+    if sp := config.spec_in(st.name, ctx)
+        return sp.doc
+    "(no description)"
+
+fn dests(st config.Setting) List[config.Target]
+    mut out := List[config.Target]()
+    x := st.get("to") else return out
+    collect_dests(x, mut out)
+    out
+
+@allow("expr.match.3") fn collect_dests(x config.Value, mut out List[config.Target])
+    match x
+        config.Value.Dest(t) => out.push(t)
+        config.Value.Many(items) =>
+            for i in items
+                collect_dests(i, mut out)
+        _ => return
+
+## A backend, with what an upstream reference stands for.
+fn target_phrase(t config.Target, c config.Config) str
+    if t.upstream != ""
+        u := c.upstream(t.upstream) else return "upstream {t.upstream}"
+        n := u.servers.len()
+        if n == 1
+            return "upstream {t.upstream} (1 backend)"
+        mut policy := "round-robin"
+        if b := config.find(u.settings, "balance")
+            policy = b.text("policy", "round-robin")
+        return "upstream {t.upstream} ({n} backends, {policy})"
+    if t.scheme == "unix"
+        return "the Unix socket {t.path}"
+    host := if t.host.contains(":") then "[{t.host}]" else t.host
+    over := match t.scheme
+        "https" | "grpcs" | "wss" => "over TLS"
+        "grpc" => "over gRPC"
+        _ => "over plain HTTP"
+    "{host}:{t.port}{t.path} {over}"
+
+fn by_phrase(by str) str
+    match by
+        "ip" => "each client address"
+        "key" => "each API key"
+        "host" => "each host"
+        "user" => "each signed-in user"
+        _ => "each {by}"
+
+@allow("expr.match.3") fn rate_phrase(x config.Value?, what str) str
+    r := x else return what
+    match r
+        config.Value.Rate(count, per_ms) => "{count} {what} a {period_word(per_ms)}"
+        _ => "{config.value_written(r)} {what}"
+
+fn period_word(ms int) str
+    match ms
+        1000 => "second"
+        60000 => "minute"
+        3600000 => "hour"
+        86400000 => "day"
+        _ => "{ms}ms"
+
+fn header_phrase(st config.Setting, on str) str
+    name := slot(st, "name")
+    if name.starts_with("-")
+        return "Removes the header {name.slice(1, name.len())} from {on}."
+    if st.has("value")
+        return "Sets the header {name} to {quoted(st.text("value", ""))} on {on}."
+    "Sets the header {name} on {on}."
+
+fn crawler_phrase(d str) str
+    match d
+        "allow" => "allowed"
+        "block" => "refused with 403"
+        "pay" => "asked to pay with 402 Payment Required"
+        _ => d
+
+fn quoted(s str) str
+    "\"{s}\""
+
+fn ports_of(as_ List[config.Address]) str
+    ps := [a.port for a in as_]
+    if ps.len() == 1
+        return "port {ps[0]}"
+    words := ["{p}" for p in ps]
+    "ports {words.join(", ")}"
+
+## `allium.conf:4`, or `line 4` for text with no file.
+fn where(p config.Pos) str
+    if p.file == ""
+        return "line {p.line}"
+    "{p.file}:{p.line}"
+
+## Appends `text` indented `depth` levels, wrapped at 80 columns.
+fn line(depth int, text str, mut out List[str])
+    pad := "  ".repeat(depth)
+    for l in wrap(text, 80 - pad.len())
+        out.push("{pad}{l}")
+
+## `text` split into lines of at most `width` characters, at spaces. A word
+## longer than `width` gets a line of its own.
+pub fn wrap(text str, width int) List[str]
+    mut out := List[str]()
+    mut cur := ""
+    for w in text.split(" ")
+        if cur == ""
+            cur = w
+        elif cur.len() + 1 + w.len() <= width
+            cur = "{cur} {w}"
+        else
+            out.push(cur)
+            cur = w
+    if cur != "" or out.len() == 0
+        out.push(cur)
+    out

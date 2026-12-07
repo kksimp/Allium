@@ -1,0 +1,5 @@
+## The offline configuration assistant (spec 3.12): `allium explain` says in
+## plain language what a configuration, or one request to it, does, and
+## `allium suggest` proposes settings for a goal and fixes for a
+## configuration. Both are rule-based and work offline: no model, no network.
+## docs/assistant.md is the guide.

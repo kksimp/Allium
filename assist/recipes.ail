@@ -1,0 +1,542 @@
+## The goals `allium suggest` knows: each is a short configuration that
+## reaches it, the words that ask for it, and where its lines go. A test
+## checks every recipe's lines with the same checker `allium check` uses, so
+## a suggestion is always a valid configuration.
+
+use config
+
+## One goal and the configuration that reaches it.
+pub struct Recipe
+    ## A short name, also accepted as the goal itself: `rate-limit`.
+    pub name str
+    ## The words that ask for it, lower case.
+    pub words List[str]
+    pub title str
+    ## What the lines do and what to change in them.
+    pub why str
+    ## Where the lines go: `site` (inside a site), `global` (inside the
+    ## global block) or `top` (whole blocks at the top level).
+    pub place str
+    ## The lines, indented with four spaces per level below the place.
+    pub lines List[str]
+
+fn rc(name str, words str, title str, why str, place str, lines List[str]) Recipe
+    Recipe(
+        name: name,
+        words: words.split(" ").filter(|w| w != ""),
+        title: title,
+        why: why,
+        place: place,
+        lines: lines,
+    )
+
+## Every recipe, in the order they are listed.
+pub RECIPES := all_recipes()
+
+fn all_recipes() List[Recipe]
+    [
+        rc(
+            "https",
+            "https ssl tls certificate certificates letsencrypt acme secure encrypt encryption",
+            "Serve a site over HTTPS with automatic certificates",
+            "A site named by its domain gets HTTPS by itself: Allium obtains and renews a certificate over ACME (Let's Encrypt by default) and redirects plain HTTP on port 80. Name your domain in place of example.com, and set email in the global block for expiry notices.",
+            "top",
+            [
+                "global",
+                "    email admin@example.com",
+                "",
+                "example.com",
+                "    files /var/www/example",
+            ],
+        ),
+        rc(
+            "own-certificate",
+            "certificate cert pem key own existing custom bought purchased",
+            "Use a certificate you already have",
+            "Give the certificate chain and the private key as PEM files; Allium then gets no certificate of its own for the site.",
+            "site",
+            ["tls /etc/ssl/example.pem /etc/ssl/example.key"],
+        ),
+        rc(
+            "reverse-proxy",
+            "proxy reverse backend forward app application node express django rails flask server",
+            "Put Allium in front of an application",
+            "Every request is sent to the application on port 3000 and its answer is passed back. Allium keeps HTTPS, compression and the other middleware in front of it.",
+            "site",
+            ["proxy -> 127.0.0.1:3000"],
+        ),
+        rc(
+            "load-balance",
+            "balance balancing balancer load backends multiple servers several round robin scale",
+            "Balance requests over several backends",
+            "An upstream names the backends once; least-conn sends each request to the backend with the fewest open requests, and the health check takes a failing backend out of rotation until it recovers.",
+            "top",
+            [
+                "upstream app",
+                "    server 10.0.0.11:8080",
+                "    server 10.0.0.12:8080",
+                "    balance least-conn",
+                "    health /healthz every 10s",
+                "",
+                "example.com",
+                "    proxy -> app",
+            ],
+        ),
+        rc(
+            "health-checks",
+            "health check checks healthcheck down failover failing unhealthy",
+            "Skip backends that are down",
+            "Allium requests /healthz on each backend every 10 seconds and sends no traffic to one that fails; retries tries another backend when a request fails.",
+            "site",
+            [
+                "proxy -> 10.0.0.11:8080, 10.0.0.12:8080",
+                "    health /healthz every 10s",
+                "    retries 1",
+            ],
+        ),
+        rc(
+            "static-files",
+            "static files file serve directory folder html website site pages",
+            "Serve a directory of static files",
+            "Files are served from root, with index.html for a directory, ETags, ranges and precompressed variants.",
+            "site",
+            ["root /var/www/example", "files"],
+        ),
+        rc(
+            "single-page-app",
+            "spa single page react vue angular svelte fallback history client-side routing",
+            "Serve a single-page application",
+            "Paths that are not files fall back to /index.html, so the application's own router handles them.",
+            "site",
+            ["root /var/www/app", "files", "try \{path}, /index.html"],
+        ),
+        rc(
+            "api-route",
+            "api path prefix route routes part subpath split mixed",
+            "Send one path to an application and serve the rest",
+            "The route takes every path under /api/; the rest of the site is served from files. The most specific route wins, whatever the order in the file.",
+            "site",
+            ["root /var/www/example", "files", "", "/api/*", "    proxy -> 127.0.0.1:9000"],
+        ),
+        rc(
+            "rate-limit",
+            "rate limit limits limiting throttle throttling abuse ddos flood spam requests",
+            "Rate-limit clients",
+            "Each client address may make 100 requests a minute, with bursts of 20 more; requests above that get 429 Too Many Requests. Use per key to count by API key instead.",
+            "site",
+            ["limit 100/min per ip burst 20"],
+        ),
+        rc(
+            "login-limit",
+            "login brute force password guessing attempts signin sign-in",
+            "Slow down password guessing on a login page",
+            "Only the login path gets the strict limit: 5 attempts a minute from each address.",
+            "site",
+            ["/login", "    limit 5/min per ip"],
+        ),
+        rc(
+            "basic-auth",
+            "password protect protected basic auth authentication username private restrict",
+            "Protect a site with a user name and password",
+            "Each line of the file is USER:HASH; make a hash with `allium hash-password`. Serve the site over HTTPS so the password never crosses the network in clear.",
+            "site",
+            ["auth basic /etc/allium/users realm \"Private\""],
+        ),
+        rc(
+            "api-keys",
+            "api key keys token tokens authenticate authentication clients",
+            "Require an API key",
+            "Clients send a key from the file (one per line) in the Authorization or X-API-Key header; others get 401.",
+            "site",
+            ["auth keys /etc/allium/api-keys"],
+        ),
+        rc(
+            "jwt",
+            "jwt bearer token tokens json web signed",
+            "Require a signed JSON Web Token",
+            "Requests need a bearer token signed with this key and issued by this issuer.",
+            "site",
+            ["auth jwt /etc/allium/jwt-public.pem issuer https://login.example.com"],
+        ),
+        rc(
+            "single-sign-on",
+            "sso single sign oidc openid connect google okta keycloak azure login",
+            "Require a login through single sign-on",
+            "Visitors are sent to the OpenID Connect provider to log in and come back with a session cookie. The client secret is read from a file.",
+            "site",
+            ["auth oidc https://login.example.com client allium secret /etc/allium/oidc-secret"],
+        ),
+        rc(
+            "ip-allow",
+            "ip address addresses allow allowlist whitelist internal private office vpn restrict network",
+            "Allow only some networks",
+            "Once a site has an allow line, clients from anywhere else get 403 Forbidden.",
+            "site",
+            ["allow 10.0.0.0/8, 192.168.0.0/16"],
+        ),
+        rc(
+            "block-ip",
+            "block ban deny denylist blacklist ip address attacker",
+            "Block an address or network",
+            "Clients from these addresses get 403 Forbidden.",
+            "site",
+            ["deny 203.0.113.0/24"],
+        ),
+        rc(
+            "countries",
+            "country countries geo geoip region regions nation",
+            "Allow or block countries",
+            "Countries come from a MaxMind country database named in the global block. Use deny_countries to refuse a list instead.",
+            "top",
+            [
+                "global",
+                "    geoip /var/lib/GeoIP/GeoLite2-Country.mmdb",
+                "",
+                "example.com",
+                "    allow_countries US, CA",
+                "    files /var/www/example",
+            ],
+        ),
+        rc(
+            "cors",
+            "cors cross origin origins browser fetch preflight",
+            "Let browser pages on another origin call this site",
+            "Name the origins that may call it; with credentials on, a list of origins is required rather than any.",
+            "site",
+            ["cors https://app.example.com", "    methods GET, POST", "    credentials on"],
+        ),
+        rc(
+            "compression",
+            "compress compression gzip brotli br zstd smaller bandwidth size",
+            "Compress responses",
+            "Text, JSON, JavaScript and SVG are compressed with Brotli for clients that accept it, else gzip.",
+            "site",
+            ["compress br, gzip"],
+        ),
+        rc(
+            "cache",
+            "cache caching cached faster speed varnish responses",
+            "Cache backend responses",
+            "Responses are kept in memory for 5 minutes unless they say otherwise, and served stale for a minute while refreshed. Concurrent misses send one request to the backend.",
+            "site",
+            ["proxy -> 127.0.0.1:3000", "cache", "    size 256mb", "    ttl 5m", "    stale 1m"],
+        ),
+        rc(
+            "browser-cache",
+            "expires browser cache-control assets images css js long immutable",
+            "Let browsers cache images, scripts and styles",
+            "Matching files are sent with a 30-day Cache-Control max-age.",
+            "site",
+            ["~* \\.(png|jpg|jpeg|webp|svg|css|js)$", "    expires 30d"],
+        ),
+        rc(
+            "websocket",
+            "websocket websockets ws socket realtime real-time live chat",
+            "Proxy WebSocket connections",
+            "WebSocket upgrades are proxied by default; a longer idle timeout keeps quiet connections open.",
+            "site",
+            ["proxy -> 127.0.0.1:3000", "    websocket on", "idle_timeout 1h"],
+        ),
+        rc(
+            "www-redirect",
+            "www redirect canonical apex bare domain naked",
+            "Send www visitors to the bare domain",
+            "Both names get certificates; requests for www.example.com are redirected to example.com with 301.",
+            "top",
+            [
+                "example.com, www.example.com",
+                "    redirect www.example.com -> example.com",
+                "    files /var/www/example",
+            ],
+        ),
+        rc(
+            "redirect",
+            "redirect move moved permanent old url urls 301 302 forward",
+            "Redirect an old path",
+            "Requests for /old are redirected to /new with 301 Moved Permanently; give 302 for a temporary redirect.",
+            "site",
+            ["redirect /old -> /new 301"],
+        ),
+        rc(
+            "security-headers",
+            "security headers header hsts frame clickjacking nosniff harden hardening secure",
+            "Add security headers",
+            "A chain keeps the headers in one place for every site that uses it; hsts tells browsers to use only HTTPS for a year.",
+            "top",
+            [
+                "chain secure",
+                "    header X-Frame-Options DENY",
+                "    header X-Content-Type-Options nosniff",
+                "    header Referrer-Policy strict-origin-when-cross-origin",
+                "",
+                "example.com",
+                "    hsts 365d",
+                "    use secure",
+                "    files /var/www/example",
+            ],
+        ),
+        rc(
+            "upload-size",
+            "upload uploads size body large big file files 413 max maximum",
+            "Accept larger uploads",
+            "Request bodies up to 100 MB are accepted; above that the client gets 413 Content Too Large.",
+            "site",
+            ["max_body 100mb"],
+        ),
+        rc(
+            "timeouts",
+            "timeout timeouts slow long 504 wait waiting gateway",
+            "Give a slow backend more time",
+            "The backend may take 5 minutes to answer, and 5 seconds to accept the connection.",
+            "site",
+            ["proxy -> 127.0.0.1:3000", "    read_timeout 5m", "    connect_timeout 5s"],
+        ),
+        rc(
+            "php",
+            "php fpm php-fpm wordpress fastcgi laravel drupal",
+            "Run PHP through PHP-FPM",
+            "Files ending in .php run in PHP-FPM over its socket; everything else is served as a file.",
+            "site",
+            [
+                "root /var/www/example",
+                "index index.php, index.html",
+                "files",
+                "",
+                "~ \\.php$",
+                "    fastcgi -> unix:/run/php/php-fpm.sock",
+            ],
+        ),
+        rc(
+            "maintenance",
+            "maintenance downtime offline 503 down unavailable",
+            "Take a site down for maintenance",
+            "Every request gets 503 Service Unavailable with Retry-After: 600; turn it off (or delete the line) and reload when done.",
+            "site",
+            ["maintenance on retry 10m"],
+        ),
+        rc(
+            "error-pages",
+            "error errors page pages 404 500 custom not found",
+            "Serve your own error pages",
+            "Requests that end in 404 or 410 get this page, with the status kept.",
+            "site",
+            ["errors 404, 410 -> /errors/404.html"],
+        ),
+        rc(
+            "access-log",
+            "log logs logging access json requests",
+            "Write access logs as JSON",
+            "One JSON object per request; the file rolls over at 100 MB and 10 old files are kept.",
+            "site",
+            ["log /var/log/allium/access.log format json roll 100mb keep 10"],
+        ),
+        rc(
+            "metrics",
+            "metrics prometheus monitoring monitor grafana stats statistics",
+            "Expose Prometheus metrics",
+            "Metrics are served on a local port only, for Prometheus to scrape.",
+            "global",
+            ["metrics 127.0.0.1:9100"],
+        ),
+        rc(
+            "tracing",
+            "tracing trace traces opentelemetry otel otlp jaeger tempo spans",
+            "Send OpenTelemetry traces",
+            "Traces go to an OTLP/HTTP collector; sample 0.1 keeps one request in ten.",
+            "global",
+            ["tracing http://127.0.0.1:4318/v1/traces sample 0.1"],
+        ),
+        rc(
+            "admin-api",
+            "admin api reload rollback dry-run dry manage management agent agents",
+            "Turn on the admin API",
+            "On a local address, the admin API takes `allium reload`, dry runs and rollbacks. A public address needs a bearer token file.",
+            "global",
+            ["admin 127.0.0.1:2019"],
+        ),
+        rc(
+            "llm-quota",
+            "llm llms token tokens quota quotas model models ai budget openai gpt claude spend",
+            "Limit LLM tokens per API key",
+            "Clients need an API key, and each key may use 100,000 tokens a day, counted from the model's replies. Streaming stays on, with a long generation timeout.",
+            "site",
+            [
+                "auth keys /etc/allium/api-keys",
+                "tokens 100000/day per key",
+                "proxy -> https://llm.internal",
+                "    stream on",
+                "    generation_timeout 10m",
+            ],
+        ),
+        rc(
+            "semantic-cache",
+            "semantic cache llm similar identical prompts embeddings",
+            "Cache identical LLM requests",
+            "Requests that are the same after normalising are answered from the cache; set semantic similar and embeddings to also match close prompts.",
+            "site",
+            ["proxy -> https://llm.internal", "cache", "    semantic exact"],
+        ),
+        rc(
+            "mcp-gateway",
+            "mcp agent agents tool tools model context protocol gateway",
+            "Put an MCP server behind Allium",
+            "Allium routes Model Context Protocol requests to the server and lets only the listed tools be called.",
+            "site",
+            ["mcp -> http://127.0.0.1:8931", "    allow_tools search, fetch"],
+        ),
+        rc(
+            "ai-crawlers",
+            "crawler crawlers bot bots scraper scrapers scraping ai training robots",
+            "Block AI crawlers",
+            "Known AI crawlers get 403, and a generated robots.txt states the rule. Use pay to answer 402 Payment Required instead.",
+            "site",
+            ["crawlers block", "    robots on"],
+        ),
+        rc(
+            "llms-txt",
+            "llms.txt llms llmstxt",
+            "Serve an llms.txt file",
+            "The file is served as /llms.txt; AI crawlers stay allowed.",
+            "site",
+            ["crawlers allow", "    llms_txt /var/www/example/llms.txt"],
+        ),
+        rc(
+            "tcp-stream",
+            "tcp stream layer4 l4 database postgres postgresql mysql redis port forward",
+            "Relay TCP connections",
+            "Connections to port 6432 are relayed to the database; a stream is not HTTP, so no HTTP middleware applies.",
+            "top",
+            ["stream :6432", "    proxy -> 10.0.1.5:5432", "        connect_timeout 3s"],
+        ),
+        rc(
+            "wildcard-certificate",
+            "wildcard subdomain subdomains dns dns-01 cloudflare",
+            "Serve every subdomain with a wildcard certificate",
+            "A wildcard certificate needs the ACME DNS-01 challenge, answered through your DNS provider's API; the token comes from the environment.",
+            "top",
+            [
+                "*.example.com",
+                "    tls",
+                "        dns cloudflare env.CF_API_TOKEN",
+                "    proxy -> 127.0.0.1:3000",
+            ],
+        ),
+        rc(
+            "sticky-sessions",
+            "sticky session sessions affinity persistent same backend",
+            "Keep each client on one backend",
+            "A cookie sends each client back to the backend that answered it first, for an hour.",
+            "site",
+            ["proxy -> 10.0.0.11:8080, 10.0.0.12:8080", "    sticky cookie srv ttl 1h"],
+        ),
+        rc(
+            "mirror",
+            "mirror mirroring shadow copy canary traffic test",
+            "Copy live traffic to a test backend",
+            "One request in ten is also sent to the test backend; its answers are ignored.",
+            "site",
+            ["proxy -> 127.0.0.1:3000", "    mirror -> 127.0.0.1:3001 percent 10"],
+        ),
+        rc(
+            "strip-prefix",
+            "strip prefix subpath mount sub-path path",
+            "Serve an application under a sub-path",
+            "Requests for /app/... reach the application as /..., as if it ran at the root.",
+            "site",
+            ["/app/*", "    proxy -> 127.0.0.1:3000", "        strip_prefix /app"],
+        ),
+        rc(
+            "internal-https",
+            "local localhost development dev internal self-signed intranet lan",
+            "HTTPS for internal names",
+            "Names that public ACME can't reach get certificates from Allium's own local authority; trust its root on your machines.",
+            "top",
+            ["app.internal", "    tls internal", "    proxy -> 127.0.0.1:3000"],
+        ),
+        rc(
+            "drop-privileges",
+            "user privilege privileges root unprivileged drop permissions",
+            "Run without root after binding ports",
+            "Allium binds ports 80 and 443 as root, then runs as this user.",
+            "global",
+            ["user www-data"],
+        ),
+        rc(
+            "watch",
+            "watch hot reload automatic automatically changes",
+            "Reload when the file changes",
+            "Allium checks and loads the file (and its includes) again whenever they change; a broken edit leaves the running configuration in place.",
+            "global",
+            ["watch on"],
+        ),
+        rc(
+            "http3",
+            "http3 h3 quic udp",
+            "Answer HTTP/3",
+            "The site's TLS port also answers QUIC on UDP and advertises it with Alt-Svc.",
+            "site",
+            ["http3 on"],
+        ),
+        rc(
+            "connection-limit",
+            "connections connection concurrent max maximum per",
+            "Cap open connections",
+            "At most 10,000 client connections at once, and 100 from one address.",
+            "global",
+            ["max_connections 10000 per_ip 100"],
+        ),
+        rc(
+            "grpc",
+            "grpc protobuf rpc",
+            "Proxy gRPC",
+            "Requests go to the gRPC server over HTTP/2 without TLS; use grpcs:// for a TLS backend.",
+            "site",
+            ["proxy -> grpc://127.0.0.1:50051"],
+        ),
+        rc(
+            "docker",
+            "docker kubernetes k8s container containers labels discovery dynamic consul etcd",
+            "Configure sites from Docker labels",
+            "Containers' labels add and remove sites as they start and stop. kubernetes, consul, etcd, redis and http are the other providers.",
+            "global",
+            ["provider docker"],
+        ),
+        rc(
+            "real-ip",
+            "real client cdn behind forwarded x-forwarded-for proxies trusted address",
+            "Log the real client address behind a load balancer",
+            "Allium believes the client address these proxies send in X-Forwarded-For, for logs, limits and allow lines.",
+            "global",
+            ["trusted_proxies 10.0.0.0/8"],
+        ),
+        rc(
+            "server-sent-events",
+            "sse server-sent events streaming stream unbuffered",
+            "Stream responses without buffering",
+            "The backend's response is passed on as it arrives, for Server-Sent Events and token streams.",
+            "site",
+            ["proxy -> 127.0.0.1:3000", "    stream on"],
+        ),
+    ]
+
+## The recipe's lines as a whole configuration, as a file would hold them.
+pub fn Recipe.example(self) str
+    match self.place
+        "site" => "example.com\n{indent(self.lines)}\n"
+        "global" => "global\n{indent(self.lines)}\n"
+        _ => "{self.lines.join("\n")}\n"
+
+## `lines` indented by one level; blank lines stay blank.
+pub fn indent(lines List[str]) str
+    [if l == "" then "" else "    {l}" for l in lines].join("\n")
+
+@test fn every_recipe_is_valid()
+    vars := {"CF_API_TOKEN": "token"}
+    for r in RECIPES
+        _ := config.parse_with(r.example(), "{r.name}.conf", vars) else err
+            assert(false, "recipe {r.name}:\n{err}")
+            continue
+
+@test fn recipe_names_are_unique()
+    names := {r.name for r in RECIPES}
+    assert_eq(names.len(), RECIPES.len())
