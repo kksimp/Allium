@@ -21,7 +21,8 @@ Usage: client.py PORT CA [OPTION...] PATH...
                 (so only a reply that doesn't wait for its end comes)
   --migrate     before each round after the first, move to a new local port
                 with a new connection id, closing the old socket, and after
-                it print `moved`"""
+                it print `moved`
+  --wait S      wait at most S seconds for each GET's reply (10 by default)"""
 import asyncio, sys
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
@@ -79,7 +80,7 @@ class Client(QuicConnectionProtocol):
 
     async def get(self, path, post=-1, open_=False):
         sid = self._quic.get_next_available_stream_id()
-        got = {"status": "?", "body": b"", "done": asyncio.get_event_loop().create_future()}
+        got = {"status": "?", "body": bytearray(), "done": asyncio.get_event_loop().create_future()}
         self.waiting[sid] = got
         if post >= 0:
             self.h3.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
@@ -98,13 +99,14 @@ class Client(QuicConnectionProtocol):
                                    (b"x-allium-test", b"a value the QPACK encoder may keep in its table")],
                             end_stream=True)
         self.transmit()
-        await asyncio.wait_for(got["done"], 10)
+        await asyncio.wait_for(got["done"], self.wait)
         return got
 
 
 async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
     rounds, stats, key_update, migrate, post, open_, paths = 1, False, False, False, -1, False, []
+    wait = 10.0
     while args:
         a = args.pop(0)
         if a == "--rounds":
@@ -119,6 +121,8 @@ async def main():
             post = int(args.pop(0))
         elif a == "--open":
             open_ = True
+        elif a == "--wait":
+            wait = float(args.pop(0))
         else:
             paths.append(a)
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
@@ -128,6 +132,7 @@ async def main():
     loop = asyncio.get_running_loop()
     transport, c = await loop.create_datagram_endpoint(
         lambda: Client(QuicConnection(configuration=cfg)), remote_addr=addr)
+    c.wait = wait
     try:
         c.connect(addr)
         await c.wait_connected()
