@@ -17,6 +17,9 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT
 export NO_PROXY='*' no_proxy='*'
+# Git Bash or MSYS on Windows: no SO_REUSEPORT, and Windows programs end lines with CRLF.
+windows=""
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
 curl_() { curl --noproxy '*' -s --max-time 10 "$@"; }
 # Admin changes put a whole configuration in force, which takes longer on a
 # loaded machine; a failure shows curl's own error.
@@ -1052,12 +1055,16 @@ fi
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
 rp=$((base + 39))
 printf 'global\n    reuse_port on\n    backlog 1024\n\n:%s\n    respond 200 "shared"\n' "$rp" > "$work/rp.conf"
-.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r1=$!; pids+=($r1)
-.build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r2=$!; pids+=($r2)
-for _ in $(seq 100); do code "http://127.0.0.1:$rp/" | grep -q 200 && break; sleep 0.1; done
-sleep 0.5
-expect "reuse_port shares a port" "$(alive "$r1") $(alive "$r2") $(curl_ "http://127.0.0.1:$rp/")" "running running shared"
-kill "$r1" "$r2"
+if [ -n "$windows" ]; then
+    expect "reuse_port refused on Windows" "$(.build/allium run "$work/rp.conf" 2>&1 | grep -o 'Windows has no SO_REUSEPORT')" "Windows has no SO_REUSEPORT"
+else
+    .build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r1=$!; pids+=($r1)
+    .build/allium run "$work/rp.conf" 2>>"$work/allium.err" & r2=$!; pids+=($r2)
+    for _ in $(seq 100); do code "http://127.0.0.1:$rp/" | grep -q 200 && break; sleep 0.1; done
+    sleep 0.5
+    expect "reuse_port shares a port" "$(alive "$r1") $(alive "$r2") $(curl_ "http://127.0.0.1:$rp/")" "running running shared"
+    kill "$r1" "$r2"
+fi
 
 # HTTP/3: a TLS port with `http3 on` advertises it with Alt-Svc and
 # answers QUIC on the same UDP port: a client Initial gets an Initial back
@@ -1068,7 +1075,7 @@ printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    respond 
 .build/allium run "$work/h3.conf" 2>>"$work/allium.err" & hpid=$!; pids+=($hpid)
 for _ in $(seq 100); do code --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -q 200 && break; sleep 0.1; done
 expect "http3 alt-svc" "$(curl_ -sI --cacert "$work/cert.pem" "https://localhost:$hq/" | grep -i '^alt-svc' | tr -d '\r')" "alt-svc: h3=\":$hq\"; ma=86400"
-expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr '\n' ' ')" "initial initial vn "
+expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr -d '\r' | tr '\n' ' ')" "initial initial vn "
 kill "$hpid"
 
 # allium stop: the server finishes and exits.

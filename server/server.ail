@@ -117,7 +117,16 @@ ACCEPTORS := 4
 ## pool has 64 threads, so four per listener used them all on a server with
 ## a dozen ports, and accepted connections then waited forever for a thread.
 fn acceptors() int
-    if (env.get("OS") else "") == "Windows_NT" then 1 else ACCEPTORS
+    if on_windows() then 1 else ACCEPTORS
+
+## A 413 for a body whose declared length is over `max`.
+fn declared_over(f http1.Framing, max int) http1.Bad?
+    n := length_of(f) else return none
+    if n > max then http1.Bad(status: 413, message: "request body over the limit") else none
+
+## Whether this is Windows (`OS` is `Windows_NT` there).
+fn on_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
 
 ## The settings every implemented feature reads. Anything else in a
 ## configuration stops `allium run` with its line, so a setting that is
@@ -398,6 +407,9 @@ pub fn run(path str) int
     if gp != ""
         io.eprint(gp)
         return 1
+    if rp := reuse_port_problem(c, on_windows())
+        io.eprint(rp)
+        return 1
     provided := first_provided(c.global)
     full := merged(c, provided)
     plan := route.build_plan(full) else err
@@ -434,7 +446,13 @@ fn geo_problem(c config.Config) str
         return "{st.at.file}:{st.at.line}:{st.at.col}: {err}"
     ""
 
-## The `bind` address, or every IPv4 address.
+## `reuse_port on` where the system has no `SO_REUSEPORT` (Windows).
+fn reuse_port_problem(c config.Config, windows bool) str?
+    st := c.setting("reuse_port") else return none
+    if not windows or not st.on("bool", false)
+        return none
+    "{st.at.file}:{st.at.line}:{st.at.col}: reuse_port: Windows has no SO_REUSEPORT, so only one process can listen on a port; remove the line"
+
 ## The options every port opens with (std.net.103): `backlog` and
 ## `reuse_port`.
 fn listen_opts(c config.Config) net.ListenOptions
@@ -445,6 +463,7 @@ fn listen_opts(c config.Config) net.ListenOptions
         o.reuse_port = r.on("bool", false)
     o
 
+## The `bind` address, or every IPv4 address.
 fn bind_host(c config.Config) str
     b := c.setting("bind") else return "0.0.0.0"
     b.text("host", "0.0.0.0")
@@ -1090,6 +1109,13 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
+                # A body declared over the limit gets its 413 instead of a
+                # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
+                # client is still sending, and Windows resets the
+                # connection, losing the 413, when it closes with data unread.
+                if over := declared_over(h.framing, max_body(t))
+                    refuse(conn, over, sh, live, peer, index)
+                    break
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
             if streams_requests(t, live)
@@ -1450,6 +1476,13 @@ fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
         sent += piece.len()
     done(true)
     sent
+
+@test fn refuses_reuse_port_on_windows()
+    c := config.parse("global\n    reuse_port on\n", "a.conf") else err
+        unreachable("{err}")
+    assert(reuse_port_problem(c, false) == none)
+    got := reuse_port_problem(c, true) else ""
+    assert(got.starts_with("a.conf:2:5: reuse_port: Windows has no SO_REUSEPORT"))
 
 @test fn workers_setting()
     four := config.parse("global\n    workers 4\n\n:80\n    respond 200\n", "t.conf") else err
