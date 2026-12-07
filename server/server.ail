@@ -1187,7 +1187,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str)
     client := if tls_ver == "" then "" else conn.client_name()
     here := conn.local()
     # Extended CONNECT carries WebSockets over HTTP/2 (RFC 8441, server/ws.ail).
-    opts := http2.ServeOpts(early: early, extended_connect: true)
+    opts := http2.ServeOpts(early: early, extended_connect: true, parallel: true)
     http2.serve_streams_with(conn, opts, |s| h2_stream(
         s,
         index,
