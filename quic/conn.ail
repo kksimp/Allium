@@ -765,6 +765,13 @@ pub fn Conn.send(mut self, id int, data bytes, fin bool)
     st.fin = fin
     self.streams[id] = st
 
+## Whether the application may still write on stream `id`: it is open
+## and neither its end was queued nor the client asked Allium to stop
+## (STOP_SENDING).
+pub fn Conn.writable(self, id int) bool
+    st := self.streams.get(id) else return false
+    not st.fin
+
 ## Bytes queued and not yet sent on stream `id`.
 pub fn Conn.unsent(self, id int) int
     st := self.streams.get(id) else return 0

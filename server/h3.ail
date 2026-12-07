@@ -41,6 +41,13 @@ RETRY_PENDING := 64
 ## and the replies of request tasks.
 H3_TICK_MS := 5
 
+## A reply's body goes to the loop a piece at a time (at most 64 KiB from
+## a file), and only while less than this much of it waits unsent on its
+## stream, with at most `H3_CREDITS` pieces on the way: a large reply is
+## read as the client takes it, not held whole.
+H3_REPLY_BACKLOG := 262144
+H3_CREDITS := 4
+
 ## A WebSocket's queued bytes on its stream past which the loop stops
 ## reading its backend until the client has taken them.
 H3_WS_BACKLOG := 262144
@@ -57,6 +64,25 @@ struct H3Out
     data bytes
     fin bool
     tun H3Tun? = none
+    ## A body piece sent on a credit from the loop.
+    credited bool = false
+
+## Where a request task writes its reply: the loop's channel, the
+## connection and stream, and the credits the loop gives it for body
+## pieces (`h3_grant`). The channel is closed when the stream or the
+## connection is gone, and the task then stops.
+struct H3Sink
+    out Channel[H3Out]
+    key str
+    id int
+    go Channel[bool]
+
+## A reply being written by a task, and the credits it was given whose
+## pieces have not arrived.
+struct H3Credit
+    id int
+    go Channel[bool]
+    granted int = 0
 
 ## A WebSocket stream the loop carries to its backend connection.
 struct H3Tun
@@ -121,6 +147,8 @@ struct H3Conn
     ## after the highest request stream seen (for GOAWAY).
     answers int = 0
     next_req int = 0
+    ## The replies being written, by the credits they get.
+    credits List[H3Credit] = []
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -204,12 +232,14 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 gone.push(key)
         for key in gone
             if hc := conns.get(key)
+                h3_end_credits(hc)
                 first_ids.remove(hc.q.odcid.hex())
                 for cid in hc.q.cids()
                     first_ids.remove(cid.hex())
             conns.remove(key)
     for key in conns.keys()
         if hc := conns.get(key)
+            h3_end_credits(hc)
             for tun in hc.tuns
                 ws_drop(tun)
     if draining
@@ -220,17 +250,52 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
 ## Sends a request task's reply `piece` on its stream.
 fn h3_piece(mut hc H3Conn, piece H3Out)
     hc.q.send(piece.id, piece.data, piece.fin)
+    if piece.credited or piece.fin
+        for i in 0..hc.credits.len()
+            if hc.credits[i].id == piece.id
+                if piece.fin
+                    hc.credits.remove_at(i).go.close()
+                else
+                    hc.credits[i].granted -= 1
+                break
     if piece.fin
         hc.answers -= 1
     if tun := piece.tun
         hc.answers -= 1
         ws_begin(mut hc, tun)
 
+## Gives each reply being written credits for its next body pieces while
+## little of it waits unsent (`H3_REPLY_BACKLOG`).
+fn h3_grant(mut hc H3Conn)
+    mut i := 0
+    while i < hc.credits.len()
+        if not hc.q.writable(hc.credits[i].id)
+            # The client stopped the stream: the task stops reading.
+            hc.credits.remove_at(i).go.close()
+            continue
+        while hc.credits[i].granted < H3_CREDITS
+            and hc.q.unsent(hc.credits[i].id) < H3_REPLY_BACKLOG
+            hc.credits[i].go.send(true)
+            hc.credits[i].granted += 1
+        i += 1
+
+## Tells the tasks still writing replies on `hc` that it is gone.
+fn h3_end_credits(hc H3Conn)
+    for c in hc.credits
+        c.go.close()
+
+## A credit channel for a reply on stream `id` of `hc`.
+fn h3_credit(mut hc H3Conn, id int) Channel[bool]
+    go := Channel[bool](H3_CREDITS)
+    hc.credits.push(H3Credit(id: id, go: go))
+    go
+
 ## Runs `hc`'s timers and sends what it has to send; while `draining`, an
 ## idle connection is closed. True once it has closed.
 fn h3_tick(mut hc H3Conn, u net.Udp, now int, draining bool) bool
     if hc.tuns.len() > 0
         ws_pump(mut hc)
+    h3_grant(mut hc)
     if hc.q.timeout() <= now
         hc.q.on_timer(now)
     if draining and hc.answers <= 0 and hc.tuns.len() == 0 and hc.q.quiet()
@@ -450,7 +515,12 @@ fn h3_read(
                 hc.reqs[id] = r
                 hc.q.stop_sending(id, h3.H3_NO_ERROR)
                 hc.answers += 1
-                g.add(spawn h3_too_large(key, id, out))
+                g.add(spawn h3_too_large(H3Sink(
+                    out: out,
+                    key: key,
+                    id: id,
+                    go: h3_credit(mut hc, id),
+                )))
                 return
             continue
         if r.data_left > 0
@@ -506,7 +576,12 @@ fn h3_read(
             r.sent = true
             r.ws = true
             hc.answers += 1
-            g.add(spawn h3_ws(fields, key, id, hc.q.peer, index, sh, out))
+            g.add(spawn h3_ws(fields, hc.q.peer, index, sh, H3Sink(
+                out: out,
+                key: key,
+                id: id,
+                go: h3_credit(mut hc, id),
+            )))
             hc.reqs[id] = r
             return
     if r.fin
@@ -516,7 +591,14 @@ fn h3_read(
         r.sent = true
         hc.answers += 1
         body := hc.bodies.remove(id) else List[u8]()
-        g.add(spawn h3_answer(fields, bytes.from_list(body), key, id, hc.q.peer, index, sh, out))
+        g.add(spawn h3_answer(
+            fields,
+            bytes.from_list(body),
+            hc.q.peer,
+            index,
+            sh,
+            H3Sink(out: out, key: key, id: id, go: h3_credit(mut hc, id)),
+        ))
     hc.reqs[id] = r
 
 ## Adds DATA payload `p` to the body of stream `id`; false once the body
@@ -630,22 +712,17 @@ fn is_ws(fields List[http2.Field]) bool
 
 ## Answers an extended CONNECT for a WebSocket: with a tunnel, `200`, and
 ## the backend connection goes to the loop; else the reply as it is.
-fn h3_ws(
-    fields List[http2.Field],
-    key str,
-    id int,
-    peer str,
-    index int,
-    sh Shared,
-    out Channel[H3Out],
-)
+fn h3_ws(fields List[http2.Field], peer str, index int, sh Shared, sink H3Sink)
+    out := sink.out
+    key := sink.key
+    id := sink.id
     live := sh.live.get()
     port := live.plan.ports[index]
     mut req := h3.request_of(fields) else err
-        h3_reply(out, key, id, "GET", msg.error_page(400))
+        h3_reply(sink, "GET", msg.error_page(400))
         return
     if req.protocol != "websocket"
-        h3_reply(out, key, id, "GET", msg.error_page(501))
+        h3_reply(sink, "GET", msg.error_page(501))
         return
     ctx := Ctx(
         plan: live.plan,
@@ -672,7 +749,7 @@ fn h3_ws(
     reply := ws_reply(answer(ctx, req, t))
     sh.inflight.add(-1)
     tun := reply.tunnel else
-        sent := h3_reply(out, key, id, req.method, reply)
+        sent := h3_reply(sink, req.method, reply)
         log_one(sh, live, t, req, reply, sent)
         return
     mut hs := [
@@ -835,44 +912,38 @@ fn h3_limit(fields List[http2.Field], peer str, index int, sh Shared) int
     max_body(target_of(prepared.0, prepared.1))
 
 ## Answers a request whose body is over its route's `max_body`.
-fn h3_too_large(key str, id int, out Channel[H3Out])
-    h3_reply(out, key, id, "POST", msg.error_page(413))
+fn h3_too_large(sink H3Sink)
+    h3_reply(sink, "POST", msg.error_page(413))
 
 ## Answers one request and hands the reply to the loop.
-fn h3_answer(
-    fields List[http2.Field],
-    body bytes,
-    key str,
-    id int,
-    peer str,
-    index int,
-    sh Shared,
-    out Channel[H3Out],
-)
+fn h3_answer(fields List[http2.Field], body bytes, peer str, index int, sh Shared, sink H3Sink)
     live := sh.live.get()
     prepared := h3_prepare(live, fields, peer, index, sh) else err
-        h3_reply(out, key, id, "GET", msg.error_page(400))
+        h3_reply(sink, "GET", msg.error_page(400))
         return
     ctx := prepared.0
     mut req := prepared.1
     if too := http1.fields_over(req.headers, live.limits)
-        h3_reply(out, key, id, req.method, msg.error_page(too.status))
+        h3_reply(sink, req.method, msg.error_page(too.status))
         return
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     if body.len() > max_body(t)
-        h3_reply(out, key, id, req.method, msg.error_page(413))
+        h3_reply(sink, req.method, msg.error_page(413))
         return
     req.body = body
     sh.inflight.add(1)
     reply := answer(ctx, req, t)
-    sent := h3_reply(out, key, id, req.method, reply)
+    sent := h3_reply(sink, req.method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
 
 ## Sends `r` on stream `id` in HEADERS and DATA frames; returns the body
 ## bytes sent.
-fn h3_reply(out Channel[H3Out], key str, id int, method str, r msg.Reply) int
+fn h3_reply(sink H3Sink, method str, r msg.Reply) int
+    out := sink.out
+    key := sink.key
+    id := sink.id
     mut hs := [
         msg.Header(name: "server", value: "allium"),
         msg.Header(name: "date", value: msg.http_date(time.now_ms())),
@@ -884,7 +955,7 @@ fn h3_reply(out Channel[H3Out], key str, id int, method str, r msg.Reply) int
     if r.length >= 0 and not skip
         hs.push(msg.Header(name: "content-length", value: "{r.length}"))
     out.send(H3Out(conn: key, id: id, data: h3.reply_head(r.status, hs), fin: false))
-    sent := h3_body(out, key, id, r.body, skip)
+    sent := h3_body(sink, r.body, skip)
     out.send(H3Out(conn: key, id: id, data: b"", fin: true))
     sent
 
@@ -892,36 +963,54 @@ fn h3_data(out Channel[H3Out], key str, id int, b bytes)
     if b.len() > 0
         out.send(H3Out(conn: key, id: id, data: h3.frame_bytes(h3.H3Frame.Data(b)), fin: false))
 
-fn h3_body(out Channel[H3Out], key str, id int, body msg.Body, skip bool) int
+## Sends a body piece on a credit from the loop; false when the stream or
+## its connection is gone, and the rest of the body is not wanted.
+fn h3_body_piece(sink H3Sink, b bytes) bool
+    if b.len() == 0
+        return true
+    _ := sink.go.recv() else return false
+    sink.out.send(H3Out(
+        conn: sink.key,
+        id: sink.id,
+        data: h3.frame_bytes(h3.H3Frame.Data(b)),
+        fin: false,
+        credited: true,
+    ))
+    true
+
+fn h3_body(sink H3Sink, body msg.Body, skip bool) int
     match body
         msg.Body.Empty => return 0
         msg.Body.Data(b) =>
             if skip
                 return 0
-            h3_data(out, key, id, b)
-            return b.len()
+            mut sent := 0
+            while sent < b.len()
+                end := if b.len() - sent > 65536 then sent + 65536 else b.len()
+                if not h3_body_piece(sink, b[sent..end])
+                    return sent
+                sent = end
+            return sent
         msg.Body.File(fd, p, off, n) =>
             defer fs.fd_close(fd)
             if skip
                 return 0
-            return h3_copy(out, key, id, fd, p, off, n)
+            return h3_copy(sink, fd, p, off, n).0
         msg.Body.Ranges(fd, p, parts, tail) =>
             defer fs.fd_close(fd)
             if skip
                 return 0
             mut sent := 0
             for part in parts
-                h3_data(out, key, id, part.head.to_bytes())
-                sent += part.head.byte_len() + h3_copy(
-                    out,
-                    key,
-                    id,
-                    fd,
-                    p,
-                    part.offset,
-                    part.length,
-                )
-            h3_data(out, key, id, tail.to_bytes())
+                if not h3_body_piece(sink, part.head.to_bytes())
+                    return sent
+                sent += part.head.byte_len()
+                copied := h3_copy(sink, fd, p, part.offset, part.length)
+                sent += copied.0
+                if not copied.1
+                    return sent
+            if not h3_body_piece(sink, tail.to_bytes())
+                return sent
             return sent + tail.byte_len()
         msg.Body.Stream(src) =>
             next := src.next
@@ -936,21 +1025,26 @@ fn h3_body(out Channel[H3Out], key str, id int, body msg.Body, skip bool) int
                     return sent
                 if piece.len() == 0
                     break
-                h3_data(out, key, id, piece)
+                if not h3_body_piece(sink, piece)
+                    done(false)
+                    return sent
                 sent += piece.len()
             done(true)
             return sent
     0
 
-fn h3_copy(out Channel[H3Out], key str, id int, fd int, p str, off int, n int) int
+## Sends `n` bytes of file `fd` from `off`; gives the bytes sent, and false
+## when the stream is gone or the file is short.
+fn h3_copy(sink H3Sink, fd int, p str, off int, n int)(int, bool)
     mut at := off
     mut left := n
     while left > 0
         want := if left < 65536 then left else 65536
-        b := fs.fd_read(fd, p, at, want) else return n - left
+        b := fs.fd_read(fd, p, at, want) else return (n - left, false)
         if b.len() == 0
-            break
-        h3_data(out, key, id, b)
+            return (n - left, false)
+        if not h3_body_piece(sink, b)
+            return (n - left, false)
         at += b.len()
         left -= b.len()
-    n - left
+    (n, true)

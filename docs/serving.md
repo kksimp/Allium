@@ -661,6 +661,13 @@ again what its two oldest unacknowledged packets carried, past the
 congestion window, rather than everything in flight; the rest waits for an
 acknowledgement or for loss detection.
 
+An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
+backend's reply, 64 KiB at a time, and only while less than 256 KiB of the
+reply waits to be sent. A large download holds about that much memory, not
+the whole file, and a backend that answers faster than the client reads is
+slowed to the client's pace. When the client cancels the request or goes
+away, Allium stops reading.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and
