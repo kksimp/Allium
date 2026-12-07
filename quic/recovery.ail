@@ -73,6 +73,10 @@ pub struct Recovery
     ## it starts a new one), or -1.
     pub recovery_start int = -1
     pub pto_count int = 0
+    ## The path's datagram size (max_datagram_size): the window grows by
+    ## one of these a round trip in congestion avoidance, and never goes
+    ## below two (RFC 9002 7.3.3, 7.2).
+    pub mss int = 1200
 
 ## A number space's recovery state before anything was sent.
 pub fn recovery() Recovery
@@ -191,14 +195,14 @@ fn Recovery.on_acked_cc(mut self, p Sent)
     if self.cwnd < self.ssthresh
         self.cwnd += p.size
     else
-        self.cwnd += MAX_DATAGRAM * p.size / self.cwnd
+        self.cwnd += self.mss * p.size / self.cwnd
 
 fn Recovery.on_congestion(mut self, sent_at int, now int)
     if self.recovery_start >= 0 and sent_at <= self.recovery_start
         return
     self.recovery_start = now
     self.ssthresh = self.cwnd / 2
-    floor := 2 * MAX_DATAGRAM
+    floor := 2 * self.mss
     self.cwnd = if self.ssthresh > floor then self.ssthresh else floor
 
 fn in_ranges(pn int, ranges List[AckRange]) bool
@@ -250,3 +254,14 @@ fn in_ranges(pn int, ranges List[AckRange]) bool
     got := rc.on_ack([AckRange(lo: 3, hi: 3)], 0, 25000, true, 50000)
     assert_eq([p.pn for p in got.lost], [0])
     assert_eq(rc.cwnd, 12000 + 1200)
+
+@test fn congestion_avoidance_grows_by_the_path_datagram()
+    mut rc := recovery()
+    rc.mss = 1452
+    rc.cwnd = 14520
+    rc.ssthresh = 14520
+    for pn in 0..10
+        rc.on_sent(Sent(pn: pn, at_us: pn, size: 1452, ack_eliciting: true))
+    _ := rc.on_ack([AckRange(lo: 0, hi: 9)], 0, 25000, true, 50000)
+    # A window's worth acknowledged: about one 1452-byte datagram more.
+    assert(rc.cwnd > 14520 + 1300 and rc.cwnd <= 14520 + 1452)
