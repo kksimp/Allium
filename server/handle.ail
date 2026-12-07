@@ -33,13 +33,13 @@ pub struct Target
 pub fn target_of(ctx Ctx, req msg.Request) Target
     si := ctx.port.site_for(req.host)
     if si < 0
-        return Target(site: si, chosen: route.Chosen(settings: []))
+        return Target(site: si, chosen: route.Chosen())
     Target(site: si, chosen: ctx.plan.sites[si].root.choose(req))
 
 ## The largest body the route accepts (`max_body`; 1 MiB by default, as
 ## nginx).
-pub fn max_body(t Target) int
-    st := config.find(t.chosen.settings, "max_body") else return DEFAULT_MAX_BODY
+pub fn max_body(t Target, live Live) int
+    st := config.find(live.plan.routes[route_of(t, live)], "max_body") else return DEFAULT_MAX_BODY
     st.size("size", DEFAULT_MAX_BODY)
 
 pub DEFAULT_MAX_BODY := 1048576
@@ -106,7 +106,7 @@ fn rerouted(ctx Ctx, first msg.Request, first_t Target, r0 msg.Reply) msg.Reply
 ## rewrites loop.
 fn answer_once(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
     if first_t.site >= 0
-        if next := mw.rewrite(first_t.chosen.settings, first)
+        if next := mw.rewrite(ctx.plan.routes[first_t.chosen.id], first)
             if next.target != first.target
                 return rewritten(ctx, first, first_t, start)
     answer_routed(ctx, first, first_t)
@@ -118,7 +118,7 @@ fn rewritten(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
     mut t := first_t
     mut rounds := start
     while t.site >= 0
-        next := mw.rewrite(t.chosen.settings, req) else break
+        next := mw.rewrite(ctx.plan.routes[t.chosen.id], req) else break
         if next.target == req.target
             break
         rounds += 1
@@ -137,26 +137,26 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
     v := route.Vars(
         req: req,
         captures: t.chosen.captures,
-        root: text_setting(t.chosen.settings, "root", "path", ""),
+        root: text_setting(ctx.plan.routes[t.chosen.id], "root", "path", ""),
     )
-    if not req.internal and on_setting(t.chosen.settings, "internal")
+    if not req.internal and on_setting(ctx.plan.routes[t.chosen.id], "internal")
         return msg.error_page(404)
     mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
     if _ := r.tunnel
         return r
     if r.reroute != ""
         return r
-    if to := accel_target(t.chosen.settings, r)
+    if to := accel_target(ctx.plan.routes[t.chosen.id], r)
         r.reroute = to
         return r
     user := r.user
-    r = mw.error_pages(t.chosen.settings, req, v, r)
+    r = mw.error_pages(ctx.plan.routes[t.chosen.id], req, v, r)
     r.user = user
-    if c := config.find(t.chosen.settings, "cors")
+    if c := config.find(ctx.plan.routes[t.chosen.id], "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
-    replace_body(req, t.chosen.settings, mut r)
-    finish(req, t.chosen.settings, ctx.files, mut r)
+    replace_body(req, ctx.plan.routes[t.chosen.id], mut r)
+    finish(req, ctx.plan.routes[t.chosen.id], ctx.files, mut r)
     r
 
 fn on_setting(s List[config.Setting], name str) bool
@@ -218,34 +218,34 @@ fn to_https(req msg.Request) msg.Reply
 ## Access rules, CORS preflights, authentication, rate limits, host
 ## redirects, then the handler.
 fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site str) msg.Reply
-    if not allowed(ch.settings, first)
+    if not allowed(ctx.plan.routes[ch.id], first)
         return msg.error_page(403)
-    if r := mw.country_refusal(ch.settings, first)
+    if r := mw.country_refusal(ctx.plan.routes[ch.id], first)
         return r
-    if r := method_refusal(ch.settings, first)
+    if r := method_refusal(ctx.plan.routes[ch.id], first)
         return r
-    if r := maintenance_reply(ch.settings)
+    if r := maintenance_reply(ctx.plan.routes[ch.id])
         return r
-    if c := config.find(ch.settings, "crawlers")
+    if c := config.find(ctx.plan.routes[ch.id], "crawlers")
         if r := ai.screen_crawlers(ctx.ai, c, first)
             return r
-    if c := config.find(ch.settings, "cors")
+    if c := config.find(ctx.plan.routes[ch.id], "cors")
         if mw.is_preflight(first)
             if origin := mw.origin_allowed(c, first)
                 return mw.preflight(c, first, origin)
-    user := match mw.authenticate(ctx.auth, ch.settings, first)
+    user := match mw.authenticate(ctx.auth, ctx.plan.routes[ch.id], first)
         mw.Outcome.Refuse(r) => return r
         mw.Outcome.Pass(u) => u
     if user == first.user
         # Nothing changed: no copies of the request.
-        mut r := after_auth(ctx, first, ch.settings, vars, site)
+        mut r := after_auth(ctx, first, ctx.plan.routes[ch.id], vars, site)
         r.user = user
         return r
     mut req := first
     req.user = user
     mut v := vars
     v.req = req
-    mut r := after_auth(ctx, req, ch.settings, v, site)
+    mut r := after_auth(ctx, req, ctx.plan.routes[ch.id], v, site)
     r.user = req.user
     r
 

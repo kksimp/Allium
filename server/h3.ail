@@ -909,7 +909,7 @@ fn h3_prepare(
 fn h3_limit(fields List[http2.Field], peer str, index int, sh Shared) int
     live := sh.live.get()
     prepared := h3_prepare(live, fields, peer, index, sh) else return -1
-    max_body(target_of(prepared.0, prepared.1))
+    max_body(target_of(prepared.0, prepared.1), live)
 
 ## Answers a request whose body is over its route's `max_body`.
 fn h3_too_large(sink H3Sink)
@@ -928,7 +928,7 @@ fn h3_answer(fields List[http2.Field], body bytes, peer str, index int, sh Share
         return
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
-    if body.len() > max_body(t)
+    if body.len() > max_body(t, live)
         h3_reply(sink, req.method, msg.error_page(413))
         return
     req.body = body

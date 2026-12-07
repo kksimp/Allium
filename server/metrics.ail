@@ -25,10 +25,14 @@ BUCKETS := [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 
 ## Counters shared by every connection, kept across reloads.
 pub struct Metrics
-    ## `site|code` to request count.
-    codes Mutex[Map[str, int]]
-    sites Mutex[Map[str, Hist]]
+    ## One lock for both maps, so a request takes it once.
+    counts Mutex[Counts]
     started_ms int
+
+struct Counts
+    ## `site|code` to request count.
+    codes Map[str, int] = {}
+    sites Map[str, Hist] = {}
 
 ## One site's duration histogram and byte count.
 struct Hist
@@ -39,11 +43,7 @@ struct Hist
     bytes Atomic[int]
 
 pub fn new_metrics() Metrics
-    Metrics(
-        codes: Mutex(Map[str, int]()),
-        sites: Mutex(Map[str, Hist]()),
-        started_ms: time.now_ms(),
-    )
+    Metrics(counts: Mutex(Counts()), started_ms: time.now_ms())
 
 fn new_hist() Hist
     Hist(
@@ -56,33 +56,32 @@ fn new_hist() Hist
 ## Counts one answered request.
 pub fn count(m Metrics, site str, status int, ms float, sent int)
     key := "{site}|{status}"
-    with m.codes as mut codes
-        codes[key] = (codes.get(key) else 0) + 1
-    mut h := new_hist()
-    with m.sites as mut sites
-        if got := sites.get(site)
-            h = got
-        else
-            sites[site] = h
     secs := ms / 1000.0
-    for i in 0..BUCKETS.len()
-        if secs <= BUCKETS[i]
-            h.buckets[i].add(1)
-    h.sum_us.add((ms * 1000.0).to_int())
-    h.count.add(1)
-    h.bytes.add(sent)
+    # In place, under one lock: nothing is copied and no histogram is made
+    # unless the site is new.
+    with m.counts as mut c
+        c.codes[key] = (c.codes.get(key) else 0) + 1
+        if not c.sites.contains(site)
+            c.sites[site] = new_hist()
+        for i in 0..BUCKETS.len()
+            if secs <= BUCKETS[i]
+                c.sites[site].buckets[i].add(1)
+        c.sites[site].sum_us.add((ms * 1000.0).to_int())
+        c.sites[site].count.add(1)
+        c.sites[site].bytes.add(sent)
 
 ## The text of a scrape.
 pub fn render(m Metrics, inflight int, reloads int, pool proxy.Pool) str
     mut out := List[str]()
     out.push("# HELP allium_requests_total Requests answered, by site and status.")
     out.push("# TYPE allium_requests_total counter")
-    codes := m.codes.get()
+    counts := m.counts.get()
+    codes := counts.codes
     for key in codes.keys().sorted()
         bar := key.rfind("|") else continue
         n := codes.get(key) else 0
         out.push("allium_requests_total\{site=\"{esc(key.slice(0, bar))}\",code=\"{key.slice(bar + 1, key.len())}\"} {n}")
-    sites := m.sites.get()
+    sites := counts.sites
     names := sites.keys().sorted()
     out.push("# HELP allium_request_duration_seconds Time from the request head to the reply written.")
     out.push("# TYPE allium_request_duration_seconds histogram")

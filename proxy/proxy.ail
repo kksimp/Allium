@@ -215,12 +215,13 @@ pub fn forward(
             if not err.retry
                 break
             continue
-        note_success(pool, b)
-        if said := (pool.groups.get()).get(g.name)
-            if said.said != ""
-                say_group(pool, g.name, "")
         took := time.mono_ns() - began
-        note_time(pool, b, took / 1000)
+        note_answer(pool, b, took / 1000)
+        mut said := false
+        with pool.groups as mut m
+            said = m.contains(g.name) and m[g.name].said != ""
+        if said
+            say_group(pool, g.name, "")
         note_outcome(pool, g, r.status >= 500)
         r.upstream_status = r.status
         r.upstream_ms = took.to_float() / 1000000.0
@@ -598,12 +599,10 @@ fn tokens_of(hs List[msg.Header], name str) List[str]
 fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
     mut got := List[net.Conn]()
     k := pool_key(b)
+    # In place: `idle[k].pop()` takes one connection without copying the list.
     with idle_shard(pool, k) as mut idle
-        if list := idle.get(k)
-            if list.len() > 0
-                mut l := list
-                c := l.pop() else unreachable("checked")
-                idle[k] = l
+        if idle.contains(k)
+            if c := idle[k].pop()
                 got.push(c)
     if got.len() > 0
         return got[0]
@@ -640,10 +639,8 @@ fn finish_conn(pool Pool, b Backend, conn net.Conn, reuse bool)
     mut kept := false
     k := pool_key(b)
     with idle_shard(pool, k) as mut idle
-        mut l := idle.get(k) else List[net.Conn]()
-        if l.len() < b.keep
-            l.push(conn)
-            idle[k] = l
+        if not idle.contains(k) or idle[k].len() < b.keep
+            idle.push(k, conn)
             kept = true
     if not kept
         conn.close()
@@ -724,16 +721,14 @@ fn body_done(pool Pool, b Backend, st ref Up, ok bool)
 ## Counts a request in flight to `b` (for least-conn).
 fn begin(pool Pool, b Backend)
     with pool.stats as mut m
-        mut s := m.get(b.key) else Stat()
-        s.active += 1
-        m[b.key] = s
+        if not m.contains(b.key)
+            m[b.key] = Stat()
+        m[b.key].active += 1
 
 fn end(pool Pool, b Backend)
     with pool.stats as mut m
-        mut s := m.get(b.key) else Stat()
-        if s.active > 0
-            s.active -= 1
-        m[b.key] = s
+        if m.contains(b.key) and m[b.key].active > 0
+            m[b.key].active -= 1
 
 ## Passive health: a run of failures marks the backend down for a while.
 fn note_failure(pool Pool, g Group, b Backend)

@@ -33,8 +33,8 @@ pub struct Check
 pub fn checks_of(plan route.Plan, pool Pool) List[Check]
     mut out := List[Check]()
     mut seen := Set[str]()
-    for s in plan.sites
-        collect(s.root, pool, mut out, mut seen)
+    for settings in plan.routes
+        collect(settings, pool, mut out, mut seen)
     for d in discoveries(pool)
         out.push(Check(
             key: "discover {d.upstream} {d.name}",
@@ -62,8 +62,8 @@ pub fn stream_checks(streams List[config.Stream], pool Pool) List[Check]
                         out.push(c)
     out
 
-fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
-    for st in n.settings
+fn collect(settings List[config.Setting], pool Pool, mut out List[Check], mut seen Set[str])
+    for st in settings
         if st.name == "proxy" or st.name == "mcp"
             g := group_of(pool, st)
             if h := config.find(g.opts, "health")
@@ -73,8 +73,6 @@ fn collect(n route.Node, pool Pool, mut out List[Check], mut seen Set[str])
                         c.load_header = load_header_of(g.opts) else ""
                         c.opts = g.opts
                         out.push(c)
-    for c in n.children
-        collect(c, pool, mut out, mut seen)
 
 fn check_for(b Backend, h config.Setting) Check
     Check(

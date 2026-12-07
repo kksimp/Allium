@@ -10,6 +10,9 @@ pub struct Plan
     pub sites List[Site] = []
     pub global List[config.Setting] = []
     pub upstreams List[config.Upstream] = []
+    ## Every route's settings, by `Node.id` (`Chosen.id`); the first is
+    ## empty, for a request no site takes.
+    pub routes List[List[config.Setting]] = [[]]
 
 ## One listening port and the hosts it answers.
 pub struct Port
@@ -91,6 +94,16 @@ pub struct Site
     pub root Node
     pub hosts List[str] = []
 
+## Gives `n` and the nodes under it their places in `routes`, and moves
+## their settings there: the plan keeps one copy of them, so copying a plan
+## (once per connection) copies them once.
+fn number(mut n Node, mut routes List[List[config.Setting]])
+    n.id = routes.len()
+    routes.push(n.settings)
+    n.settings = []
+    for i in 0..n.children.len()
+        number(mut n.children[i], mut routes)
+
 ## Builds the plan for `c`. Fails with a message when the configuration asks
 ## for something the server can't do yet, or two sites claim one port in
 ## different ways.
@@ -98,7 +111,8 @@ pub fn build_plan(c config.Config) Plan ! str
     mut p := Plan(global: c.global, upstreams: c.upstreams)
     for si in 0..c.sites.len()
         s := c.sites[si]
-        root := compile_site(s, c.chains)?
+        mut root := compile_site(s, c.chains)?
+        number(mut root, mut p.routes)
         p.sites.push(Site(
             name: s.addresses[0].text,
             root: root,
@@ -331,25 +345,25 @@ pub fn Plan.setting(self, name str) config.Setting?
     )?
     p := build_plan(c)?
     root := p.sites[0].root
-    assert_eq(body_for(root, "/"), "site")
-    assert_eq(body_for(root, "/api/x"), "api")
-    assert_eq(body_for(root, "/api/admin/x"), "admin")
-    assert_eq(body_for(root, "/api/login"), "login")
-    assert_eq(body_for(root, "/img/cat.png"), "png")
+    assert_eq(body_for(p, root, "/"), "site")
+    assert_eq(body_for(p, root, "/api/x"), "api")
+    assert_eq(body_for(p, root, "/api/admin/x"), "admin")
+    assert_eq(body_for(p, root, "/api/login"), "login")
+    assert_eq(body_for(p, root, "/img/cat.png"), "png")
     ch := root.choose(req_for("/img/cat.png"))
     assert_eq(ch.captures, ["/img/cat.png", "cat"])
     mut beta := req_for("/api/x")
     beta.headers = [msg.Header(name: "x-beta", value: "1")]
-    assert_eq(text_of(root.choose(beta)), "beta")
+    assert_eq(text_of(p, root.choose(beta)), "beta")
 
 fn req_for(path str) msg.Request
     msg.Request(method: "GET", target: path, path: path, query: "", version: "HTTP/1.1")
 
-fn body_for(root Node, path str) str
-    text_of(root.choose(req_for(path)))
+fn body_for(p Plan, root Node, path str) str
+    text_of(p, root.choose(req_for(path)))
 
-fn text_of(ch Chosen) str
-    s := config.find(ch.settings, "respond") else return "?"
+fn text_of(p Plan, ch Chosen) str
+    s := config.find(p.routes[ch.id], "respond") else return "?"
     s.text("body", "")
 
 @test fn reads_dns_providers()
