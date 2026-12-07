@@ -40,6 +40,8 @@ pub struct Port
     ## Whether a site there has `http3_retry on`: every new QUIC client
     ## gets a Retry first.
     pub http3_retry bool = false
+    ## Whether a site there has `http3_congestion bbr`.
+    pub http3_bbr bool = false
 
 pub struct Wild
     pub suffix str
@@ -122,6 +124,9 @@ pub fn build_plan(c config.Config) Plan ! str
                 if r := s.setting("http3_retry")
                     if r.on("bool", false)
                         p.ports[pi].http3_retry = true
+                if cc := s.setting("http3_congestion")
+                    if cc.text("control", "newreno") == "bbr"
+                        p.ports[pi].http3_bbr = true
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
                 _ := p.ports[pi].set_client_ca(tls_set)?
                 _ := p.ports[pi].set_ciphers(tls_set)?
@@ -310,6 +315,28 @@ pub fn Plan.setting(self, name str) config.Setting?
     assert_eq(plain.site_for("plain.test"), 3)
     other := p.ports.find(|x| x.port == 8080)?
     assert_eq(other.site_for("whatever"), 2)
+
+@test fn http3_settings_reach_their_port()
+    c := config.parse(
+        """
+        example.com
+            tls /c.pem /k.pem
+            http3 on
+            http3_retry on
+            http3_congestion bbr
+            respond 200
+        example.org:8443
+            tls /c.pem /k.pem
+            http3 on
+            respond 200
+        """,
+        "t.conf",
+    )?
+    p := build_plan(c)?
+    a := p.ports.find(|x| x.port == 443)?
+    assert(a.http3 and a.http3_retry and a.http3_bbr)
+    b := p.ports.find(|x| x.port == 8443)?
+    assert(b.http3 and not b.http3_retry and not b.http3_bbr)
 
 @test fn routes_follow_the_precedence_rules()
     c := config.parse(

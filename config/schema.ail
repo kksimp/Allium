@@ -117,6 +117,7 @@ fn all_specs() List[Spec]
         s("http2", "S", ["bool"], "Whether HTTP/2 is offered (on by default with TLS)."),
         s("http3", "S", ["bool"], "Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new)."),
         s("http3_retry", "S", ["bool"], "Check every new HTTP/3 client's address with a QUIC Retry first (one more round trip); off, Retry is used only while many handshakes are pending."),
+        s("http3_congestion", "S", ["control:newreno|bbr"], "HTTP/3's congestion control: newreno (the default) backs off on every loss; bbr paces at the bandwidth it measures, so random loss slows it less."),
         s("hsts", "S", ["max_age:duration|off"], "Send Strict-Transport-Security with this max-age."),
         # Handlers.
         s("root", "SRA", ["path"], "The directory files are served from."),
