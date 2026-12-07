@@ -112,6 +112,13 @@ struct Live
 ## handshake (which runs inside `accept`) does not hold up the others.
 ACCEPTORS := 4
 
+## The acceptors per listener here. On Windows a task waiting on the network
+## keeps its thread (AIL tasks park on I/O only on Linux and macOS) and the
+## pool has 64 threads, so four per listener used them all on a server with
+## a dozen ports, and accepted connections then waited forever for a thread.
+fn acceptors() int
+    if (env.get("OS") else "") == "Windows_NT" then 1 else ACCEPTORS
+
 ## The settings every implemented feature reads. Anything else in a
 ## configuration stops `allium run` with its line, so a setting that is
 ## parsed but not built yet can never be silently ignored (spec 1,
@@ -570,7 +577,7 @@ fn serve(
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
-        for _ in 0..ACCEPTORS
+        for _ in 0..acceptors()
             g.add(spawn stream_accept_loop(s, sh))
     for u in udps
         g.add(spawn udp_loop(u, sh))
@@ -589,7 +596,7 @@ fn serve(
     for f in logs.files
         g.add(spawn writer(f))
     for o in opened
-        for _ in 0..ACCEPTORS
+        for _ in 0..acceptors()
             g.add(spawn accept_loop(o.l, o.index, sh))
         if wants_demand(plan.ports[o.index])
             g.add(spawn demand_loop(o.l, o.index, c, sh))
