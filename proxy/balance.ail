@@ -30,7 +30,7 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
     if si := sticky_pick(g, live, req)
         return g.backends[si]
     i := match policy.0
-        "least-conn" => least(g, live, stats, now)
+        "least-conn" => least(pool, g, live, stats, now)
         "least-time" => least_time(g, live, stats, now)
         "queue-depth" => shortest_queue(g, live, stats, now)
         "first" => live[0]
@@ -73,9 +73,10 @@ fn smooth(pool Pool, g Group, live List[int], now int) int
     best
 
 ## The live backend with the fewest requests in flight per unit of weight;
-## ties go round the list.
-fn least(g Group, live List[int], stats Map[str, Stat], now int) int
-    mut best := live[0]
+## ties are shared by weighted round-robin, as nginx's `least_conn` does, so
+## an idle group still spreads its requests by weight.
+fn least(pool Pool, g Group, live List[int], stats Map[str, Stat], now int) int
+    mut best := List[int]()
     mut best_load := -1.0
     ramp := ramp_of(g.opts)
     for i in live
@@ -84,8 +85,12 @@ fn least(g Group, live List[int], stats Map[str, Stat], now int) int
         load := s.active.to_float() / weight_now(b, s, now, ramp).to_float()
         if best_load < 0.0 or load < best_load
             best_load = load
-            best = i
-    best
+            best = [i]
+        elif load == best_load
+            best.push(i)
+    if best.len() == 1
+        return best[0]
+    smooth(pool, g, best, now)
 
 ## How long a backend's load report counts (`balance queue-depth`).
 pub LOAD_FRESH_MS := 10000

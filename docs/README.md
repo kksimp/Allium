@@ -11,7 +11,8 @@ Start with the [README](../README.md) for what Allium is and where it stands.
 | [proxy.md](proxy.md) | proxy to backends: balancing, retries, health checks, connection reuse and the headers sent |
 | [ai.md](ai.md) | run Allium as an AI gateway: token streams, model backends, token quotas, the semantic cache, the MCP gateway and AI crawler controls |
 | [assistant.md](assistant.md) | understand a configuration or a single request with `allium explain`, and get settings for a goal or a review with `allium suggest` |
-| [nginx-import.md](nginx-import.md) | move from nginx with `allium import`, and see what maps to what |
+| [nginx-import.md](nginx-import.md) | move from nginx with `allium import`, see what maps to what, and how the conversion is checked against nginx |
+| [../examples/](../examples/README.md) | start from a complete configuration: a static HTTPS site, a single-page app with an API, a load balancer, a PHP site, a stream proxy |
 | [development.md](development.md) | build Allium, run its tests, find your way around the code, and contribute |
 | [extensions.md](extensions.md) | add your own middleware or configuration provider in AIL, and build an Allium that includes it |
 | [admin-api.md](admin-api.md) | read, check, apply and roll back the configuration of a running server, and see its status |

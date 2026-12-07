@@ -12,6 +12,7 @@
 ##     /mcp         an MCP server with the tools search and delete
 ##     /proxied     the PROXY protocol line the connection began with
 ##     /conn        the address the connection came from (to see reuse)
+##     .../slow     JSON as for anything, after 1.5 seconds
 ##     /tp          the traceparent header it got
 ##     /v1/traces   an OTLP/HTTP collector: appends each body to TRACES
 ##     /.well-known/openid-configuration, /authorize, /token
@@ -204,6 +205,8 @@ fn answer(
     length int,
     sick Atomic[bool],
 ) bool ! net.NetError
+    if path.ends_with("/slow")
+        time.sleep_ms(1500)
     if path == "/sick"
         sick.store(true)
     if path == "/well"

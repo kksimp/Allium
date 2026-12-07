@@ -44,22 +44,43 @@ pub fn max_body(t Target) int
 
 pub DEFAULT_MAX_BODY := 1048576
 
-## More rewrites than this for one request is a loop: `500`.
+## More rewrites and internal redirects than this for one request is a
+## loop: `500`, as nginx answers.
 MAX_REWRITES := 10
 
-## The reply to `req` (body read), which arrived on `ctx.port`.
+## The reply to `req` (body read), which arrived on `ctx.port`. A reply
+## that is an internal redirect (`try`, an index file) routes the request
+## again with its new target.
 pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
     mut req := first
     mut t := first_t
-    # Rewrites change the path, then the route is chosen again for it.
     mut rounds := 0
+    while true
+        r := answer_once(ctx, req, t, rounds) else return msg.error_page(500)
+        if r.reroute == ""
+            return r
+        rounds += 1
+        if rounds > MAX_REWRITES
+            io.eprint("allium: internal redirect loop at {req.target} (from {req.uri()})")
+            return msg.error_page(500)
+        req = mw.redirected(req, r.reroute)
+        t = target_of(ctx, req)
+    msg.error_page(500)
+
+## One pass of `answer`: rewrites, then the chosen route's reply. None when
+## rewrites loop.
+fn answer_once(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
+    mut req := first
+    mut t := first_t
+    # Rewrites change the path, then the route is chosen again for it.
+    mut rounds := start
     while t.site >= 0
         next := mw.rewrite(t.chosen.settings, req) else break
         if next.target == req.target
             break
         rounds += 1
         if rounds > MAX_REWRITES
-            return msg.error_page(500)
+            return none
         req = next
         t = target_of(ctx, req)
     if t.site == route.REDIRECT
@@ -74,6 +95,8 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
     s := t.chosen.settings
     mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
     if _ := r.tunnel
+        return r
+    if r.reroute != ""
         return r
     user := r.user
     r = mw.error_pages(s, req, v, r)
@@ -124,9 +147,10 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site 
 fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars, site str) msg.Reply
     mut req := first
     mut v := v0
-    verdict := mw.check_all(ctx.lim, s, req)
+    # A request routed again by an internal redirect was counted already.
+    verdict := if req.internal then mw.Verdict() else mw.check_all(ctx.lim, s, req)
     if not verdict.ok
-        mut r := msg.error_page(429)
+        mut r := msg.error_page(verdict.status)
         r.set("retry-after", "{verdict.retry_s}")
         return r
     if verdict.delay_ms > 0
@@ -291,7 +315,9 @@ fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Option
     if idx := config.find(s, "index")
         o.index = idx.texts("names")
     if t := config.find(s, "try")
-        o.try = t.texts("paths")
+        # `try off` turns off a `try` this route would inherit.
+        paths := t.texts("paths")
+        o.try = if paths == ["off"] then [] else paths
     for c in h.children
         match c.name
             "browse" => o.browse = c.on("bool", false)
@@ -318,6 +344,8 @@ fn finish(req msg.Request, s List[config.Setting], mut r msg.Reply)
         name := h.text("name", "")
         if n := name.strip_prefix("-")
             r.remove(n.to_lower())
+        elif n := name.strip_prefix("+")
+            r.add(n.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
         else
             r.set(name.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
     if c := config.find(s, "compress")
