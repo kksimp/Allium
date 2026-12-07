@@ -80,8 +80,17 @@ fn get(path str, query str) msg.Request
     assert_eq(a.uri(), "/old/a/b")
 
 @test fn internal_redirects()
-    first := msg.Request(method: "GET", target: "/a?x=1", path: "/a", query: "x=1", version: "HTTP/1.1")
+    first := msg.Request(
+        method: "GET",
+        target: "/a?x=1",
+        path: "/a",
+        query: "x=1",
+        version: "HTTP/1.1",
+    )
     a := redirected(first, "/index.php?x=1&y")
-    assert_eq((a.path, a.query, a.target, a.uri()), ("/index.php", "x=1&y", "/index.php?x=1&y", "/a?x=1"))
+    assert_eq(
+        (a.path, a.query, a.target, a.uri()),
+        ("/index.php", "x=1&y", "/index.php?x=1&y", "/a?x=1"),
+    )
     b := redirected(a, "/index.html")
     assert_eq((b.path, b.query, b.target, b.uri()), ("/index.html", "", "/index.html", "/a?x=1"))

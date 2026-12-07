@@ -150,7 +150,10 @@ fn go(o Options, r msg.Request) msg.Reply
     dir := test.temp_dir()
     site(dir)?
     mut o := opts(dir)
-    assert_eq(serve(req("/sub/", []), o, route.Vars(req: req("/sub/", []))).reroute, "/sub/index.html")
+    assert_eq(
+        serve(req("/sub/", []), o, route.Vars(req: req("/sub/", []))).reroute,
+        "/sub/index.html",
+    )
     mut q := req("/sub/", [])
     q.query = "a=1"
     assert_eq(serve(q, o, route.Vars(req: q)).reroute, "/sub/index.html?a=1")
