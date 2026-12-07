@@ -17,6 +17,7 @@ pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
 # Paths are E:/... already, so Git Bash must not rewrite arguments such as
 # `-subj /CN=localhost` or `/ws` into Windows paths.
 [ -n "$windows" ] && export MSYS_NO_PATHCONV=1
+[ -n "$windows" ] && [ -n "${AIL_SRC:-}" ] && export AIL_SRC="$(cygpath -m "$AIL_SRC")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"

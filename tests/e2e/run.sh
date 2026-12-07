@@ -18,6 +18,7 @@ pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
 # Paths are E:/... already, so Git Bash must not rewrite arguments such as
 # `-subj /CN=localhost` or `/ws` into Windows paths.
 [ -n "$windows" ] && export MSYS_NO_PATHCONV=1
+[ -n "$windows" ] && [ -n "${AIL_SRC:-}" ] && export AIL_SRC="$(cygpath -m "$AIL_SRC")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"
@@ -388,10 +389,33 @@ expect() { # NAME ACTUAL EXPECTED
 }
 code() { curl_ -o /dev/null -w '%{http_code}' "$@"; }
 H="http://127.0.0.1:$http"
+# What this curl can do: HTTP/2, and PEM files for --cacert and --cert
+# (Windows' own curl uses Schannel, which has neither). A check that needs
+# what it lacks is skipped and counted.
+skipped=0
+has_h2=""; curl -V | grep -q 'HTTP2' && has_h2=1
+has_pem=""; curl -V | head -n 1 | grep -q 'Schannel' || has_pem=1
+need() { # h2|pem, then the check
+    local what="$1"; shift
+    case "$what" in
+        h2) [ -n "$has_h2" ] && { "$@"; return; } ;;
+        pem) [ -n "$has_pem" ] && { "$@"; return; } ;;
+    esac
+    skipped=$((skipped + 1))
+}
+# "CODE LOCATION" of a redirect, LOCATION made absolute, from the header
+# itself (a curl's own %{redirect_url} can come out empty).
+redirect_of() {
+    local out loc
+    out="$(curl_ -o /dev/null -D - -w 'CODE %{http_code}' "$@" | tr -d '\r')"
+    loc="$(printf '%s\n' "$out" | grep -i '^location:' | head -n 1 | cut -d' ' -f2-)"
+    case "$loc" in /*) loc="$(printf '%s' "${@: -1}" | grep -o '^[a-z]*://[^/]*')$loc" ;; esac
+    echo "${out##*CODE } $loc"
+}
 
 # Static files.
 expect "index" "$(curl_ "$H/")" "<h1>home</h1>"
-expect "directory redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/sub")" "301 $H/sub/"
+expect "directory redirect" "$(redirect_of "$H/sub")" "301 $H/sub/"
 expect "hidden file" "$(code "$H/.env")" "404"
 expect "traversal" "$(code --path-as-is "$H/../../etc/passwd")" "400"
 expect "range" "$(curl_ -r 0-4 "$H/big.txt")" "aaaaa"
@@ -400,7 +424,7 @@ expect "if-none-match" "$(code -H "If-None-Match: $etag" "$H/index.html")" "304"
 expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' -f2)" "yes"
 expect "deny" "$(code "$H/private/x")" "403"
 expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
-expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+expect "redirect" "$(redirect_of "$H/old")" "302 $H/new"
 expect "named route file" "$(curl_ "$H/named/here.txt")" "here"
 expect "named route" "$(curl_ "$H/named/gone?x=1")" "named /named/gone?x=1"
 expect "named route by path" "$(code "$H/@named")" "404"
@@ -555,7 +579,7 @@ expect "streamed upload over max_body" "$(code -X POST --data-binary @"$work/big
 expect "streamed chunked upload over max_body" "$(code -X POST -H 'Transfer-Encoding: chunked' --data-binary @"$work/big.bin" "$H/upload/x")" "413"
 expect "keep-alive after a streamed upload" "$(curl_ -X POST --data-binary @"$work/up.bin" "$H/upload/a" -o /dev/null --next -s "$H/upload/b" | grep -o '"path":"[^"]*"')" '"path":"/upload/b"'
 expect "forwarded header" "$(curl_ "$H/rfc7239/x" | python3 -c 'import json,sys; print(json.load(sys.stdin)["fwd"])')" "for=127.0.0.1;proto=http;host=\"127.0.0.1:$http\""
-expect "oidc redirects to the provider" "$(curl_ -o /dev/null -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
+need h2 expect "oidc redirects to the provider" "$(curl_ -o /dev/null -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
 expect "oidc login" "$(curl_ -L -c "$work/jar" -b "$work/jar" "$H/sso/page")" "hi alice@test"
 expect "oidc session" "$(curl_ -b "$work/jar" "$H/sso/other")" "hi alice@test"
 expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/other")" "302"
@@ -618,13 +642,13 @@ expect "health check" "$names" "one "
 curl_ -o /dev/null "http://127.0.0.1:$b2/well"
 
 # Cleartext HTTP/2 (h2c with prior knowledge) beside HTTP/1.1.
-expect "h2c" "$(curl_ --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "2 200"
-expect "h2c proxy" "$(curl_ --http2-prior-knowledge "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
+need h2 expect "h2c" "$(curl_ --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "2 200"
+need h2 expect "h2c proxy" "$(curl_ --http2-prior-knowledge "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
 expect "h1 beside h2c" "$(curl_ --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "1.1 200"
 # h2c by Upgrade: the request that asks is answered on stream 1, and the
 # connection goes on as HTTP/2.
-expect "h2c upgrade" "$(curl_ --http2 -o /dev/null -o /dev/null -w '%{http_version} %{num_connects} ' "$H/" "$H/index.html")" "2 1 2 0 "
-expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":[0-9]*')" '"got":3'
+need h2 expect "h2c upgrade" "$(curl_ --http2 -o /dev/null -o /dev/null -w '%{http_version} %{num_connects} ' "$H/" "$H/index.html")" "2 1 2 0 "
+need h2 expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":[0-9]*')" '"got":3'
 
 # WebSocket proxying.
 expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
@@ -637,12 +661,12 @@ expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
-expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "2 200"
+need h2 expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "2 200"
 expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
-expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
-expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+need h2 expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
+need h2 expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
 # Two streams on one connection: the quick one is answered while the slow one waits on its backend.
-expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o /dev/null -o /dev/null -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
+need h2 expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o /dev/null -o /dev/null -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
 for _ in $(seq 50); do echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -q 'Cert Status: good' && break; sleep 0.1; done
 expect "ocsp stapling" "$(echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -o 'Cert Status: good')" "Cert Status: good"
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
@@ -756,14 +780,14 @@ pp_get() { # HEADER-PRINTF-FORMAT
 }
 expect "site proxy protocol v1" "$(pp_get 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 80\r\n')" "198.51.100.7"
 expect "site proxy protocol v2" "$(pp_get '\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\xcb\x00\x71\x09\x0a\x00\x00\x01\x9c\x40\x00\x50')" "203.0.113.9"
-expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
+need h2 expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
 expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
 # Client certificates (client_ca).
 M="https://localhost:$mtls/"
-expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$work/client.pem" --key "$work/client.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "hi tester"
+need pem expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$work/client.pem" --key "$work/client.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "hi tester"
 expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
 expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
@@ -771,9 +795,9 @@ expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert
 # The local CA: local names by default, and `tls internal`.
 R="$work/data/pki/local/root.crt"
 expect "local ca root" "$(test -s "$R" && echo yes)" "yes"
-expect "local ca name" "$(curl_ --cacert "$R" --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "local"
-expect "local ca address" "$(curl_ --cacert "$R" "https://127.0.0.1:$lca/")" "local"
-expect "tls internal" "$(curl_ --cacert "$R" --resolve "intra.example.com:$lca:127.0.0.1" "https://intra.example.com:$lca/")" "intra"
+need pem expect "local ca name" "$(curl_ --cacert "$R" --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "local"
+need pem expect "local ca address" "$(curl_ --cacert "$R" "https://127.0.0.1:$lca/")" "local"
+need pem expect "tls internal" "$(curl_ --cacert "$R" --resolve "intra.example.com:$lca:127.0.0.1" "https://intra.example.com:$lca/")" "intra"
 expect "local ca untrusted" "$(curl_ -o /dev/null -w '%{http_code}' --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "000"
 
 # Prometheus metrics.
@@ -1106,5 +1130,6 @@ for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; don
 expect "stopped" "$(alive "$apid")" "stopped"
 expect "stop with no server" "$(.build/allium stop "$work/allium.conf" 2>&1 >/dev/null | grep -c 'no server answered')" "1"
 
-echo "e2e: $pass passed, $fail failed"
+note=""; [ "$skipped" -gt 0 ] && note=", $skipped skipped (this curl has no HTTP/2 or PEM support)"
+echo "e2e: $pass passed, $fail failed$note"
 if [ "$fail" -gt 0 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi
