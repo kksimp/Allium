@@ -22,6 +22,16 @@ use quic
 use route
 use std.net.http2
 
+## Stateless resets sent per second at most, so packets with forged ids
+## can't make Allium send many.
+RESETS_PER_SECOND := 100
+
+## The stateless reset budget: what is left this second, and when the
+## second began (microseconds).
+struct Resets
+    left int = 0
+    since int = 0
+
 ## Handshakes that may be pending (the client's address not yet
 ## validated) before every new client gets a Retry first.
 RETRY_PENDING := 64
@@ -93,6 +103,10 @@ struct H3Conn
     uni_buf Map[int, bytes] = {}
     ## The WebSocket streams being carried.
     tuns List[H3Tun] = []
+    ## Requests handed to tasks whose replies have not ended, and the id
+    ## after the highest request stream seen (for GOAWAY).
+    answers int = 0
+    next_req int = 0
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -128,7 +142,20 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
     g := TaskGroup()
     tokens := quic.token_key()
     retry_all := sh.live.get().plan.ports[index].http3_retry
-    while not sh.stopping.load()
+    mut resets := Resets()
+    # When the server stops, connections get a GOAWAY, finish the requests
+    # they have, and close; the server waits for them within its grace.
+    mut draining := false
+    while true
+        if sh.stopping.load() and not draining
+            draining = true
+            sh.inflight.add(1)
+            for key in conns.keys()
+                mut hc := conns.get(key) else continue
+                h3_goaway(mut hc)
+                conns[key] = hc
+        if draining and conns.len() == 0
+            break
         got := u.recv(H3_TICK_MS) else err
             io.eprint("allium: http3: {err}")
             break
@@ -147,6 +174,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 g,
                 tokens,
                 retry_all,
+                mut resets,
+                not draining,
             )
         # Replies from request tasks.
         while true
@@ -154,7 +183,10 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
             if got_c := conns.get(piece.conn)
                 mut hc := got_c
                 hc.q.send(piece.id, piece.data, piece.fin)
+                if piece.fin
+                    hc.answers -= 1
                 if tun := piece.tun
+                    hc.answers -= 1
                     ws_begin(mut hc, tun)
                 conns[piece.conn] = hc
             elif tun := piece.tun
@@ -166,6 +198,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 ws_pump(mut hc)
             if hc.q.timeout() <= now
                 hc.q.on_timer(now)
+            if draining and hc.answers <= 0 and hc.tuns.len() == 0 and hc.q.quiet()
+                hc.q.close(h3.H3_NO_ERROR, "")
             for dg in hc.q.poll(now)
                 u.send_to(hc.q.peer, dg) else break
             for pr in hc.q.take_probes()
@@ -188,6 +222,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
         if hc := conns.get(key)
             for tun in hc.tuns
                 ws_drop(tun)
+    if draining
+        sh.inflight.add(-1)
     u.close()
     g.wait_all() else return
 
@@ -206,6 +242,8 @@ fn h3_datagram(
     g TaskGroup,
     tokens quic.TokenKey,
     retry_all bool,
+    mut resets Resets,
+    accepting bool,
 )
     hs := quic.split_datagram(d.data, quic.CID_LEN) else return
     if hs.len() == 0
@@ -221,8 +259,20 @@ fn h3_datagram(
             if d.data.len() >= 1200
                 u.send_to(d.from, quic.version_negotiation(h.dcid, h.scid)) else return
             return
-        # Only a client's first Initial, padded to 1200 bytes, opens one.
-        if h.kind != quic.Kind.Initial or d.data.len() < 1200
+        if h.kind == quic.Kind.OneRtt
+            # A packet for a connection Allium no longer has: a Stateless
+            # Reset tells the client at once (RFC 9000 10.3).
+            if now - resets.since >= 1000000
+                resets.since = now
+                resets.left = RESETS_PER_SECOND
+            r := quic.stateless_reset(tokens, h.dcid, d.data.len())
+            if r.len() > 0 and resets.left > 0
+                resets.left -= 1
+                u.send_to(d.from, r) else return
+            return
+        # Only a client's first Initial, padded to 1200 bytes, opens one,
+        # and none while the server stops.
+        if h.kind != quic.Kind.Initial or d.data.len() < 1200 or not accepting
             return
         # Retry (RFC 9000 8.1.2): an Initial with a token Allium made for
         # this address is validated; without one, the client gets a Retry
@@ -238,7 +288,7 @@ fn h3_datagram(
             )
             u.send_to(d.from, pkt) else return
             return
-        q := quic.accept(l, h, d.from, ["h3"], retried, now) else err
+        q := quic.accept(l, h, d.from, ["h3"], retried, tokens, now) else err
             io.eprint("allium: http3: {err.reason}")
             return
         key = q.scid.hex()
@@ -271,6 +321,12 @@ fn h3_datagram(
             hc.q.send(hc.decoder, acks, false)
     conns[key] = hc
 
+## Tells the client that Allium is stopping (RFC 9114 5.2): requests on
+## streams below the GOAWAY id are answered, and no new ones are taken.
+fn h3_goaway(mut hc H3Conn)
+    if hc.control >= 0
+        hc.q.send(hc.control, h3.frame_bytes(h3.H3Frame.Goaway(hc.next_req)), false)
+
 ## Connections whose client's address is not validated yet.
 fn pending(conns Map[str, H3Conn]) int
     mut n := 0
@@ -294,6 +350,8 @@ fn h3_event(
     if (ev.id & 2) == 2
         h3_uni(mut hc, ev, key, index, sh, out, g)
         return
+    if ev.id + 4 > hc.next_req
+        hc.next_req = ev.id + 4
     if ev.reset
         r := hc.reqs.get(ev.id) else H3Req()
         if r.fields == none
@@ -371,6 +429,7 @@ fn h3_progress(
             # An extended CONNECT is answered at once: its stream stays open.
             r.sent = true
             r.ws = true
+            hc.answers += 1
             g.add(spawn h3_ws(fields, key, id, hc.q.peer, index, sh, out))
             hc.reqs[id] = r
             return
@@ -379,6 +438,7 @@ fn h3_progress(
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
+        hc.answers += 1
         g.add(spawn h3_answer(fields, r.body, key, id, hc.q.peer, index, sh, out))
     hc.reqs[id] = r
 

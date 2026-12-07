@@ -1,4 +1,4 @@
-## Retry (RFC 9000 8.1.2, 17.2.5): before it does any work for a new
+## Retry and stateless resets. Retry (RFC 9000 8.1.2, 17.2.5): before it does any work for a new
 ## client, a server can answer its first Initial with a Retry packet that
 ## carries a token. The client sends its Initial again with the token,
 ## which proves it receives packets at the address it claims. Allium's
@@ -89,6 +89,31 @@ pub fn check_token(k TokenKey, h Header, peer str, now_ms int) Retried?
         return none
     Retried(odcid: plain[9..9 + n], retry_scid: retry_scid)
 
+## The stateless reset token of connection id `cid` (RFC 9000 10.3): made
+## from the key and the id, so the server loop can answer a packet for a
+## connection it no longer has without keeping anything for it.
+pub fn reset_token(k TokenKey, cid bytes) bytes
+    crypto.hkdf_expand_label("sha256", k.key, "allium reset", cid, 16)
+
+## The smallest Stateless Reset (5 unpredictable bytes and the token).
+pub RESET_MIN := 21
+
+## A Stateless Reset (RFC 9000 10.3) for a packet of `size` bytes sent to
+## `cid`: it looks like a short header packet, ends in the token, and is
+## one byte shorter than what it answers (so two endpoints can't keep
+## answering each other), at most 43 bytes. Empty when `size` is too small
+## for one.
+pub fn stateless_reset(k TokenKey, cid bytes, size int) bytes
+    mut n := size - 1
+    if n > 43
+        n = 43
+    if n < RESET_MIN
+        return b""
+    mut out := crypto.random_bytes(n - 16).to_list()
+    out[0] = ((out[0].to_int() & 63) | 64).to_u8()
+    out.push_bytes(reset_token(k, cid))
+    bytes.from_list(out)
+
 fn rx(s str) bytes
     bytes.from_hex(s) else unreachable("bad hex in a test")
 
@@ -140,3 +165,19 @@ fn rx(s str) bytes
         end: 0,
     )
     assert(check_token(k, other, "192.0.2.1:4433", 1005000) == none)
+
+## A reset ends in the id's token, starts like a short header, is shorter
+## than the packet it answers, and is never sent for a packet too small.
+@test fn stateless_resets()
+    k := token_key()
+    cid := rx("a1a2a3a4a5a6a7a8")
+    t := reset_token(k, cid)
+    assert_eq(t.len(), 16)
+    assert_eq(reset_token(k, cid), t)
+    assert(reset_token(k, rx("b1b2b3b4b5b6b7b8")) != t)
+    for size in [22, 30, 44, 1200]
+        r := stateless_reset(k, cid, size)
+        assert(r.len() < size and r.len() >= RESET_MIN and r.len() <= 43)
+        assert_eq(r[0].to_int() & 192, 64)
+        assert_eq(r[r.len() - 16..r.len()], t)
+    assert_eq(stateless_reset(k, cid, 21).len(), 0)

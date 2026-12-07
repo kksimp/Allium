@@ -4,6 +4,7 @@
 ##     /healthz     200 "ok", or 503 after /sick (until /well)
 ##     /chunked     a chunked body of three lines
 ##     /big         200,000 bytes of "x"
+##     /slow        200 "slow", after 1.5 seconds
 ##     /auth        forward auth: 200 with Remote-User for "Bearer letmein",
 ##                  else a 302 to /login
 ##     /llm         a model reply in JSON reporting 60 tokens of usage
@@ -222,6 +223,10 @@ fn answer(
             line := "{name} line {i}\n"
             c.write("{line.byte_len().to_hex()}\r\n{line}\r\n")?
         c.write("0\r\n\r\n")?
+        return true
+    if path == "/slow"
+        time.sleep_ms(1500)
+        c.write("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nslow")?
         return true
     if path == "/big"
         c.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 200000\r\n\r\n")?
