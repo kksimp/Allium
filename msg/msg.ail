@@ -20,8 +20,11 @@ pub struct Request
     pub path str
     ## The query without its `?`, undecoded; "" when there is none.
     pub query str
-    ## `HTTP/1.0`, `HTTP/1.1` or `HTTP/2`.
+    ## `HTTP/1.0`, `HTTP/1.1`, `HTTP/2` or `HTTP/3`.
     pub version str
+    ## The protocol an HTTP/2 or HTTP/3 extended CONNECT asked for
+    ## (`websocket`, RFC 8441 and RFC 9220), else "".
+    pub protocol str = ""
     pub headers List[Header] = []
     ## The host the request is for, lower case and without its port.
     pub host str = ""
@@ -86,9 +89,13 @@ pub fn Request.has_token(self, name str, token str) bool
 pub fn Request.remote_ip(self) str
     ip_of(self.peer)
 
-## Whether this is an HTTP/1.1 WebSocket opening handshake (RFC 6455
-## 4.1): a GET with `Connection: upgrade` and `Upgrade: websocket`.
+## Whether this opens a WebSocket: an HTTP/1.1 opening handshake (RFC 6455
+## 4.1), a GET with `Connection: upgrade` and `Upgrade: websocket`; or an
+## HTTP/2 or HTTP/3 extended CONNECT for `websocket`, which server/ws.ail
+## has turned into that GET.
 pub fn Request.wants_websocket(self) bool
+    if self.protocol == "websocket"
+        return self.method == "GET"
     self.method == "GET" and self.version == "HTTP/1.1" and self.has_token(
         "connection",
         "upgrade",

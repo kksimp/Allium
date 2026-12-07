@@ -38,7 +38,9 @@ takes about a minute. It prints each step and every failure, and ends with
 its own: it downloads Pebble and dnspython on first use, then gets a wildcard
 certificate through DNS-01 and serves HTTPS with it.
 `tests/h3/run.sh` is run on its own too: it installs aioquic in a throwaway
-virtual environment and asks a running Allium for replies over HTTP/3.
+virtual environment and asks a running Allium for replies over HTTP/3, and
+opens a WebSocket over HTTP/3 through it (`tests/h3/ws.py`). WebSockets over
+HTTP/2 are part of the end-to-end tests (`tests/e2e/h2ws.ail`).
 
 `tests/nginx/run.sh` is the v1 acceptance suite (spec section 8). It serves
 each reference nginx configuration with nginx, converted by `allium import`

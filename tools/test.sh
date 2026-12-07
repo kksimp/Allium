@@ -22,7 +22,7 @@ step() { echo "== $*" >&2; }
 bad() { echo "FAIL: $*" >&2; fail=1; }
 
 # The standalone AIL programs beside the package (each checked and tested on its own).
-PROGRAMS="tools/clitest/clitest.ail bench/report/report.ail bench/aiload/aiload.ail tests/e2e/backend.ail tests/e2e/wsclient.ail tests/e2e/model.ail tests/e2e/fcgi.ail tests/e2e/grpc.ail"
+PROGRAMS="tools/clitest/clitest.ail bench/report/report.ail bench/aiload/aiload.ail tests/e2e/backend.ail tests/e2e/wsclient.ail tests/e2e/h2ws.ail tests/e2e/model.ail tests/e2e/fcgi.ail tests/e2e/grpc.ail"
 
 ail_files() { git ls-files '*.ail'; git ls-files --others --exclude-standard '*.ail'; }
 
