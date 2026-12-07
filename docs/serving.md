@@ -649,6 +649,14 @@ packets for the same reply. A lost probe is tried at most three times and
 never counts as congestion (RFC 8899). A client that moves to a new
 address starts again at 1,200.
 
+After the handshake Allium paces what it sends (RFC 9002 7.7): about the
+congestion window per round trip, twice that while the window is still
+growing and 1.25 times it after, instead of a whole window in one burst.
+A burst is at most 5 ms worth at that rate, and never less than ten
+datagrams. Pacing keeps a link with a short queue, such as a home router,
+from dropping the end of each burst, which the sender would then take for
+congestion.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and

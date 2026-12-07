@@ -57,6 +57,10 @@ pub PROBE_SIZE := 1452
 ## Probes of one size sent before Allium keeps the smaller size.
 PROBE_TRIES := 3
 
+## The longest burst the pacer allows, as time at its rate: the server
+## loop wakes at least this often.
+PACE_BURST_US := 5000
+
 ## Datagrams sent per `poll` at most.
 POLL_MAX := 64
 
@@ -203,6 +207,9 @@ pub struct Conn
     pub mtu int = 1200
     probe_pn int = -1
     probe_tries int = 0
+    ## The pacer's budget in bytes and when it was last topped up.
+    pace_tokens int = 0
+    pace_at int = 0
 
 ## A connection for the client whose first Initial is `h`, from `peer`,
 ## answered with the certificates of TLS listener `l` and offering the
@@ -856,13 +863,42 @@ pub fn Conn.poll(mut self, now int) List[bytes]
     if probe := self.mtu_probe(now)
         out.push(probe)
         self.bytes_out += probe.len()
+    self.refill_pacer(now)
     while out.len() < POLL_MAX
+        if self.done and self.pace_tokens <= 0
+            break
         d := self.datagram(now)
         if d.len() == 0
             break
         out.push(d)
         self.bytes_out += d.len()
+        if self.done
+            self.pace_tokens -= d.len()
     out
+
+## Pacing (RFC 9002 7.7): once the handshake is done, datagrams go out at
+## about the congestion window per round trip, times 2 in slow start and
+## 1.25 after, instead of a whole window at once, so a bottleneck's queue
+## isn't overrun. The budget grows with time up to one `PACE_BURST_US`
+## worth (at least ten datagrams), which the server loop's wake-ups need.
+fn Conn.refill_pacer(mut self, now int)
+    rec := self.spaces[APP].rec
+    srtt := if rec.rtt.smoothed > 0 then rec.rtt.smoothed else INITIAL_RTT_US
+    mut rate := rec.cwnd * 5 / 4
+    if rec.cwnd < rec.ssthresh
+        rate = rec.cwnd * 2
+    # Bytes per PACE_BURST_US.
+    burst_rate := rate * PACE_BURST_US / srtt
+    mut cap := burst_rate
+    if cap < 10 * self.mtu
+        cap = 10 * self.mtu
+    if self.pace_at == 0
+        self.pace_tokens = cap
+    elif now > self.pace_at
+        self.pace_tokens += (now - self.pace_at) * rate / srtt
+    if self.pace_tokens > cap
+        self.pace_tokens = cap
+    self.pace_at = now
 
 ## One datagram with a CONNECTION_CLOSE in every space with keys: the
 ## client may not have the newer keys yet, so before the handshake is done
