@@ -134,6 +134,12 @@ struct Converter
     ## Allium (global `backlog` and `reuse_port`).
     listen_globals List[Node] = []
     listen_seen Set[str] = Set[str]()
+    ## The addresses listen lines name (an IP, or "" for every address), and
+    ## the lines, for the global `bind`.
+    listen_ips List[str] = []
+    listen_dirs List[NDir] = []
+    ## `limit_req_status`, or nginx's default.
+    limit_status str = "503"
 
 fn Converter.skip(mut self, d NDir, reason str)
     self.unmapped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
@@ -236,6 +242,8 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         sites.extend(h.2)
     for n in self.listen_globals
         global.push(n)
+    if b := self.bind_node()
+        global.push(b)
     mut out := List[Node]()
     if global.len() > 0
         out.push(node([word("global")], global))
@@ -262,6 +270,40 @@ fn Converter.include_note(mut self, d NDir, mut into List[Node])
     into.push(unmapped_node(d, "the file could not be read"))
 
 ## A node for converted words, carrying the directive's comments.
+## Notes the address of a listen line (`127.0.0.1:80`, `[::1]:443`, `80`).
+fn Converter.note_listen(mut self, d NDir)
+    if d.args.len() == 0 or d.args[0].starts_with("unix:")
+        return
+    a := d.args[0]
+    mut ip := ""
+    if a.starts_with("[")
+        ip = a.slice(1, a.find("]") else a.len())
+    elif a.contains(":")
+        ip = a.slice(0, a.rfind(":") else 0)
+    elif a.contains(".") or not a.chars().all(|c| c.is_digit())
+        ip = a
+    if ["*", "0.0.0.0", "::"].contains(ip)
+        ip = ""
+    self.listen_ips.push(ip)
+    self.listen_dirs.push(d)
+
+## A global `bind` when every listen line names the same address. Allium
+## listens on one address for all its ports, so listen lines that name
+## different ones are reported.
+fn Converter.bind_node(mut self) Node?
+    ips := self.listen_ips
+    if ips.len() == 0 or ips.all(|ip| ip == "")
+        return none
+    if ips.all(|ip| ip == ips[0])
+        return self.mapped(self.listen_dirs[0], ["bind", ips[0]])
+    for i, d in self.listen_dirs.enumerate()
+        if ips[i] != ""
+            self.skip(
+                d,
+                "Allium listens on one address for every port, and these listen lines name different ones",
+            )
+    none
+
 fn Converter.mapped(self, d NDir, words List[str]) Node
     mut n := node(toks(words), [])
     n.lead = d.lead
@@ -521,14 +563,14 @@ fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
     site_body = override(site_body)
     addrs, ssl := self.addresses(listens, names, d)
     mut kids := self.body(site_body, "S", "", ssl)
-    regexes := locations.filter(|l| l.args.len() > 0 and (l.args[0] == "~" or l.args[0] == "~*"))
-    for l in locations
-        kids.push(self.location(l, regexes))
-    if not kids.any(
-        |k| ["proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "redirect"].contains(k.head()),
-    )
-        and has_root(site_body)
+    if handler_of(kids) == "" and has_root(site_body)
         kids.push(node([word("files")], []))
+    regexes := locations.filter(|l| l.args.len() > 0 and (l.args[0] == "~" or l.args[0] == "~*"))
+    up := Inherit(handler: handler_of(kids), try: site_body.any(|x| x.name == "try_files"))
+    for l in locations
+        kids.push(self.location(l, regexes, up))
+    for r in self.slash_redirects(locations)
+        kids.push(r)
     mut site := node(toks(commas(addrs)), kids)
     site.lead = d.lead
     site.comment = d.comment
@@ -569,6 +611,57 @@ fn index_by_name(dirs List[NDir], name str) int?
 fn has_root(dirs List[NDir]) bool
     dirs.any(|d| d.name == "root")
 
+## The handler among converted settings ("" for none).
+fn handler_of(kids List[Node]) str
+    for k in kids
+        if HANDLER_HEADS.contains(k.head())
+            return k.head()
+    ""
+
+HANDLER_HEADS := ["proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "redirect"]
+
+## What a converted location would inherit from the route or site around it,
+## where nginx's location would not: the handler, and a try_files.
+struct Inherit
+    handler str
+    try bool
+
+## nginx answers `/api` with a redirect to `/api/` when the location
+## `/api/` passes requests on (proxy_pass and the like) and no location is
+## exactly `/api`. Allium's prefix route `/api/*` doesn't match `/api`, so
+## the redirect becomes an exact route.
+fn Converter.slash_redirects(mut self, locations List[NDir]) List[Node]
+    mut exact := Set[str]()
+    for l in locations
+        if l.args.len() == 2 and l.args[0] == "="
+            exact.add(l.args[1])
+    mut out := List[Node]()
+    for l in locations
+        p := if l.args.len() == 1 then l.args[0] else if l.args.len() == 2
+            and l.args[0] == "^~" then l.args[1] else ""
+        if p.len() < 2 or not p.ends_with("/") or p.starts_with("@")
+            continue
+        passes := l.block.any(
+            |x| [
+                "proxy_pass",
+                "fastcgi_pass",
+                "uwsgi_pass",
+                "scgi_pass",
+                "grpc_pass",
+                "memcached_pass",
+            ].contains(x.name),
+        )
+        bare := p.slice(0, p.len() - 1)
+        if not passes or exact.contains(bare)
+            continue
+        mut n := node(toks([bare]), [node(
+            toks(["redirect", "->", "{p}\{query_suffix}", "301"]),
+            [],
+        )])
+        n.lead = ["# nginx redirects {bare} to {p}, the location that passes it on"]
+        out.push(n)
+    out
+
 ## The site's addresses from its listen and server_name lines, and whether
 ## any listener uses TLS.
 fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDir)(List[str], bool)
@@ -576,6 +669,7 @@ fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDi
     for l in listens
         if l.args.len() == 0
             continue
+        self.note_listen(l)
         a := l.args[0]
         mut port_text := a
         if a.contains("]:")
@@ -802,7 +896,12 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             "add_header" =>
                 if a.len() >= 2
                     if v := vars_text(a[1])
-                        out.push(self.mapped(d, ["header", a[0], v]))
+                        # nginx adds headers; with expires here, Cache-Control
+                        # gets both its max-age and this value.
+                        expiring := dirs.any(|x| x.name == "expires" and x.args.len() > 0 and x.args[0] != "off")
+                        name := if expiring
+                            and a[0].to_lower() == "cache-control" then "+{a[0]}" else a[0]
+                        out.push(self.mapped(d, ["header", name, v]))
                     else
                         self.skip(d, "the value uses a variable Allium doesn't have")
                         out.push(unmapped_node(d, "the value uses a variable Allium doesn't have"))
@@ -853,6 +952,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             "auth_basic_user_file" =>
                 auth_file = a[0]
             "limit_req" => out.push(self.limit_req(d))
+            "limit_req_status" =>
+                self.limit_status = a[0]
+                self.drop(d, "the status is on each limit line")
             "ssl_certificate" => tls_cert = a[0]
             "ssl_certificate_key" => tls_key = a[0]
             "ssl_protocols" =>
@@ -891,6 +993,7 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     self.drop(d, "TLS follows from the listen line")
             "http2" => out.push(self.mapped(d, ["http2", a[0]]))
             "http3" => out.push(self.mapped(d, ["http3", a[0]]))
+            "quic_retry" => out.push(self.mapped(d, ["http3_retry", a[0]]))
             "sub_filter" =>
                 if a.len() == 2
                     out.push(self.mapped(d, ["replace", a[0], a[1]]))
@@ -944,6 +1047,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
         ] else ["auth", "basic", auth_file]
         out.push(node(toks(words), []))
     if compress.len() > 0
+        # nginx compresses from 20 bytes (gzip_min_length); Allium from 512.
+        if not compress_kids.any(|k| k.head() == "min_size")
+            compress_kids.push(node(toks(["min_size", "20b"]), []))
         out.push(node(toks(cat(["compress"], commas(compress))), compress_kids))
     if cache_on
         out.push(node([word("cache")], cache_kids))
@@ -1074,6 +1180,8 @@ fn Converter.limit_req(mut self, d NDir) Node
         words.extend(["burst", burst])
     if nodelay
         words.push("nodelay")
+    # nginx refuses with 503 unless limit_req_status says otherwise.
+    words.extend(["status", self.limit_status])
     self.mapped(d, words)
 
 fn Converter.access_log(mut self, d NDir) Node?
@@ -1111,7 +1219,7 @@ fn Converter.body_size(mut self, d NDir) Node
 ## A location block as a route. Plain prefix locations get a copy of the
 ## server's regex locations nested inside, because nginx checks those before
 ## a plain prefix, while Allium checks the prefix first.
-fn Converter.location(mut self, d NDir, regexes List[NDir]) Node
+fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     a := d.args
     mut matcher := List[str]()
     mut prefix := ""
@@ -1141,11 +1249,29 @@ fn Converter.location(mut self, d NDir, regexes List[NDir]) Node
         else
             inner.push(x)
     mut kids := self.body(inner, "R", prefix, false)
+    own := handler_of(kids)
+    has_try := inner.any(|x| x.name == "try_files")
+    # Settings a route inherits that an nginx location doesn't: the files
+    # handler comes back where the route around it passes requests on, and
+    # an inherited try is turned off.
+    if own == "" and up.handler != "files" and up.handler != ""
+        kids.push(node([word("files")], []))
+    handler := if own != "" then own else if up.handler == "" then "" else "files"
+    shut := inner.any(|x| x.name == "deny" and x.args == ["all"])
+        and not inner.any(|x| x.name == "allow")
+    if up.try and not has_try and not shut and [
+        "files",
+        "fastcgi",
+        "scgi",
+        "uwsgi",
+    ].contains(handler)
+        kids.push(node(toks(["try", "off"]), []))
+    here := Inherit(handler: handler, try: up.try or has_try)
     for n in nested
-        kids.push(self.location(n, []))
+        kids.push(self.location(n, [], here))
     if plain
         for r in regexes
-            mut copy := self.location(r, [])
+            mut copy := self.location(r, [], here)
             copy.lead = ["# nginx checks this regex location before the prefix {prefix}; copied here to keep that order"]
             kids.push(copy)
     mut n := node(toks(matcher), kids)
@@ -1185,6 +1311,7 @@ fn Converter.stream_server(mut self, d NDir) Node
         a := e.args
         match e.name
             "listen" =>
+                self.note_listen(e)
                 port := a[0].split(":")[a[0].split(":").len() - 1]
                 text := ":{port}"
                 if not addrs.contains(text)

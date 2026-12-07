@@ -42,6 +42,16 @@ virtual environment and asks a running Allium for replies over HTTP/3, and
 opens a WebSocket over HTTP/3 through it (`tests/h3/ws.py`). WebSockets over
 HTTP/2 are part of the end-to-end tests (`tests/e2e/h2ws.ail`).
 
+`tests/nginx/run.sh` is the v1 acceptance suite (spec section 8). It serves
+each reference nginx configuration with nginx, converted by `allium import`
+with Allium, and as the hand-written example in `examples/` with Allium, and
+checks all three against the same requests. It needs python3, nginx 1.25.1 or
+later with the stream and ssl modules (name it with `NGINX=PATH` when it is
+not the one on `PATH`) and php-fpm. `tests/nginx/run.sh allium 4` runs one
+server and one configuration; example 1 uses ports 80 and 443, so it runs only
+as root. A failure prints the scratch directory it kept, with the rendered
+configurations and each server's log.
+
 ### The AIL toolchain
 
 Allium is built with the AIL commit in `.ail-version`. `tools/ail.sh` puts that
@@ -80,7 +90,7 @@ files/                static files: path safety, validators, ranges, listings, m
 mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
 ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
-quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
+quic/                 QUIC (RFC 9000, 9001, 9002): wire format, transport parameters, packet protection and key updates, ACK ranges, stream reassembly, loss recovery and NewReno, Retry, and the server connection with migration
 h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK with a dynamic table for decoding (RFC 9204)
 server/               `allium run`: listeners, the request pipeline, compression, access logs, the error log, automatic HTTPS and the local CA, reload, metrics, the admin API
 assist/               `allium explain` and `allium suggest` (docs/assistant.md): sentences per setting, recipes, the review
@@ -97,13 +107,15 @@ config/               configuration (docs/config.md): read in this order
   config.ail          the entry points: load, parse, format
 fuzz.ail              fuzz properties for every parser, including those that read network bytes (tools/fuzz.sh)
 testdata/             golden files: `allium import` of the reference configs, the settings tables
+examples/             the five reference sites written by hand for Allium, checked by the acceptance suite
 version/              the version and the AIL pin
 tests/cli/            command-line tests, one file each
 tests/extensions/     a sample extension, built into a second binary by the end-to-end tests
 tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`, backend.ail and fcgi.ail; ai.sh
                       tests the AI gateway against model.ail, a mock model and MCP server
 tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
-tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
+tests/nginx/          the v1 acceptance suite: the five reference nginx configurations (v1 spec, section 8),
+                      acceptance.py with their requests and answers, and run.sh
 tests/fuzz-seeds/     starting inputs for each fuzz property, and inputs that once failed (found-*)
 tools/
   ail.sh              sets up the pinned AIL toolchain

@@ -332,7 +332,7 @@ allium.conf:3:9: unknown setting "balence"; did you mean "balance"?
 allium.conf:7:5: "balance" can't be used in a site
     hint: it belongs in a proxy block, an upstream block or an mcp block
 allium.conf:9:11: "fortnight" is not a rate period; use s, min, hour or day
-    hint: limit RATE per ip|key|host [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
+    hint: limit RATE per ip|key|host|user [burst NUMBER] [nodelay] [status STATUS]  or  limit RATE per header NAME [burst NUMBER] [nodelay] [status STATUS]
 ```
 
 Nothing is guessed. An unknown name, a setting in the wrong block, a value of
@@ -444,11 +444,12 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `tls` | `tls off\|on\|internal`<br>`tls CERT KEY`<br>`tls` | a site, a stream block | HTTPS: off, automatic (on), a local CA (internal), or a certificate and key. |
 | `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
 | `http3` | `http3 on\|off` | a site | Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new). |
+| `http3_retry` | `http3_retry on\|off` | a site | Check every new HTTP/3 client's address with a QUIC Retry first (one more round trip); off, Retry is used only while many handshakes are pending. |
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
 | `index` | `index NAMES...` | a site, a route, a files block, a fastcgi, scgi or uwsgi block | The files tried for a directory request. |
-| `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; =404 ends with a status. |
+| `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; the last is routed again, =404 ends with a status, off turns it off. |
 | `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
 | `fastcgi` | `fastcgi [MATCH] -> TARGET` | a site, a route | Send requests to a FastCGI server such as PHP-FPM. |
 | `scgi` | `scgi [MATCH] -> TARGET` | a site, a route | Send requests to an SCGI server. |
@@ -462,8 +463,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `errors` | `errors STATUS... -> PAGE [template]` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
-| `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, or remove it with -Name. |
-| `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value. |
+| `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, add another with +Name, or remove it with -Name. |
+| `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay] [status STATUS]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay] [status STATUS]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value; refused with 429, or status. |
 | `tokens` | `tokens RATE per key\|ip`<br>`tokens RATE per header NAME` | a site, a route, a chain block | Limit LLM tokens per API key, counted from responses. |
 | `auth` | `auth basic\|keys FILE [realm VALUE] [header VALUE]`<br>`auth jwt KEY [issuer VALUE]`<br>`auth forward URL`<br>`auth oidc ISSUER client CLIENT secret SECRET [scope VALUE] [claim VALUE] [session DURATION] [callback VALUE] [logout VALUE]` | a site, a route, a chain block | Require authentication: basic users, API keys, JWT, a forward-auth service, or an OpenID Connect login. |
 | `allow_countries` | `allow_countries CODES...` | a site, a route, a chain block | Allow only clients from these countries (ISO codes, by geoip); others get 403. |
@@ -530,7 +531,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
 | `key` | `key PATH` | a tls block | The private key file (PEM). |
-| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered; both by default. |
+| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered: TLS 1.3 always, TLS 1.2 when listed. |
 | `ciphers` | `ciphers NAMES...` | a tls block | The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
@@ -609,6 +610,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
+| `cluster_domain` | `cluster_domain NAME` | a provider block | Kubernetes: the cluster domain of service names, instead of the one resolv.conf searches (cluster.local). |
 | `token_file` | `token_file PATH` | a provider block | Kubernetes: send the bearer token in this file, instead of the pod's service-account token. |
 <!-- settings:end -->
 

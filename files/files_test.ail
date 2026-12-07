@@ -30,8 +30,20 @@ fn site(dir str) !
 fn opts(dir str) Options
     Options(root: dir, hide: ["*.bak"])
 
+## Serves `r`, following internal redirects back to the same options (as
+## when one route serves the whole site).
 fn go(o Options, r msg.Request) msg.Reply
-    reply := serve(r, o, route.Vars(req: r))
+    mut at := r
+    mut reply := serve(at, o, route.Vars(req: at))
+    mut hops := 0
+    while reply.reroute != "" and hops < 10
+        to := reply.reroute
+        q := to.find("?") else -1
+        at.path = if q >= 0 then to.slice(0, q) else to
+        at.query = if q >= 0 then to.slice(q + 1, to.len()) else ""
+        at.target = to
+        reply = serve(at, o, route.Vars(req: at))
+        hops += 1
     _ := match reply.body
         msg.Body.File(fd, p, off, n) =>
             fs.fd_close(fd)
@@ -133,6 +145,23 @@ fn go(o Options, r msg.Request) msg.Reply
     assert_eq(go(o, req("/app/deep/link", [])).length, 13)
     o.try = ["\{path}", "=418"]
     assert_eq(go(o, req("/nope", [])).status, 418)
+
+@needs(fs) @test fn indexes_and_the_last_try_are_internal_redirects()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    assert_eq(
+        serve(req("/sub/", []), o, route.Vars(req: req("/sub/", []))).reroute,
+        "/sub/index.html",
+    )
+    mut q := req("/sub/", [])
+    q.query = "a=1"
+    assert_eq(serve(q, o, route.Vars(req: q)).reroute, "/sub/index.html?a=1")
+    o.try = ["\{path}", "/index.php?\{query}"]
+    mut p := req("/pretty/url", [])
+    p.query = "x=2"
+    assert_eq(serve(p, o, route.Vars(req: p)).reroute, "/index.php?x=2")
+    assert_eq(serve(req("/a.txt", []), o, route.Vars(req: req("/a.txt", []))).reroute, "")
 
 @test fn range_headers_parse()
     assert_eq(parse_ranges("bytes=0-0", 5), [(0, 0)])

@@ -4,8 +4,11 @@ upstream db
 
 http://api.example.com:8080
     /v1/*
-        limit 10/s per ip burst 20 nodelay
+        limit 10/s per ip burst 20 nodelay status 503
         proxy -> http://127.0.0.1:9000
+    # nginx redirects /v1 to /v1/, the location that passes it on
+    /v1
+        redirect -> /v1/{query_suffix} 301
 
 stream :6432
     tls /etc/ssl/db.pem /etc/ssl/db.key

@@ -6,16 +6,38 @@ Usage: client.py PORT CA [OPTION...] PATH...
   --rounds N    ask for the paths N times, one round after another (the
                 later rounds can use the QPACK dynamic table once Allium's
                 SETTINGS arrived)
-  --post N      send each request as a POST with a body of N bytes
   --stats       print `qpack-encoder-bytes N` last: the bytes the client's
                 QPACK encoder stream sent (more than the stream type means it
-                filled Allium's dynamic table)"""
+                filled Allium's dynamic table); then `retries N`, the Retry
+                packets that came before the handshake
+  --key-update  before each round after the first, update the 1-RTT keys,
+                and after it print `key-phase N` (the client's key phase)
+  --post N      POST a body of N bytes to each path instead of GET; a line
+                ends in `stop-sending` when Allium asked the client to
+                stop sending the body
+  --open        with --post, leave the request stream open after the body
+                (so only a reply that doesn't wait for its end comes)
+  --migrate     before each round after the first, move to a new local port
+                with a new connection id, closing the old socket, and after
+                it print `moved`"""
 import asyncio, sys
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic import tls
 from aioquic.quic.connection import QuicConnection
+from aioquic.quic.events import StopSendingReceived
+
+
+class Relay(asyncio.DatagramProtocol):
+    """A new socket's datagrams, handed to the client's connection."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def datagram_received(self, data, addr):
+        self.client.datagram_received(data, addr)
 
 
 class Client(QuicConnectionProtocol):
@@ -34,6 +56,8 @@ class Client(QuicConnectionProtocol):
         self.h3._encode_headers = counted
 
     def quic_event_received(self, event):
+        if isinstance(event, StopSendingReceived) and event.stream_id in self.waiting:
+            self.waiting[event.stream_id]["stopped"] = True
         for e in self.h3.handle_event(event):
             got = self.waiting.get(e.stream_id)
             if got is None:
@@ -45,39 +69,48 @@ class Client(QuicConnectionProtocol):
             if getattr(e, "stream_ended", False):
                 got["done"].set_result(None)
 
-    async def get(self, path, post=-1):
+    async def get(self, path, post=-1, open_=False):
         sid = self._quic.get_next_available_stream_id()
         got = {"status": "?", "body": b"", "done": asyncio.get_event_loop().create_future()}
         self.waiting[sid] = got
-        method = b"GET" if post < 0 else b"POST"
-        self.h3.send_headers(sid, [(b":method", method), (b":scheme", b"https"),
+        if post >= 0:
+            self.h3.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
+                                       (b":authority", b"localhost"), (b":path", path.encode()),
+                                       (b"content-length", str(post).encode())])
+            try:
+                self.h3.send_data(sid, b"p" * post, end_stream=not open_)
+            except Exception:
+                pass  # Allium may stop the stream before all of it went
+            self.transmit()
+            await asyncio.wait_for(got["done"], 20)
+            return got
+        self.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"),
                                    (b":authority", b"localhost"), (b":path", path.encode()),
                                    (b"user-agent", b"allium-tests-h3-client"),
                                    (b"x-allium-test", b"a value the QPACK encoder may keep in its table")],
-                            end_stream=post < 0)
-        if post >= 0:
-            # In 16 KB DATA frames, as a browser uploads.
-            body, at = b"p" * post, 0
-            while at < len(body):
-                self.h3.send_data(sid, body[at:at + 16384], end_stream=False)
-                at += 16384
-            self.h3.send_data(sid, b"", end_stream=True)
+                            end_stream=True)
         self.transmit()
-        await asyncio.wait_for(got["done"], 30)
+        await asyncio.wait_for(got["done"], 10)
         return got
 
 
 async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-    rounds, stats, post, paths = 1, False, -1, []
+    rounds, stats, key_update, migrate, post, open_, paths = 1, False, False, False, -1, False, []
     while args:
         a = args.pop(0)
         if a == "--rounds":
             rounds = int(args.pop(0))
-        elif a == "--post":
-            post = int(args.pop(0))
         elif a == "--stats":
             stats = True
+        elif a == "--key-update":
+            key_update = True
+        elif a == "--migrate":
+            migrate = True
+        elif a == "--post":
+            post = int(args.pop(0))
+        elif a == "--open":
+            open_ = True
         else:
             paths.append(a)
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
@@ -90,12 +123,26 @@ async def main():
     try:
         c.connect(addr)
         await c.wait_connected()
-        for _ in range(rounds):
-            results = await asyncio.gather(*[c.get(p, post) for p in paths])
+        for n in range(rounds):
+            if n > 0 and key_update:
+                c._quic.request_key_update()
+            if n > 0 and migrate:
+                old = transport
+                transport, _ = await loop.create_datagram_endpoint(lambda: Relay(c), remote_addr=addr)
+                c._transport = transport
+                c._quic.change_connection_id()
+                old.close()
+            results = await asyncio.gather(*[c.get(p, post, open_) for p in paths])
             for r in results:
-                print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
+                print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "),
+                      *(["stop-sending"] if r.get("stopped") else []))
+            if n > 0 and key_update:
+                print("key-phase", c._quic._cryptos[tls.Epoch.ONE_RTT].recv.key_phase)
+            if n > 0 and migrate:
+                print("moved")
         if stats:
             print("qpack-encoder-bytes", c.encoder_bytes)
+            print("retries", c._quic._retry_count)
         c.close()
         await c.wait_closed()
     finally:

@@ -1,2 +1,3 @@
 # Allium: one AIL package (spec mod.pkg.*). Each subdirectory is a module.
-package allium caps fs,env,net,net.serve,clock,proc,random
+# `gc default`: the low-pause collector AIL picks for servers crashes Allium today (kksimp/ail#2407).
+package allium caps fs,env,net,net.serve,clock,proc,random gc default

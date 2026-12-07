@@ -60,16 +60,33 @@ upstream api
 http://app.example.com
     root /srv/app/dist
     try {path}, {path}/, /index.html
+    files
     /api/*
         proxy -> api
             strip_prefix /api/
             header_up X-Forwarded-For {forwarded_for}
-    files
+    # nginx redirects /api to /api/, the location that passes it on
+    /api
+        redirect -> /api/{query_suffix} 301
 ```
 
 The five reference configurations of the v1 acceptance suite, and what each
 converts to, are in [tests/nginx/](../tests/nginx/) and
-[testdata/](../testdata/) (`nginx-*.golden`).
+[testdata/](../testdata/) (`nginx-*.golden`). The same sites written by hand,
+the way you would write them for Allium from the start, are in
+[examples/](../examples/).
+
+## Checked against nginx
+
+The acceptance suite ([tests/nginx/run.sh](../tests/nginx/run.sh)) serves each
+reference configuration three ways: with nginx itself, converted by
+`allium import` and served by Allium, and as the hand-written example served
+by Allium. All three get the same requests (135 checks over the five sites:
+redirects, caching headers, compression, ranges and validators, the SPA
+fallback, the API proxy and its headers, load balancing and failover,
+WebSockets, PHP through a real PHP-FPM, the TLS and UDP streams, and the rate
+limit's burst) and must give the same answers. A conversion that nginx and
+Allium answer differently is a bug in Allium or in `allium import`.
 
 ## How the conversion keeps nginx's behaviour
 
@@ -81,11 +98,21 @@ The converted file says what nginx did, even where Allium's defaults differ.
   start redirecting to HTTPS on its own. Once it works, you can replace both
   with a plain `example.com` and let Allium manage the certificate.
 - **`location /` is the site itself.** Its settings become the site's own,
-  which every other route inherits.
+  which every other route inherits. Where nginx's other locations would not
+  have them, the routes say so: a route of a site with `try` gets `try off`
+  unless its location had a `try_files` of its own.
+- **Internal redirects work the same way.** The last entry of `try`, and a
+  directory's index file, route the request again, as nginx's `try_files` and
+  `index` do: `try {path}, /index.php?{query}` runs `index.php` in the
+  `~ \.php$` route, and `index index.php` never sends the script's source.
 - **Regex locations keep their priority.** nginx checks regex locations before
   a plain prefix location, while Allium checks the longest prefix first. So
   each regex location is also copied inside every plain prefix route of the
-  same server, with a comment saying why. `^~` locations need no copies.
+  same server, with a comment saying why. `^~` locations need no copies. A
+  copy inside a route that proxies serves files, as the regex location did.
+- **A proxied prefix redirects its bare path.** nginx answers `/api` with a
+  redirect to `/api/` when `location /api/` proxies (or passes to FastCGI);
+  the conversion adds the exact route `/api` with that redirect.
 - **The Host header.** nginx sends the backend's own name as `Host` unless
   told otherwise; Allium sends the client's. A `proxy_pass` with no
   `proxy_set_header Host` therefore gets `pass_host off`.
@@ -97,12 +124,22 @@ The converted file says what nginx did, even where Allium's defaults differ.
   Timeouts, body size and logs go to the `global` block.
 - **Static files.** A server with a `root` and no other handler serves files,
   as nginx does; the conversion adds `files` to make that explicit.
+- **nginx's defaults are written out where Allium's differ.** `limit` lines
+  get `status 503` (nginx's `limit_req_status`; Allium's own default is 429),
+  `compress` gets `min_size 20b` (nginx's `gzip_min_length`; Allium's is
+  512 bytes), and an `add_header Cache-Control` beside `expires` becomes
+  `header +Cache-Control`, adding to the max-age as nginx does rather than
+  replacing it.
+- **The listen address.** When every `listen` names the same address
+  (`listen 127.0.0.1:8080`), it becomes the global `bind`. Allium listens on
+  one address for all its ports, so listen lines naming different addresses
+  are reported.
 
 ## What maps to what
 
 | nginx | Allium |
 |---|---|
-| `listen`, `server_name` | the site's addresses; `backlog=N` and `reuseport` become the global `backlog` and `reuse_port` |
+| `listen`, `server_name` | the site's addresses; an address in every listen line becomes the global `bind`; `backlog=N` and `reuseport` become the global `backlog` and `reuse_port` |
 | `root`, `index`, `try_files` | `root`, `index`, `try` |
 | `location = /x`, `location /x/`, `location ^~ /x/` | routes `/x`, `/x/*` |
 | `location ~ re`, `location ~* re` | routes `~ re`, `~* re` |
@@ -124,12 +161,13 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `set_real_ip_from`, `real_ip_header` | `trusted_proxies`, `client_ip_header` in `global` |
 | `return 301 URL`, `return 200 "text"` | `redirect -> URL 301`, `respond 200 text` |
 | `rewrite re to permanent`, `redirect`, `last`, `break` | `redirect ~ re -> to 301`, `302`, or `rewrite ~ re -> to` |
-| `add_header`, `expires` | `header`, `expires` |
+| `add_header`, `expires` | `header` (`+Cache-Control` beside `expires`), `expires` |
 | `gzip`, `gzip_types`, `gzip_comp_level`, `gzip_min_length`, `gzip_static` | `compress gzip` with `types`, `level`, `min_size`; `precompressed` |
-| `limit_req_zone` and `limit_req` | `limit RATE per ip burst N nodelay` |
+| `limit_req_zone`, `limit_req`, `limit_req_status` | `limit RATE per ip burst N nodelay status 503` |
 | `allow`, `deny` | `allow`, `deny` |
 | `auth_basic`, `auth_basic_user_file` | `auth basic FILE realm "..."` |
 | `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols`, `ciphers` (only the suites Allium has; OpenSSL aliases such as `HIGH` are dropped), `ocsp`, `client_ca` |
+| `http2`, `http3`, `quic_retry` | `http2`, `http3`, `http3_retry` |
 | `client_max_body_size` | `max_body` |
 | `keepalive_timeout`, `client_header_timeout`, `client_body_timeout`, `send_timeout` | `idle_timeout`, `header_timeout`, `read_timeout`, `write_timeout` |
 | `access_log`, `log_format`, `error_log` | `log` (with a `template` for custom formats), `error_log` |

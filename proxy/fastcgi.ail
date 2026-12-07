@@ -49,7 +49,8 @@ pub fn script_of(req msg.Request, h config.Setting, s List[config.Setting], v ro
     index := fcgi_index(h, s)
     mut tries := [req.path]
     if t := config.find(s, "try")
-        tries = [route.expand(p, v) for p in t.texts("paths")]
+        if t.texts("paths") != ["off"]
+            tries = [route.expand(p, v) for p in t.texts("paths")]
     for p in tries
         if p.starts_with("=")
             return Script.Missing
@@ -185,7 +186,7 @@ fn cgi_params(
         ("SERVER_PORT", "{req.port}"),
         ("REQUEST_SCHEME", req.scheme()),
         ("REQUEST_METHOD", req.method),
-        ("REQUEST_URI", req.target),
+        ("REQUEST_URI", req.uri()),
         ("DOCUMENT_URI", req.path),
         ("DOCUMENT_ROOT", root),
         ("SCRIPT_FILENAME", file),

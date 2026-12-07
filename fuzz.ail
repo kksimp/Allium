@@ -150,6 +150,18 @@ fn positionless(c config.Config) str
         unreachable("re-encoded fields don't decode: {err}")
     assert_eq(again.len(), fields.len())
 
+## Retry tokens: bytes Allium did not seal are never a valid token.
+@test fn fuzz_quic_retry_token(token bytes, dcid bytes)
+    h := quic.Header(
+        kind: quic.Kind.Initial,
+        version: quic.VERSION_1,
+        dcid: dcid,
+        token: token,
+        pn_at: 0,
+        end: 0,
+    )
+    assert(quic.check_token(quic.token_key(), h, "192.0.2.1:443", 1000) == none)
+
 ## QUIC stream reassembly: pieces of a stream, overlapping and in any
 ## order, come out whole and in order; and the packet-number ranges hold
 ## each number once.

@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | QUIC connection migration, a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -169,7 +169,8 @@ comes from MaxMind under their terms, not with Allium.
 2. **AI crawlers** are let through, refused (`403`) or asked to pay (`402`).
 3. **CORS preflights** from an allowed origin are answered (`204`).
 4. **Authentication** lets the request in as a user, or refuses it (`401`).
-5. **Rate limits** delay or refuse the request (`429`).
+5. **Rate limits** delay or refuse the request (`429`, or the line's
+   `status`).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
 7. **The semantic cache** answers a model request it has seen, and **token
@@ -180,7 +181,13 @@ comes from MaxMind under their terms, not with Allium.
    `404`.
 9. **On the way out:** an `errors` page replaces a listed error, the CORS
    headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
-   or remove with `-Name`), and `compress`.
+   add another with `+Name`, or remove with `-Name`), and `compress`.
+
+A handler may instead **route the request again** with a new path: the last
+entry of `try`, and a directory's index file, are internal redirects, as in
+nginx. The request then starts over at step 1 with the new path (keeping the
+client's original `{uri}`, and without counting against rate limits twice);
+more than ten rounds is a loop, answered with `500`.
 
 ## AI crawlers
 
@@ -293,7 +300,7 @@ A line allows `RATE`, plus `burst` more at once (none by default). Requests
 are spaced out at the rate: one that comes early, but within the burst,
 waits for its turn, as nginx's `limit_req` does, unless `nodelay` lets it
 through at once. One beyond the burst gets `429 Too Many Requests` with
-`Retry-After`. Several lines all apply; the first refusal wins. The counts
+`Retry-After`, or the status the line names (`status 503`, nginx's choice). Several lines all apply; the first refusal wins. The counts
 live in memory, are kept across reloads, and are not shared between
 machines.
 
@@ -437,8 +444,11 @@ example.com
 
 `files` serves the directory in `root`, or the one written after it
 (`files /var/www`). A path ending in `/` is a directory: its `index` files
-(`index.html` by default) are tried in order. A directory requested without
-the slash is redirected to it, with the query kept.
+(`index.html` by default) are tried in order, and the first that exists is
+routed again under its own name, so the route for that name serves it:
+`index index.php` with a `~ \.php$` route runs the script rather than send
+its source. A directory requested without the slash is redirected to it, with
+the query kept.
 
 ```
 example.com
@@ -490,9 +500,13 @@ file that appears where there was none, or a link that changes, is seen
 within that time. `file_cache off` asks the file system every time.
 
 `try` lists paths to test in order; the first that names an existing file (or,
-ending in `/`, a directory with an index) is served. `=404` (or any status)
-ends the list with that status. `try {path}, {path}/, /index.html` is the
-usual fallback for a single-page app.
+ending in `/`, a directory with an index) is served. The last entry is not
+tested: the request is routed again to it, as with nginx's `try_files`, so
+`try {path}, /index.php?{query}` hands every other path to the route that runs
+PHP. A last entry without `?` drops the query. `=404` (or any status) as the
+last entry ends the list with that status instead. `try {path}, {path}/,
+/index.html` is the usual fallback for a single-page app. Routes inherit
+`try` from their site; `try off` turns it off in one.
 
 ## HTTPS and HTTP/2
 
@@ -566,6 +580,13 @@ URLs): it gets `101 Switching Protocols`, the answer to that request on
 HTTP/2 stream 1, and the rest of the connection over HTTP/2. On a route
 with `stream_requests on` the handshake is passed over and the request is
 answered over HTTP/1.1, which RFC 7540 allows.
+
+The streams of one HTTP/2 connection are answered side by side: each runs in
+a task of its own, so a slow backend, a large upload or a long-lived
+WebSocket on one stream does not hold up the others. Up to 100 streams of a
+connection are in progress at once; the client is refused more (with
+`REFUSED_STREAM`, which browsers retry) until one ends.
+
 `hsts 365d` adds `Strict-Transport-Security` to HTTPS replies.
 
 HTTP/3 is new and off by default. `http3 on` in a TLS site makes its port
@@ -580,7 +601,10 @@ example.com
 ```
 
 Requests over HTTP/3 go through the same sites, routes and handlers as
-the others. One task owns the UDP socket and every QUIC connection on it;
+the others. A request body is held only up to its route's `max_body`: past
+it the client gets `413` at once and is asked to stop sending
+(STOP_SENDING), and the handshake bytes a client may send are capped at
+64 KiB per encryption level. One task owns the UDP socket and every QUIC connection on it;
 each request is answered in a task of its own. What is built: the QUIC
 handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno
@@ -592,11 +616,47 @@ request whose headers need table entries that are still on their way
 waits for them (up to 16 such requests per connection). Replies are
 encoded with QPACK's static table and plain literals.
 
-Not built yet: connection migration, Retry, 0-RTT, and key updates started
-by the client. WebSockets over HTTP/3 (RFC 9220) are proxied as
-[proxy.md](proxy.md#over-http2-and-http3) describes. The packet protection is checked
-against RFC 9001's test vectors and QPACK against RFC 9204's examples;
-`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client.
+Clients can move. A phone that switches from Wi-Fi to mobile data, or a
+client behind a NAT that changes its port, keeps its connection: Allium
+gives each client spare connection ids, follows its packets to the new
+address, and checks the new path with a PATH_CHALLENGE before it sends
+more than three times what arrived there. When the address itself changed
+(not only the port), congestion control starts again for the new path.
+
+Keys are renewed during a connection. When a client updates its 1-RTT
+keys Allium follows, and Allium updates them itself after about four
+million packets in one key phase, well within AES-GCM's limit (RFC 9001
+6.6).
+
+Retry protects the handshake from spoofed addresses. While more than 64
+handshakes are pending on a port, as under a flood of Initial packets
+with forged source addresses, each new client first gets a Retry with a
+token, and Allium does no work for it until the client comes back with
+the token from the same address. `http3_retry on` does this for every new
+client, at the cost of one more round trip:
+
+```
+example.com
+    http3 on
+    http3_retry on
+```
+
+When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
+already sent are answered, then the connection closes, and the server
+waits for this within its `grace` period, as it does for HTTP/1.1 and
+HTTP/2. A client that sends packets for a connection Allium no longer has
+(after an idle timeout, for instance) gets a stateless reset at once
+instead of waiting for its own timeout (RFC 9000 10.3; at most 100 a
+second). The idle timeout is 30 seconds, or the client's own when it
+asks for less.
+
+Not built yet: 0-RTT. WebSockets over HTTP/3 (RFC 9220) are proxied as
+[proxy.md](proxy.md#over-http2-and-http3) describes. The packet
+protection is checked against RFC 9001's test vectors, Retry against its
+Retry example, and QPACK against RFC 9204's examples; `tests/h3/run.sh`
+tests the server against aioquic, a full HTTP/3 client, including key
+updates, a client that moves twice, Retry, and a request still running
+when the server stops.
 
 ## Compression
 

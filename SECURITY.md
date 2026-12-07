@@ -55,8 +55,8 @@ Fuzzing and the review that went with it in December 2026 found and fixed:
   request ended, and each DATA piece copied the body so far. Worse, every
   datagram copied the whole connection state, bodies included, so a 17 MB
   upload cost over three minutes of server CPU. Bodies now stream in, stop
-  at 16 MiB (as for HTTP/2) with a `413`, and are never copied; the same
-  upload takes two seconds.
+  at the route's `max_body` (never past 16 MiB, as for HTTP/2) with a
+  `413`, and are never copied; the same upload takes two seconds.
 - **Quadratic reads**: an HTTP/1.1 body copied its buffer on every read (a
   64 MiB upload cost 20 s of CPU), and a head sent a byte at a time was
   rescanned whole for each byte. Both are now linear.

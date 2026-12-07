@@ -67,7 +67,7 @@ fn serve_upgraded(
     here := conn.local()
     http2.serve_streams_upgraded_with(
         conn,
-        http2.ServeOpts(early: early, extended_connect: true),
+        http2.ServeOpts(early: early, extended_connect: true, parallel: true),
         h2_fields(req),
         req.body,
         settings,
