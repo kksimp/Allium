@@ -496,6 +496,15 @@ expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")"
 expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
 expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
+# The three calls above went over one pooled HTTP/2 connection to the
+# backend, which stays open for the next request (Linux only: it counts
+# the backend's established sockets in /proc/net/tcp).
+if [ -r /proc/net/tcp ]; then
+    grp="$(printf ':%04X' "$gr")"
+    expect "grpc backend connection reused" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+    "$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say again > /dev/null
+    expect "grpc backend connection still one" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+fi
 if command -v python3 >/dev/null; then
     # gRPC-Web: a browser-style call over HTTP/1.1 becomes gRPC to the backend,
     # and the trailers come back as the body's last frame.
