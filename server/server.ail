@@ -94,6 +94,9 @@ struct Live
     ## Per port of the plan: whether cleartext HTTP/2 (h2c with prior
     ## knowledge) is answered beside HTTP/1.1.
     h2c List[bool]
+    ## Per port of the plan: whether each connection starts with a PROXY
+    ## protocol header (`proxy_protocol on` in its sites).
+    pp List[bool]
     header_ms int
     ## The address listeners open on (`bind`).
     bind str
@@ -258,6 +261,7 @@ pub fn not_built(c config.Config) List[str]
         unbuilt_routes(s.routes, mut out)
         wild_needs_dns(s, mut out)
         demand_needs_ask(s, mut out)
+        site_pp_problems(c, s, mut out)
     for u in c.upstreams
         unbuilt(u.settings, mut out)
         for sv in u.servers
@@ -280,6 +284,22 @@ pub fn not_built(c config.Config) List[str]
         if routes_by_sni(st) and stream_has_tls(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: `sni` passes TLS through to the backends, so the stream can't also have `tls`")
     out
+
+## A site's `proxy_protocol on` applies to its whole port, so every site on
+## the port must say the same; and a TLS port can't read the header yet
+## (kksimp/ail#2392).
+fn site_pp_problems(c config.Config, s config.Site, mut out List[str])
+    pp := config.find(s.settings, "proxy_protocol") else return
+    if proxy.pp_version(s.settings) == 0
+        return
+    for a in s.addresses
+        if a.https
+            out.push("{pp.at.file}:{pp.at.line}:{pp.at.col}: reading a PROXY header before TLS is not built yet (kksimp/ail#2392); use it on a plain HTTP port")
+            return
+        for o in c.sites
+            if o.addresses.any(|x| x.port == a.port) and proxy.pp_version(o.settings) == 0
+                out.push("{pp.at.file}:{pp.at.line}:{pp.at.col}: every site on port {a.port} must read the PROXY header, since it comes before the request names a site; add `proxy_protocol on` to {o.addresses[0].text} too")
+                return
 
 ## A wildcard site with an automatic certificate needs a DNS provider:
 ## only DNS-01 can prove a wildcard name.
@@ -379,6 +399,7 @@ fn live_of(c config.Config, plan route.Plan) Live
         limits: lim,
         idle_ms: ms_of(g, "idle_timeout", 75000),
         h2c: [not p.tls and h2c_on(c, p) for p in plan.ports],
+        pp: [reads_pp(c, p.port) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
         geo: geo_of(c),
@@ -959,38 +980,55 @@ fn serve_counted(conn net.Conn, index int, sh Shared, ip str)
 ## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
 fn serve_conn(conn net.Conn, index int, sh Shared)
     if conn.alpn() == "h2"
-        serve_h2(conn, index, sh, b"")
+        serve_h2(conn, index, sh, b"", conn.peer())
         return
     live := sh.live.get()
+    mut peer := conn.peer()
+    mut early := b""
+    if live.pp[index]
+        # The load balancer in front names the client in a PROXY protocol
+        # header (v1 or v2) before the first request (server/stream.ail).
+        got := client_proxy_header(conn) else err
+            io.eprint("allium: port {live.plan.ports[index].port}: {peer}: {err}")
+            conn.close()
+            return
+        if got.0 != ""
+            peer = got.0
+        early = got.1
+    mut rd := http1.reader_with(conn, early)
+    rd.idle_ms = live.idle_ms
     if live.h2c[index]
         # h2c with prior knowledge (RFC 9113 3.3): the client starts with
         # the HTTP/2 preface instead of a request line.
-        mut rd := http1.reader(conn)
-        rd.idle_ms = live.idle_ms
         is_h2 := rd.starts_with(H2_PREFACE) else
             conn.close()
             return
         if is_h2
-            serve_h2(conn, index, sh, rd.take())
+            serve_h2(conn, index, sh, rd.take(), peer)
             return
-        serve_h1_with(conn, index, sh, rd)
-        return
-    serve_h1(conn, index, sh)
+    serve_h1_with(conn, index, sh, rd, peer)
+
+## Whether the sites on `port` read a PROXY protocol header from each
+## connection.
+fn reads_pp(c config.Config, port int) bool
+    for s in c.sites
+        if s.addresses.any(|a| a.port == port)
+            if proxy.pp_version(s.settings) > 0
+                return true
+    false
 
 H2_PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 ## The HTTP/1.x loop: one request at a time, until the client or a reply
 ## closes the connection.
-fn serve_h1(conn net.Conn, index int, sh Shared)
-    serve_h1_with(conn, index, sh, http1.reader(conn))
-
-fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
+## `peer` is the client's address: the connection's, or the one its PROXY
+## protocol header named.
+fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer str)
     mut live := sh.live.get()
     mut ver := sh.version.load()
     mut rd := start
     rd.idle_ms = live.idle_ms
     rd.read_ms = live.header_ms
-    peer := conn.peer()
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
     here := conn.local()
@@ -1042,7 +1080,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader)
                     break
         if live.h2c[index] and uploads.len() == 0
             if settings := h2c_settings(req)
-                serve_upgraded(conn, rd.take(), index, sh, req, settings)
+                serve_upgraded(conn, rd.take(), index, sh, req, settings, peer)
                 return
         sh.inflight.add(1)
         mut reply := challenge(sh, req) else answer(ctx, req, t)
@@ -1137,8 +1175,7 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
 ## request, answered by the same code as HTTP/1.1.
-fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
-    peer := conn.peer()
+fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str)
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
     here := conn.local()

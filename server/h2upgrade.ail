@@ -52,11 +52,18 @@ fn h2_fields(req msg.Request) List[http2.Field]
     out
 
 ## Answers `101` and serves the connection as HTTP/2 until it ends.
-fn serve_upgraded(conn net.Conn, early bytes, index int, sh Shared, req msg.Request, settings bytes)
+fn serve_upgraded(
+    conn net.Conn,
+    early bytes,
+    index int,
+    sh Shared,
+    req msg.Request,
+    settings bytes,
+    peer str,
+)
     conn.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") else
         conn.close()
         return
-    peer := conn.peer()
     here := conn.local()
     http2.serve_streams_upgraded(
         conn,
