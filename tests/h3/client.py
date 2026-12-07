@@ -6,6 +6,7 @@ Usage: client.py PORT CA [OPTION...] PATH...
   --rounds N    ask for the paths N times, one round after another (the
                 later rounds can use the QPACK dynamic table once Allium's
                 SETTINGS arrived)
+  --post N      send each request as a POST with a body of N bytes
   --stats       print `qpack-encoder-bytes N` last: the bytes the client's
                 QPACK encoder stream sent (more than the stream type means it
                 filled Allium's dynamic table)"""
@@ -44,27 +45,37 @@ class Client(QuicConnectionProtocol):
             if getattr(e, "stream_ended", False):
                 got["done"].set_result(None)
 
-    async def get(self, path):
+    async def get(self, path, post=-1):
         sid = self._quic.get_next_available_stream_id()
         got = {"status": "?", "body": b"", "done": asyncio.get_event_loop().create_future()}
         self.waiting[sid] = got
-        self.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"),
+        method = b"GET" if post < 0 else b"POST"
+        self.h3.send_headers(sid, [(b":method", method), (b":scheme", b"https"),
                                    (b":authority", b"localhost"), (b":path", path.encode()),
                                    (b"user-agent", b"allium-tests-h3-client"),
                                    (b"x-allium-test", b"a value the QPACK encoder may keep in its table")],
-                            end_stream=True)
+                            end_stream=post < 0)
+        if post >= 0:
+            # In 16 KB DATA frames, as a browser uploads.
+            body, at = b"p" * post, 0
+            while at < len(body):
+                self.h3.send_data(sid, body[at:at + 16384], end_stream=False)
+                at += 16384
+            self.h3.send_data(sid, b"", end_stream=True)
         self.transmit()
-        await asyncio.wait_for(got["done"], 10)
+        await asyncio.wait_for(got["done"], 30)
         return got
 
 
 async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-    rounds, stats, paths = 1, False, []
+    rounds, stats, post, paths = 1, False, -1, []
     while args:
         a = args.pop(0)
         if a == "--rounds":
             rounds = int(args.pop(0))
+        elif a == "--post":
+            post = int(args.pop(0))
         elif a == "--stats":
             stats = True
         else:
@@ -80,7 +91,7 @@ async def main():
         c.connect(addr)
         await c.wait_connected()
         for _ in range(rounds):
-            results = await asyncio.gather(*[c.get(p) for p in paths])
+            results = await asyncio.gather(*[c.get(p, post) for p in paths])
             for r in results:
                 print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
         if stats:

@@ -37,6 +37,10 @@ check "2 MB file" "$(client /big.txt | cut -d' ' -f1,2)" "200 2000000"
 # backend, a plain request beside it, and the close handshake.
 check "websocket" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ws.py "$port" "$work/cert.pem" /ws 3 2>&1 | tr '\n' ' ' || true)" \
     "extended connect 1 websocket 200 one: m0 one: m1 one: m2 page 200 hello over h3 close 8 1000 ended "
+# Request bodies arrive in many DATA frames; one over 16 MiB is refused
+# while it streams in.
+check "POST body" "$(client --post 300000 /hello)" "200 13 hello over h3"
+check "POST over 16 MiB" "$(client --post 17000000 /hello | cut -d' ' -f1)" "413"
 check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 404 "
 # The second round's field sections refer to entries the first round put in
 # Allium's QPACK dynamic table.

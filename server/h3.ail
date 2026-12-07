@@ -62,7 +62,6 @@ struct H3Tun
 struct H3Req
     buf bytes = b""
     fields List[http2.Field]? = none
-    body List[u8] = []
     ## Payload bytes of the DATA frame being read that are still to come:
     ## a DATA payload is taken as it arrives, never held whole.
     data_left int = 0
@@ -88,6 +87,10 @@ struct H3Conn
     ## The client's QPACK encoder stream, once it is open.
     encoder int = -1
     reqs Map[int, H3Req] = {}
+    ## The request bodies read so far, by stream. They are kept apart from
+    ## `reqs` and changed only in place, so a body is never copied as it
+    ## grows.
+    bodies Map[int, List[u8]] = {}
     ## The client's unidirectional streams, by type once known.
     uni Map[int, int] = {}
     uni_buf Map[int, bytes] = {}
@@ -134,31 +137,16 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
         # Replies from request tasks.
         while true
             piece := out.try_recv() else break
-            if got_c := conns.get(piece.conn)
-                mut hc := got_c
-                hc.q.send(piece.id, piece.data, piece.fin)
-                if tun := piece.tun
-                    ws_begin(mut hc, tun)
-                conns[piece.conn] = hc
+            # A connection is always changed in place, through `conns[key]`:
+            # a copy of it would copy every request body it holds.
+            if conns.contains(piece.conn)
+                h3_piece(mut conns[piece.conn], piece)
             elif tun := piece.tun
                 ws_drop(tun)
         mut gone := List[str]()
         for key in conns.keys()
-            mut hc := conns.get(key) else continue
-            if hc.tuns.len() > 0
-                ws_pump(mut hc)
-            if hc.q.timeout() <= now
-                hc.q.on_timer(now)
-            for dg in hc.q.poll(now)
-                u.send_to(hc.q.peer, dg) else break
-            if hc.q.closed
+            if h3_tick(mut conns[key], u, now)
                 gone.push(key)
-                while hc.tuns.len() > 0
-                    ws_drop(hc.tuns.remove_at(0))
-                e := hc.q.error
-                if e != "" and e != "idle" and not e.starts_with("the client closed")
-                    io.eprint("allium: http3: {hc.q.peer}: {e}")
-            conns[key] = hc
         for key in gone
             if hc := conns.get(key)
                 first_ids.remove(hc.q.odcid.hex())
@@ -169,6 +157,30 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 ws_drop(tun)
     u.close()
     g.wait_all() else return
+
+## Sends a request task's reply `piece` on its stream.
+fn h3_piece(mut hc H3Conn, piece H3Out)
+    hc.q.send(piece.id, piece.data, piece.fin)
+    if tun := piece.tun
+        ws_begin(mut hc, tun)
+
+## Runs `hc`'s timers and sends what it has to send; true once it has
+## closed.
+fn h3_tick(mut hc H3Conn, u net.Udp, now int) bool
+    if hc.tuns.len() > 0
+        ws_pump(mut hc)
+    if hc.q.timeout() <= now
+        hc.q.on_timer(now)
+    for dg in hc.q.poll(now)
+        u.send_to(hc.q.peer, dg) else break
+    if not hc.q.closed
+        return false
+    while hc.tuns.len() > 0
+        ws_drop(hc.tuns.remove_at(0))
+    e := hc.q.error
+    if e != "" and e != "idle" and not e.starts_with("the client closed")
+        io.eprint("allium: http3: {hc.q.peer}: {e}")
+    true
 
 ## Handles one datagram: to its connection, or a new connection for a
 ## client's first Initial.
@@ -207,7 +219,20 @@ fn h3_datagram(
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
         conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))
-    mut hc := conns.get(key) else return
+    if conns.contains(key)
+        h3_conn_datagram(mut conns[key], d, now, key, index, sh, out, g)
+
+## The work of h3_datagram on connection `hc`.
+fn h3_conn_datagram(
+    mut hc H3Conn,
+    d net.Datagram,
+    now int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
     was_done := hc.q.done
     hc.q.on_datagram(d.data, now)
     if hc.q.done and not was_done
@@ -226,7 +251,6 @@ fn h3_datagram(
         acks := hc.qpack.take_out()
         if acks.len() > 0
             hc.q.send(hc.decoder, acks, false)
-    conns[key] = hc
 
 ## Stream data for HTTP/3: a request stream's frames, or a client's
 ## unidirectional stream (control, QPACK encoder).
@@ -248,20 +272,20 @@ fn h3_event(
             # Its field section will never be read (RFC 9204 4.4.2).
             hc.qpack.cancel(ev.id)
         hc.reqs.remove(ev.id)
+        hc.bodies.remove(ev.id)
         ws_end(mut hc, ev.id, false)
         return
-    mut r := hc.reqs.get(ev.id) else H3Req()
+    mut r := hc.reqs.remove(ev.id) else H3Req()
     if r.sent and not r.ws
+        hc.reqs[ev.id] = r
         return
     r.buf = r.buf.concat(ev.data)
     r.fin = ev.fin
-    hc.reqs[ev.id] = r
-    h3_progress(mut hc, ev.id, key, index, sh, out, g)
+    h3_read(mut hc, mut r, ev.id, key, index, sh, out, g)
 
 ## Reads the frames of request stream `id` that have arrived, and hands
 ## the request to a task once the stream ends. HEADERS that need QPACK
 ## entries still on their way stay unread until they come.
-@allow("expr.match.3")
 fn h3_progress(
     mut hc H3Conn,
     id int,
@@ -271,8 +295,24 @@ fn h3_progress(
     out Channel[H3Out],
     g TaskGroup,
 )
-    mut r := hc.reqs.get(id) else return
+    mut r := hc.reqs.remove(id) else return
+    h3_read(mut hc, mut r, id, key, index, sh, out, g)
+
+## The work of h3_progress on request `r`, out of the map; it puts `r`
+## back unless the connection is closed or the stream is done with.
+@allow("expr.match.3")
+fn h3_read(
+    mut hc H3Conn,
+    mut r H3Req,
+    id int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
     if r.sent and not r.ws
+        hc.reqs[id] = r
         return
     while true
         if r.data_left > 0 and r.buf.len() > 0
@@ -282,7 +322,7 @@ fn h3_progress(
             r.data_left -= n
             if r.ws
                 ws_up(mut hc, mut r, id, p)
-            elif not keep_body(mut r, p)
+            elif not keep_body(mut hc, id, p)
                 # Answered now, without the body; what more comes is dropped.
                 r.sent = true
                 hc.reqs[id] = r
@@ -332,6 +372,7 @@ fn h3_progress(
             hc.reqs[id] = r
         else
             hc.reqs.remove(id)
+            hc.bodies.remove(id)
         return
     if fields := r.fields
         if is_ws(fields)
@@ -346,16 +387,19 @@ fn h3_progress(
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
-        g.add(spawn h3_answer(fields, bytes.from_list(r.body), key, id, hc.q.peer, index, sh, out))
+        body := hc.bodies.remove(id) else List[u8]()
+        g.add(spawn h3_answer(fields, bytes.from_list(body), key, id, hc.q.peer, index, sh, out))
     hc.reqs[id] = r
 
-## Adds DATA payload `p` to the body of request `r`; false once the body
+## Adds DATA payload `p` to the body of stream `id`; false once the body
 ## would grow past h3.BODY_MAX, and the body is dropped.
-fn keep_body(mut r H3Req, p bytes) bool
-    if r.body.len() + p.len() > h3.BODY_MAX
-        r.body = []
+fn keep_body(mut hc H3Conn, id int, p bytes) bool
+    if not hc.bodies.contains(id)
+        hc.bodies[id] = List[u8]()
+    if hc.bodies[id].len() + p.len() > h3.BODY_MAX
+        hc.bodies.remove(id)
         return false
-    r.body.push_bytes(p)
+    hc.bodies[id].push_bytes(p)
     true
 
 fn blocked_count(hc H3Conn) int
@@ -482,8 +526,7 @@ fn ws_begin(mut hc H3Conn, tun H3Tun)
     mut r := hc.reqs.get(tun.id) else
         ws_end(mut hc, tun.id, true)
         return
-    early := bytes.from_list(r.body)
-    r.body = []
+    early := bytes.from_list(hc.bodies.remove(tun.id) else List[u8]())
     r.carried = true
     hc.reqs[tun.id] = r
     if early.len() > 0
@@ -502,7 +545,9 @@ fn ws_at(hc H3Conn, id int) int
 fn ws_up(mut hc H3Conn, mut r H3Req, id int, p bytes)
     i := ws_at(hc, id)
     if i < 0
-        r.body.push_bytes(p)
+        if not hc.bodies.contains(id)
+            hc.bodies[id] = List[u8]()
+        hc.bodies[id].push_bytes(p)
         return
     if hc.tuns[i].half or p.len() == 0
         return
@@ -529,6 +574,7 @@ fn ws_end(mut hc H3Conn, id int, fin bool)
     if fin
         hc.q.send(id, b"", true)
     hc.reqs.remove(id)
+    hc.bodies.remove(id)
     ws_drop(tun)
 
 fn ws_drop(tun H3Tun)

@@ -52,14 +52,22 @@ Fuzzing and the review that went with it in December 2026 found and fixed:
   itself now holds HTTP/2 and HTTP/3 fields to the same count and size
   limits as an HTTP/1.1 head.
 - **HTTP/3 request bodies** were held whole, with no limit, until the
-  request ended, and each DATA piece copied the body so far. Bodies now
-  stream in and stop at 16 MiB (as for HTTP/2) with a `413`.
+  request ended, and each DATA piece copied the body so far. Worse, every
+  datagram copied the whole connection state, bodies included, so a 17 MB
+  upload cost over three minutes of server CPU. Bodies now stream in, stop
+  at 16 MiB (as for HTTP/2) with a `413`, and are never copied; the same
+  upload takes two seconds.
 - **Quadratic reads**: an HTTP/1.1 body copied its buffer on every read (a
   64 MiB upload cost 20 s of CPU), and a head sent a byte at a time was
   rescanned whole for each byte. Both are now linear.
 - **Provider configuration**: a `,` in a Kubernetes Ingress or Docker label
-  path produced a configuration that did not parse, so one bad Ingress
-  stopped every route from that provider from updating.
+  path, or a `*` before the end of a Docker label path, produced a
+  configuration that did not parse, so one bad container or Ingress stopped
+  every route from that provider from updating. Such paths are now passed
+  over with a message.
+- **nginx import**: a directive with no value, such as
+  `proxy_next_upstream_tries ;`, crashed `allium import`. It is now an error
+  with the line, as nginx itself reports it.
 
 ## Reporting a problem
 
