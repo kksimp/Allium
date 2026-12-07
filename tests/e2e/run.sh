@@ -18,6 +18,8 @@ pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
 # Paths are E:/... already, so Git Bash must not rewrite arguments such as
 # `-subj /CN=localhost` or `/ws` into Windows paths.
 [ -n "$windows" ] && export MSYS_NO_PATHCONV=1
+# With no path conversion a Windows program needs NUL, not /dev/null.
+null=/dev/null; [ -n "$windows" ] && null=NUL
 [ -n "$windows" ] && [ -n "${AIL_SRC:-}" ] && export AIL_SRC="$(cygpath -m "$AIL_SRC")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
@@ -381,13 +383,13 @@ if command -v redis-server > /dev/null; then
     printf 'http://rediss.test:%s\n    respond 200 "from redis over TLS"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/rediss > /dev/null
 fi
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
-for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
+for _ in $(seq 50); do curl_ -o "$null" "http://127.0.0.1:$http/" && break; sleep 0.1; done
 
 pass=0; fail=0
 expect() { # NAME ACTUAL EXPECTED
     if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1: got [$2], want [$3]"; fi
 }
-code() { curl_ -o /dev/null -w '%{http_code}' "$@"; }
+code() { curl_ -o "$null" -w '%{http_code}' "$@"; }
 H="http://127.0.0.1:$http"
 # What this curl can do: HTTP/2, and PEM files for --cacert and --cert
 # (Windows' own curl uses Schannel, which has neither). A check that needs
@@ -407,7 +409,7 @@ need() { # h2|pem, then the check
 # itself (a curl's own %{redirect_url} can come out empty).
 redirect_of() {
     local out loc
-    out="$(curl_ -o /dev/null -D - -w 'CODE %{http_code}' "$@" | tr -d '\r')"
+    out="$(curl_ -o "$null" -D - -w 'CODE %{http_code}' "$@" | tr -d '\r')"
     loc="$(printf '%s\n' "$out" | grep -i '^location:' | head -n 1 | cut -d' ' -f2-)"
     case "$loc" in /*) loc="$(printf '%s' "${@: -1}" | grep -o '^[a-z]*://[^/]*')$loc" ;; esac
     echo "${out##*CODE } $loc"
@@ -437,7 +439,7 @@ expect "internal route" "$(code "$H/protected/here.txt")" "404"
 codes="$(for i in 1 2 3; do code "$H/limited"; echo; done | tr '\n' ' ')"
 expect "limit" "$codes" "200 200 429 "
 expect "limit retry-after" "$(curl_ -I "$H/limited" | tr -d '\r' | grep -i '^retry-after:' | cut -d' ' -f2)" "30"
-pre="$(curl_ -X OPTIONS -o /dev/null -w '%{http_code}' -D "$work/cors.h" -H 'Origin: https://app.test' -H 'Access-Control-Request-Method: POST' "$H/cors/x")"
+pre="$(curl_ -X OPTIONS -o "$null" -w '%{http_code}' -D "$work/cors.h" -H 'Origin: https://app.test' -H 'Access-Control-Request-Method: POST' "$H/cors/x")"
 expect "cors preflight" "$pre $(tr -d '\r' < "$work/cors.h" | grep -i '^access-control-allow-methods:' | cut -d' ' -f2-)" "204 GET, POST"
 expect "cors origin" "$(curl_ -I -H 'Origin: https://app.test' "$H/cors/x" | tr -d '\r' | grep -i '^access-control-allow-origin:' | cut -d' ' -f2)" "https://app.test"
 expect "cors other origin" "$(curl_ -I -H 'Origin: https://evil.test' "$H/cors/x" | tr -d '\r' | grep -ci '^access-control-allow-origin:')" "0"
@@ -471,7 +473,7 @@ expect "cache miss" "$(status "$work/c1.h")" "allium; fwd=miss; stored"
 expect "cache hit" "$(status "$work/c2.h")" "allium; hit"
 expect "cache same body" "$([ "$first" = "$second" ] && [ -n "$first" ] && echo same)" "same"
 expect "cache on disk" "$(find "$work/cache" -type f | wc -l | tr -d ' ')" "1"
-expect "cache key by uri" "$(curl_ -D - -o /dev/null "$H/cached/b" | tr -d '\r' | grep -i '^cache-status:' | cut -d' ' -f2-)" "allium; fwd=miss; stored"
+expect "cache key by uri" "$(curl_ -D - -o "$null" "$H/cached/b" | tr -d '\r' | grep -i '^cache-status:' | cut -d' ' -f2-)" "allium; fwd=miss; stored"
 
 # AI crawlers.
 expect "crawler block" "$(code -A 'Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)' "$H/")" "403"
@@ -511,7 +513,7 @@ PY
     expect "jwt issuer" "$(code -H "Authorization: Bearer ${tok#* }" "$H/jwt")" "401"
 fi
 expect "forward in" "$(curl_ -H 'Authorization: Bearer letmein' "$H/fwd")" "hi alice"
-expect "forward out" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/fwd")" "302 $H/login"
+expect "forward out" "$(curl_ -o "$null" -w '%{http_code} %{redirect_url}' "$H/fwd")" "302 $H/login"
 
 # Compression, each algorithm round-tripped by curl.
 for enc in gzip br zstd; do
@@ -535,7 +537,7 @@ expect "CL with TE" "$smuggle" "HTTP/1.1 400 Bad Request"
 # The proxy.
 expect "proxy path" "$(curl_ "$H/api/x?q=1" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/api/x?q=1"
 expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "127.0.0.1"
-for _ in $(seq 12); do curl_ -o /dev/null "$H/rolled"; done
+for _ in $(seq 12); do curl_ -o "$null" "$H/rolled"; done
 for _ in $(seq 30); do [ -f "$work/logs/rolled.log.2" ] && break; sleep 0.1; done
 expect "log roll" "$(ls "$work/logs" | grep -c '^rolled\.log')" "3"
 expect "log backend fields" "$(code "$H/uplog/auth")" "302"
@@ -562,8 +564,8 @@ if command -v redis-server > /dev/null; then
     provided "redis provider over TLS" "from redis over TLS" "" -H 'Host: rediss.test' "$H/"
 fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
-expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
-expect "maintenance" "$(curl_ -D - -o /dev/null "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "
+expect "methods refused" "$(curl_ -X POST -D - -o "$null" "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
+expect "maintenance" "$(curl_ -D - -o "$null" "$H/down" | tr -d '\r' | grep -iE '^HTTP|^retry-after:' | tr '\n' ' ')" "HTTP/1.1 503 Service Unavailable retry-after: 120 "
 expect "replace" "$(curl_ "$H/swapped")" "short and strong"
 expect "replace proxied" "$(curl_ "$H/swap/x" | grep -o '"name":"[a-z]*"')" '"name":"uno"'
 expect "geoip allowed" "$(curl_ -H 'X-Forwarded-For: 198.51.100.4' "$H/geo")" "from YY"
@@ -577,9 +579,9 @@ expect "streamed chunked upload" "$(curl_ -X POST -H 'Transfer-Encoding: chunked
 head -c 4000000 /dev/zero > "$work/big.bin"
 expect "streamed upload over max_body" "$(code -X POST --data-binary @"$work/big.bin" "$H/upload/x")" "413"
 expect "streamed chunked upload over max_body" "$(code -X POST -H 'Transfer-Encoding: chunked' --data-binary @"$work/big.bin" "$H/upload/x")" "413"
-expect "keep-alive after a streamed upload" "$(curl_ -X POST --data-binary @"$work/up.bin" "$H/upload/a" -o /dev/null --next -s "$H/upload/b" | grep -o '"path":"[^"]*"')" '"path":"/upload/b"'
+expect "keep-alive after a streamed upload" "$(curl_ -X POST --data-binary @"$work/up.bin" "$H/upload/a" -o "$null" --next -s "$H/upload/b" | grep -o '"path":"[^"]*"')" '"path":"/upload/b"'
 expect "forwarded header" "$(curl_ "$H/rfc7239/x" | python3 -c 'import json,sys; print(json.load(sys.stdin)["fwd"])')" "for=127.0.0.1;proto=http;host=\"127.0.0.1:$http\""
-need h2 expect "oidc redirects to the provider" "$(curl_ -o /dev/null -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
+need h2 expect "oidc redirects to the provider" "$(curl_ -o "$null" -w '%{redirect_url}' "$H/sso/page" | cut -d'?' -f1)" "http://127.0.0.1:$b1/authorize"
 expect "oidc login" "$(curl_ -L -c "$work/jar" -b "$work/jar" "$H/sso/page")" "hi alice@test"
 expect "oidc session" "$(curl_ -b "$work/jar" "$H/sso/other")" "hi alice@test"
 expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/other")" "302"
@@ -635,19 +637,19 @@ expect "chunked body" "$(curl_ "$H/one/chunked" | wc -l | tr -d ' ')" "3"
 expect "large body" "$(curl_ "$H/one/big" | wc -c | tr -d ' ')" "200000"
 names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | sort | uniq -c | awk '{print $1}' | tr '\n' ' ')"
 expect "round-robin" "$names" "2 2 "
-curl_ -o /dev/null "http://127.0.0.1:$b2/sick"
+curl_ -o "$null" "http://127.0.0.1:$b2/sick"
 sleep 2.5
 names="$(for i in 1 2 3 4; do curl_ "$H/api/n" | sed 's/.*"name":"\([^"]*\)".*/\1/'; echo; done | sort -u | tr '\n' ' ')"
 expect "health check" "$names" "one "
-curl_ -o /dev/null "http://127.0.0.1:$b2/well"
+curl_ -o "$null" "http://127.0.0.1:$b2/well"
 
 # Cleartext HTTP/2 (h2c with prior knowledge) beside HTTP/1.1.
-need h2 expect "h2c" "$(curl_ --http2-prior-knowledge -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "2 200"
+need h2 expect "h2c" "$(curl_ --http2-prior-knowledge -o "$null" -w '%{http_version} %{http_code}' "$H/")" "2 200"
 need h2 expect "h2c proxy" "$(curl_ --http2-prior-knowledge "$H/one/y" | sed 's/.*"path":"\([^"]*\)".*/\1/')" "/y"
-expect "h1 beside h2c" "$(curl_ --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$H/")" "1.1 200"
+expect "h1 beside h2c" "$(curl_ --http1.1 -o "$null" -w '%{http_version} %{http_code}' "$H/")" "1.1 200"
 # h2c by Upgrade: the request that asks is answered on stream 1, and the
 # connection goes on as HTTP/2.
-need h2 expect "h2c upgrade" "$(curl_ --http2 -o /dev/null -o /dev/null -w '%{http_version} %{num_connects} ' "$H/" "$H/index.html")" "2 1 2 0 "
+need h2 expect "h2c upgrade" "$(curl_ --http2 -o "$null" -o "$null" -w '%{http_version} %{num_connects} ' "$H/" "$H/index.html")" "2 1 2 0 "
 need h2 expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":[0-9]*')" '"got":3'
 
 # WebSocket proxying.
@@ -661,12 +663,12 @@ expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
-need h2 expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "2 200"
-expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
+need h2 expect "h2" "$(curl_ -k --http2 -o "$null" -w '%{http_version} %{http_code}' "$S/")" "2 200"
+expect "h1 over tls" "$(curl_ -k --http1.1 -o "$null" -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
 need h2 expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
 need h2 expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
 # Two streams on one connection: the quick one is answered while the slow one waits on its backend.
-need h2 expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o /dev/null -o /dev/null -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
+need h2 expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o "$null" -o "$null" -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
 for _ in $(seq 50); do echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -q 'Cert Status: good' && break; sleep 0.1; done
 expect "ocsp stapling" "$(echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -o 'Cert Status: good')" "Cert Status: good"
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
@@ -714,7 +716,7 @@ expect "fastcgi param" "$(FCV=APP_ENV fcv "$P/")" "test"
 expect "fastcgi httpoxy" "$(FCV=HTTP_PROXY fcv -H 'Proxy: http://evil.test' "$P/")" ""
 expect "fastcgi static" "$(curl_ "$P/style.css")" "body { }"
 expect "fastcgi hidden" "$(curl_ "$P/.env" | grep -c secret)" "0"
-expect "fastcgi location" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
+expect "fastcgi location" "$(curl_ -o "$null" -w '%{http_code} %{redirect_url}' "$P/redirect.php")" "302 $P/elsewhere"
 expect "fastcgi status" "$(curl_ -w ' %{http_code}' "$P/missing.php")" "no such page 404"
 expect "fastcgi big" "$(curl_ "$P/big.php" | wc -c | tr -d ' ')" "100000"
 SG="http://127.0.0.1:$php/s"; UG="http://127.0.0.1:$php/u"
@@ -724,11 +726,11 @@ expect "scgi status" "$(curl_ -w ' %{http_code}' "$SG/missing.php")" "no such pa
 expect "scgi big" "$(curl_ "$SG/big.php" | wc -c | tr -d ' ')" "100000"
 expect "uwsgi post" "$(curl_ -d hello "$UG/u?x=2" | grep -E '^(REQUEST_METHOD|QUERY_STRING|BODY)=' | tr '\n' ' ')" "QUERY_STRING=x=2 REQUEST_METHOD=POST BODY=hello "
 expect "uwsgi status" "$(curl_ -w ' %{http_code}' "$UG/missing.php")" "no such page 404"
-expect "breaker closed" "$(curl_ -o /dev/null -w '%{http_code} ' "http://127.0.0.1:$php/broken/1"; curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/2")" "502 502"
-expect "breaker open" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/3")" "503"
+expect "breaker closed" "$(curl_ -o "$null" -w '%{http_code} ' "http://127.0.0.1:$php/broken/1"; curl_ -o "$null" -w '%{http_code}' "http://127.0.0.1:$php/broken/2")" "502 502"
+expect "breaker open" "$(curl_ -o "$null" -w '%{http_code}' "http://127.0.0.1:$php/broken/3")" "503"
 expect "502 reason logged" "$(grep -cE "allium: (backend .*:$dead: |proxy .*no backend is up)" "$work/allium.err" | sed 's/^[1-9][0-9]*$/yes/')" "yes"
 expect "502 reason logged once" "$(grep "allium: backend .*:$dead: " "$work/allium.err" | sort | uniq -d | wc -l | tr -d ' ')" "0"
-expect "breaker retry-after" "$(curl_ -D - -o /dev/null "http://127.0.0.1:$php/broken/4" | grep -ic '^retry-after: [0-9]')" "1"
+expect "breaker retry-after" "$(curl_ -D - -o "$null" "http://127.0.0.1:$php/broken/4" | grep -ic '^retry-after: [0-9]')" "1"
 expect "uwsgi big" "$(curl_ "$UG/big.php" | wc -c | tr -d ' ')" "100000"
 
 # Tracing: a caller's trace goes on to the backend with Allium's span, and
@@ -737,7 +739,7 @@ T=4bf92f3577b34da6a3ce929d0e0e4736
 tp="$(curl_ -H "traceparent: 00-$T-00f067aa0ba902b7-01" "$H/one/tp")"
 expect "trace continues" "$(echo "$tp" | cut -d- -f1,2,4)" "00-$T-01"
 expect "trace new span" "$([ "$(echo "$tp" | cut -d- -f3)" != 00f067aa0ba902b7 ] && echo yes)" "yes"
-curl_ -o /dev/null -H "traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa0ba902b7-00" "$H/one/tp"
+curl_ -o "$null" -H "traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa0ba902b7-00" "$H/one/tp"
 for _ in $(seq 60); do grep -q "$T" "$work/traces.jsonl" 2>/dev/null && break; sleep 0.1; done
 expect "trace exported" "$(grep -o "\"traceId\":\"$T\",\"spanId\":\"[0-9a-f]*\",\"parentSpanId\":\"00f067aa0ba902b7\"" "$work/traces.jsonl" | wc -l | tr -d ' ')" "1"
 expect "unsampled not exported" "$(grep -c aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$work/traces.jsonl")" "0"
@@ -783,14 +785,14 @@ expect "site proxy protocol v2" "$(pp_get '\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0
 need h2 expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
 expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
-expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
+expect "stream deny" "$(curl_ -o "$null" -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
 # Client certificates (client_ca).
 M="https://localhost:$mtls/"
 need pem expect "mtls with a certificate" "$(curl_ --cacert "$work/cert.pem" --cert "$work/client.pem" --key "$work/client.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "hi tester"
-expect "mtls without one" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+expect "mtls without one" "$(curl_ -o "$null" -w '%{http_code}' --cacert "$work/cert.pem" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/rogue.key" -out "$work/rogue.pem" -days 2 -subj /CN=rogue 2>/dev/null
-expect "mtls with a stranger's" "$(curl_ -o /dev/null -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
+expect "mtls with a stranger's" "$(curl_ -o "$null" -w '%{http_code}' --cacert "$work/cert.pem" --cert "$work/rogue.pem" --key "$work/rogue.key" --resolve "localhost:$mtls:127.0.0.1" "$M")" "000"
 
 # The local CA: local names by default, and `tls internal`.
 R="$work/data/pki/local/root.crt"
@@ -798,7 +800,7 @@ expect "local ca root" "$(test -s "$R" && echo yes)" "yes"
 need pem expect "local ca name" "$(curl_ --cacert "$R" --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "local"
 need pem expect "local ca address" "$(curl_ --cacert "$R" "https://127.0.0.1:$lca/")" "local"
 need pem expect "tls internal" "$(curl_ --cacert "$R" --resolve "intra.example.com:$lca:127.0.0.1" "https://intra.example.com:$lca/")" "intra"
-expect "local ca untrusted" "$(curl_ -o /dev/null -w '%{http_code}' --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "000"
+expect "local ca untrusted" "$(curl_ -o "$null" -w '%{http_code}' --resolve "app.localhost:$lca:127.0.0.1" "https://app.localhost:$lca/")" "000"
 
 # Prometheus metrics.
 curl_ "http://127.0.0.1:$mport/metrics" > "$work/metrics.txt"
@@ -838,7 +840,7 @@ expect "admin put wrong key" "$(printf 'http://other.test:%s\n    respond 200\n'
 expect "admin delete site" "$(code -X DELETE "$A/config/sites/patched.test") $(code -X DELETE "$A/config/sites/patched.test")" "200 404"
 expect "admin deleted" "$(curl_ -H 'Host: patched.test' "$H/" | grep -c patched)" "0"
 expect "admin purge" "$(curl_ -X POST -d '{"prefix":""}' "$A/cache/purge" | grep -c '"purged"')" "1"
-expect "admin dashboard" "$(curl_ "$A/" | grep -c '<title>Allium</title>') $(curl_ -D - -o /dev/null "$A/" | grep -ic '^x-frame-options: DENY')" "1 1"
+expect "admin dashboard" "$(curl_ "$A/" | grep -c '<title>Allium</title>') $(curl_ -D - -o "$null" "$A/" | grep -ic '^x-frame-options: DENY')" "1 1"
 expect "admin metrics" "$(curl_ "$A/metrics" | grep -c '^allium_build_info{')" "1"
 
 # watch on: saving the file reloads it.
@@ -853,7 +855,7 @@ expect "allium reload" "$(.build/allium reload "$work/allium.conf")" "allium: re
 mport2=$((base + 15))
 printf 'global\n    bind 127.0.0.1\n    max_connections 100 per_ip 1\n\n:%s\n    respond 200 "m"\n' "$mport2" > "$work/max.conf"
 .build/allium run "$work/max.conf" 2>/dev/null & pids+=($!)
-for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$mport2/" && break; sleep 0.1; done
+for _ in $(seq 50); do curl_ -o "$null" "http://127.0.0.1:$mport2/" && break; sleep 0.1; done
 exec 7<>"/dev/tcp/127.0.0.1/$mport2"
 sleep 0.2
 expect "max_connections per ip full" "$(code "http://127.0.0.1:$mport2/")" "000"
@@ -863,7 +865,7 @@ expect "max_connections per ip freed" "$(curl_ "http://127.0.0.1:$mport2/")" "m"
 
 # SNI passthrough: TLS goes through undecrypted to the HTTPS site.
 expect "sni passthrough" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st6:127.0.0.1" "https://localhost:$st6/")" "<h1>home</h1>"
-expect "sni no match" "$(curl_ -k -o /dev/null -w '%{http_code}' --resolve "nomatch.test:$st6:127.0.0.1" "https://nomatch.test:$st6/")" "000"
+expect "sni no match" "$(curl_ -k -o "$null" -w '%{http_code}' --resolve "nomatch.test:$st6:127.0.0.1" "https://nomatch.test:$st6/")" "000"
 
 # health tcp on a stream: the backend nobody listens on is marked down.
 for _ in $(seq 30); do curl_ "http://127.0.0.1:$mport/metrics" | grep -q "allium_upstream_up{backend=\"http://127.0.0.1:$dead\"} 0" && break; sleep 0.1; done
@@ -878,7 +880,7 @@ expect "user unknown" "$(.build/allium run "$work/user.conf" 2>&1 >/dev/null | g
 if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
     sed -i.bak 's/no-such-user/nobody/' "$work/user.conf"
     .build/allium run "$work/user.conf" 2>/dev/null & upid=$!; pids+=($upid)
-    for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$uport/" && break; sleep 0.1; done
+    for _ in $(seq 50); do curl_ -o "$null" "http://127.0.0.1:$uport/" && break; sleep 0.1; done
     expect "user drops root" "$(curl_ "http://127.0.0.1:$uport/") $(ps -o user= -p "$upid" | tr -d ' ')" "u nobody"
 fi
 
