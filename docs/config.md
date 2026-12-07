@@ -474,6 +474,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `crawlers` | `crawlers allow\|block\|pay` | a site, a route, a chain block | What AI crawlers get: allowed, blocked, or HTTP 402. |
 | `plugin` | `plugin NAME`<br>`plugin NAME ARGS...` | a site, a route, a chain block | Run middleware NAME from an extension compiled in with allium build --with, with these arguments. |
 | `use` | `use CHAINS...` | a site, a route, a chain block | Apply these middleware chains. |
+| `proxy_protocol` | `proxy_protocol on\|off`<br>`proxy_protocol v1\|v2` | a site, a stream block, a proxy block, an upstream block | Read (site or stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header. |
 | `methods` | `methods NAMES...` | a site, a route, a chain block, a cache block, a cors block | The methods allowed (others get 405), cached (cache) or allowed across origins (cors). |
 
 ### Proxy blocks
@@ -521,7 +522,6 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `sni` | `sni HOSTS... -> TARGET...` | a stream block | Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted. |
 | `protocol` | `protocol tcp\|udp` | a stream block | Whether the stream relays TCP connections (the default) or UDP datagrams. |
-| `proxy_protocol` | `proxy_protocol on\|off`<br>`proxy_protocol v1\|v2` | a stream block, a proxy block, an upstream block | Read (stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header. |
 
 ### tls blocks
 

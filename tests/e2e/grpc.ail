@@ -1,8 +1,8 @@
 ## A gRPC server and client for the end-to-end tests (tests/e2e/run.sh).
 ##
-##     grpc.ail serve ADDR            answers over h2c:
+##     grpc.ail serve ADDR            answers over h2c (ADDR may be unix:PATH):
 ##         /echo.Echo/Say     one message back: "echo: " and the request,
-##                            with trailer x-note: said
+##                            with trailer x-note: said; /unix.Echo/Say too
 ##         /echo.Echo/Count   three messages: "1", "2", "3"
 ##         /echo.Echo/Fail    status NotFound, "no such thing"
 ##         /grpc.health.v1.Health/Check   SERVING for "" and echo.Echo
@@ -25,9 +25,14 @@ fn main() !
 fn serve(addr str) !
     mut s := grpc.server()
     s.handle("/echo.Echo/Say", say)
+    s.handle("/unix.Echo/Say", say)
     s.handle("/echo.Echo/Count", count)
     s.handle("/echo.Echo/Fail", fail_call)
     s.handle("/grpc.health.v1.Health/Check", health)
+    if path := addr.strip_prefix("unix:")
+        l := net.listen_unix(path)?
+        s.run(l)?
+        return
     s.serve(addr)?
 
 fn say(c grpc.Call) ! grpc.GrpcError

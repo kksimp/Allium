@@ -152,8 +152,8 @@ fn probe(c Check) Probe
 ## A connection to backend `t`: its Unix socket, TLS with the group's
 ## settings (backendtls.ail), or plain TCP.
 pub fn dial_target(t config.Target, opts List[config.Setting], ms int) net.Conn ! str
-    if t.scheme == "unix"
-        c := net.connect_unix_within(t.path, ms) else err
+    if t.scheme == "unix" or t.socket != ""
+        c := net.connect_unix_within(if t.socket != "" then t.socket else t.path, ms) else err
             return "{err}"
         return c
     if tls_scheme(t)

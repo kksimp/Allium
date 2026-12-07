@@ -296,8 +296,6 @@ benchmark use it too. No test or benchmark ever calls a real model API.
 
 ## Not built yet
 
-- `allium explain` and `allium suggest`, the offline configuration assistant
-  (milestone M9).
 - The agent-safe admin API with dry runs and rollback (milestone M7).
 - Request coalescing for the semantic cache: concurrent identical requests
   that miss each go to the backend.
