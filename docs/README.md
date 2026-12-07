@@ -5,6 +5,7 @@ Start with the [README](../README.md) for what Allium is and where it stands.
 | Document | Read it to |
 |---|---|
 | [v1-spec.md](v1-spec.md) | learn what v1 contains, how it is configured and built, and the performance bar it must clear |
+| [install.md](install.md) | install the static binary or run the container image, and build and check both yourself |
 | [cli.md](cli.md) | use the `allium` command: its commands, options and exit codes |
 | [config.md](config.md) | write `allium.conf`: sites, routes, automatic HTTPS, values, and every setting |
 | [serving.md](serving.md) | run Allium: how requests find their site, static files, HTTPS and HTTP/2, compression, logs, reloads and limits |

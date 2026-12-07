@@ -7,3 +7,5 @@
 # An older layout kept the AIL toolchain here; it now lives in ~/.cache/allium.
 /.ail/
 /.ail-test-*
+# Release output (tools/release.sh, tools/docker.sh).
+/dist/
