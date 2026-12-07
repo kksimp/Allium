@@ -52,6 +52,12 @@ pub struct Request
     pub start_ns int = 0
     ## The user `auth` let in, or "".
     pub user str = ""
+    ## The target the client sent, once a rewrite or an internal redirect
+    ## has changed `target` ("" until then). `uri()` gives it either way.
+    pub request_uri str = ""
+    ## Whether an internal redirect routed this request again; rate limits
+    ## counted it the first time.
+    pub internal bool = false
     ## Tracing (`tracing`): Allium's span as `TRACE-SPAN-FLAGS`, and the
     ## caller's span id; "" when not traced.
     pub trace str = ""
@@ -97,9 +103,10 @@ pub fn Request.remote_port(self) str
 pub fn Request.scheme(self) str
     if self.tls then "https" else "http"
 
-## The path and query as the client sent them.
+## The path and query as the client sent them, before any rewrite or
+## internal redirect (nginx's `$request_uri`).
 pub fn Request.uri(self) str
-    self.target
+    if self.request_uri != "" then self.request_uri else self.target
 
 ## The IP address of `peer` (`ip:port` or `[v6]:port`).
 pub fn ip_of(peer str) str
@@ -177,6 +184,11 @@ pub struct Reply
     pub handler str = ""
     ## The backend that answered, for logs.
     pub upstream str = ""
+    ## An internal redirect: when set, the request is routed again with this
+    ## target (a path, and a query after `?`, or none) instead of being
+    ## answered. `try` and directory index files set it, as nginx's
+    ## `try_files` and `index` do.
+    pub reroute str = ""
     ## Set on a `101` reply that switches the connection to a tunnel.
     pub tunnel Tunnel? = none
     ## Extra fields for the JSON access log (the MCP method and tool, the
@@ -223,6 +235,11 @@ pub fn redirect(status int, location str) Reply
     mut r := error_page(status)
     r.headers.push(Header(name: "location", value: location))
     r
+
+## An internal redirect to `target`: the request is routed again (see
+## `Reply.reroute`).
+pub fn reroute(target str) Reply
+    Reply(status: 0, reroute: target)
 
 ## The value of header `name` (lower case) in the reply.
 pub fn Reply.header(self, name str) str?

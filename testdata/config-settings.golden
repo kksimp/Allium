@@ -40,7 +40,7 @@
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
 | `index` | `index NAMES...` | a site, a route, a files block, a fastcgi, scgi or uwsgi block | The files tried for a directory request. |
-| `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; =404 ends with a status. |
+| `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; the last is routed again, =404 ends with a status, off turns it off. |
 | `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
 | `fastcgi` | `fastcgi [MATCH] -> TARGET` | a site, a route | Send requests to a FastCGI server such as PHP-FPM. |
 | `scgi` | `scgi [MATCH] -> TARGET` | a site, a route | Send requests to an SCGI server. |
@@ -54,8 +54,8 @@
 | `errors` | `errors STATUS... -> PAGE [template]` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
-| `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, or remove it with -Name. |
-| `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value. |
+| `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, add another with +Name, or remove it with -Name. |
+| `limit` | `limit RATE per ip\|key\|host\|user [burst NUMBER] [nodelay] [status STATUS]`<br>`limit RATE per header NAME [burst NUMBER] [nodelay] [status STATUS]` | a site, a route, a chain block | Rate-limit requests per client IP, API key, host, signed-in user or header value; refused with 429, or status. |
 | `tokens` | `tokens RATE per key\|ip`<br>`tokens RATE per header NAME` | a site, a route, a chain block | Limit LLM tokens per API key, counted from responses. |
 | `auth` | `auth basic\|keys FILE [realm VALUE] [header VALUE]`<br>`auth jwt KEY [issuer VALUE]`<br>`auth forward URL`<br>`auth oidc ISSUER client CLIENT secret SECRET [scope VALUE] [claim VALUE] [session DURATION] [callback VALUE] [logout VALUE]` | a site, a route, a chain block | Require authentication: basic users, API keys, JWT, a forward-auth service, or an OpenID Connect login. |
 | `allow_countries` | `allow_countries CODES...` | a site, a route, a chain block | Allow only clients from these countries (ISO codes, by geoip); others get 403. |

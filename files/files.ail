@@ -43,13 +43,21 @@ pub fn serve(req msg.Request, o Options, v route.Vars) msg.Reply
     serve_path(req, o, req.path, true)
 
 ## Try-files: the first entry that names an existing file wins; `=CODE`
-## ends the list with that status.
+## ends the list with that status. The last entry, unless it is a status,
+## is not looked up: the request is routed again to it (an internal
+## redirect, as nginx's `try_files`), so `/index.php?{query}` reaches the
+## route that runs PHP.
 fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
-    for t in o.try
+    last := o.try.len() - 1
+    for i, t in o.try.enumerate()
         if code := t.strip_prefix("=")
             n := code.to_int() else 404
             return msg.error_page(n)
         want := route.expand(t, v)
+        if i == last
+            if not want.starts_with("/")
+                return msg.error_page(404)
+            return msg.reroute(want)
         p := clean(want) else continue
         if p.ends_with("/")
             if found_index(o, p) != none
@@ -136,7 +144,9 @@ fn found_index(o Options, p str) Found?
             return f
     none
 
-## Serves request path `p`. `redirect_dirs` sends `/dir` to `/dir/`.
+## Serves request path `p`. `redirect_dirs` sends `/dir` to `/dir/`. A
+## directory's index file is an internal redirect to that file, with the
+## query kept, so the route for its name serves it (`index.php` runs).
 fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
     full := fs_path(o, p) else return msg.error_page(404)
     m := fs.metadata(full) else err
@@ -148,7 +158,9 @@ fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
                 return msg.redirect(301, "{p}/{q}")
             return msg.error_page(404)
         if f := found_index(o, p)
-            return send(req, o, f)
+            name := f.path.slice((f.path.rfind("/") else -1) + 1, f.path.len())
+            q := if req.query == "" then "" else "?{req.query}"
+            return msg.reroute("{p}{name}{q}")
         if o.browse
             return listing(req, full, p)
         return msg.error_page(403)

@@ -899,6 +899,12 @@ def start_server(kind, n, conf, work, allium, failures):
             failures.append(f"nginx config {n}: nginx -t failed: {test.stderr.strip()}")
             return None
     else:
+        # The reference file itself must convert with nothing left over (exit 0), before the copy is served.
+        ref = subprocess.run([allium, "import", os.path.join(HERE, CONFIGS[n]), "-o", os.devnull],
+                             capture_output=True, text=True)
+        if ref.returncode != 0:
+            failures.append(f"allium config {n}: allium import {CONFIGS[n]} exit {ref.returncode}: "
+                            f"{ref.stderr.strip()}")
         out = os.path.join(work, f"allium-{n}.conf")
         imp = subprocess.run([allium, "import", conf, "-o", out], capture_output=True, text=True)
         if imp.returncode != 0:

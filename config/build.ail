@@ -439,7 +439,7 @@ fn items(
             else
                 handler = h
                 handler_line = n.line
-        if h == "try" and not root_here
+        if h == "try" and not root_here and st.texts("paths") != ["off"]
             ps.add_hint(
                 n.file,
                 n.line,

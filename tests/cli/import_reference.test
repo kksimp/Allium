@@ -7,10 +7,11 @@ http://php.example.com
     root /var/www/php
     index index.php, index.html
     try {path}, {path}/, /index.php?{query}
+    files
     ~ \.php$
         fastcgi -> unix:/run/php/php8.3-fpm.sock
             split .php
             index index.php
+        try off
     ~ /\.ht
         deny all
-    files
