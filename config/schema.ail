@@ -73,6 +73,7 @@ fn all_specs() List[Spec]
     [
         # The global block.
         s("admin", "G", ["at:addr|off [token_file path]"], "Where the admin API listens (off by default); a public address needs a bearer token file."),
+        s("file_cache", "G", ["bool [max int] [valid duration]"], "The open-file cache of static files: link checks and missing paths, on by default, up to max entries (16384), each trusted for valid (1s)."),
         s("geoip", "G", ["path"], "A MaxMind DB country (or city) database, for allow_countries, deny_countries and \{country}."),
         s("trusted_proxies", "G", ["from:cidr..."], "Believe these proxies (load balancers, CDNs) about the client's address."),
         s("client_ip_header", "G", ["name:any"], "The header trusted proxies name the client in: X-Forwarded-For by default, or Forwarded (RFC 7239)."),
