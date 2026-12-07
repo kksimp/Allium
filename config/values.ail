@@ -263,7 +263,7 @@ fn default_port(scheme str) int
 pub fn read_target(s str) Target ! str
     if s.starts_with("unix:")
         p := s.slice(5, s.len())
-        if p == "" or not (p.starts_with("/") or p.starts_with("@"))
+        if not socket_path(p, on_windows())
             return "\"{s}\": a socket address is unix:/absolute/path"
         return Target(scheme: "unix", path: p)
     if s.contains("://")
@@ -276,7 +276,7 @@ pub fn read_target(s str) Target ! str
         if sock := rest.strip_prefix("unix:")
             if scheme != "h2c" and scheme != "grpc"
                 return "\"{s}\": only h2c and grpc backends go over a Unix socket this way; write unix:/path for HTTP/1.1"
-            if not (sock.starts_with("/") or sock.starts_with("@"))
+            if not socket_path(sock, on_windows())
                 return "\"{s}\": a socket address is {scheme}://unix:/absolute/path"
             return Target(scheme: scheme, socket: sock)
         slash := rest.find("/") else rest.len()
@@ -297,6 +297,22 @@ pub fn read_target(s str) Target ! str
         return Target(scheme: "", upstream: s)
     port := read_port(port_text)?
     Target(scheme: "http", host: if host == "" then "127.0.0.1" else host, port: port)
+
+## Whether `p` is a Unix socket path Allium takes: absolute (`/run/app.sock`),
+## abstract (`@name`), or on Windows a drive path (`C:/run/app.sock`, `C:\run\app.sock`).
+fn socket_path(p str, windows bool) bool
+    if p.starts_with("/") or p.starts_with("@")
+        return true
+    cs := p.chars()
+    windows
+        and cs.len() > 3
+        and cs[0].is_alpha()
+        and cs[1] == ':'
+        and (cs[2] == '/' or cs[2] == '\\')
+
+## Whether this is Windows (`OS` is `Windows_NT` there).
+fn on_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
 
 ## An address to listen on: `:port`, `host:port` or `unix:/path`.
 fn read_addr(s str) Value ! str
@@ -410,6 +426,13 @@ fn check_regex(re str) ! Fail
     assert_eq(read_target("h2c://unix:/run/app.sock")?.text(), "h2c://unix:/run/app.sock")
     assert((read_target("https://unix:/run/app.sock") else Target()) == Target())
     assert((read_target("grpc://unix:app.sock") else Target()) == Target())
+    assert(socket_path("/run/app.sock", false))
+    assert(socket_path("@app", false))
+    assert(not socket_path("E:/run/app.sock", false))
+    assert(socket_path("E:/run/app.sock", true))
+    assert(socket_path("E:\\run\\app.sock", true))
+    assert(not socket_path("app.sock", true))
+    assert(not socket_path("E:", true))
     assert_eq(read_target("https://api.example.com/v2")?, Target(
         scheme: "https",
         host: "api.example.com",
