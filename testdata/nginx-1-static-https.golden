@@ -10,12 +10,14 @@ http://example.com, http://www.example.com
     redirect -> https://example.com{uri} 301
     compress gzip
         types text/html, text/css, application/javascript, image/svg+xml
+        min_size 20b
 
 https://www.example.com
     tls /etc/ssl/example.com.pem /etc/ssl/example.com.key
     redirect -> https://example.com{uri} 301
     compress gzip
         types text/html, text/css, application/javascript, image/svg+xml
+        min_size 20b
 
 https://example.com
     tls
@@ -29,10 +31,11 @@ https://example.com
     errors 404 -> /404.html
     compress gzip
         types text/html, text/css, application/javascript, image/svg+xml
+        min_size 20b
+    files
     /assets/*
         expires 30d
-        header Cache-Control "public, immutable"
+        header +Cache-Control "public, immutable"
     /favicon.ico
         expires 7d
         log off
-    files

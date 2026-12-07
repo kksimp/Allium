@@ -29,6 +29,8 @@ pub struct Verdict
     pub delay_ms int = 0
     ## For a refusal: when a retry may pass (seconds, for `Retry-After`).
     pub retry_s int = 0
+    ## For a refusal: the status to answer with (`status`; 429 by default).
+    pub status int = 429
 
 ## Applies every `limit` line in `s` to `req`, in order. The first refusal
 ## wins; delays add up.
@@ -63,7 +65,11 @@ pub fn check(lim Limiter, st config.Setting, req msg.Request, now int) Verdict
         due := m.get(id) else now
         start := if due > now then due else now
         if start - now > slack
-            out = Verdict(ok: false, retry_s: (start - slack - now + 999999) / 1000000)
+            out = Verdict(
+                ok: false,
+                retry_s: (start - slack - now + 999999) / 1000000,
+                status: st.status("status", 429),
+            )
         else
             m[id] = start + step
             if not st.has("nodelay")
@@ -138,6 +144,13 @@ fn req_from(ip str) msg.Request
     # Another client has its own bucket; a second later one more passes.
     assert(check(lim, st, req_from("10.0.0.2"), t).ok)
     assert(check(lim, st, r, t + 1000000).ok)
+
+@test fn refusal_status()
+    lim := new_limiter()
+    st := limit_rule("limit 1/min per ip nodelay status 503")
+    assert_eq(check(lim, st, req_from("10.0.0.1"), 0).ok, true)
+    v := check(lim, st, req_from("10.0.0.1"), 1000)
+    assert_eq((v.ok, v.status), (false, 503))
 
 @test fn delays_within_burst()
     lim := new_limiter()

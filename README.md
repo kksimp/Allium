@@ -34,7 +34,7 @@ and none of them is a release.
 | M7 Dynamic config | admin API, metrics | built: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis (with TLS), Docker and Kubernetes (Ingress and Gateway API, in-cluster over HTTPS, TLS secrets) providers |
 | M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | built, off by default while it is new (`http3 on`): the QUIC handshake, packet protection, loss recovery and flow control, key updates, Retry, connection migration, HTTP/3 with a QPACK dynamic table for request headers, Alt-Svc, and WebSockets over HTTP/3; tested against aioquic (`tests/h3/run.sh`) |
 | M9 Migration and ops | `allium import`, services, binary upgrade, extensions, the configuration assistant | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`), `allium explain` and `allium suggest`; binary upgrade waits on kksimp/ail#2314 |
-| M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
+| M10 Gate | every benchmark row, the nginx acceptance suite, docs | the nginx acceptance suite passes: the five reference nginx configurations, converted by `allium import`, give the same answers as nginx (`tests/nginx/run.sh`), and so do the hand-written [examples](examples/); the benchmark gate is not run yet |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every
 row of the [benchmark table](docs/benchmarks.md).
@@ -75,7 +75,8 @@ printf ':8080\n    files .\n' > allium.conf
 - [docs/ai.md](docs/ai.md): the AI gateway: model backends, token quotas per key, the semantic cache, the MCP gateway and AI crawler controls.
 - [docs/admin-api.md](docs/admin-api.md): changing a running server's configuration, with dry runs and rollback.
 - [docs/assistant.md](docs/assistant.md): `allium explain` and `allium suggest`, the offline configuration assistant.
-- [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`.
+- [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`, and how it is checked against nginx.
+- [examples/](examples/README.md): five complete configurations, from a static HTTPS site to a PHP site and a stream proxy.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.
 - [docs/development.md](docs/development.md): building, testing and the layout of the code.
 - [docs/benchmarks.md](docs/benchmarks.md): how Allium is compared with other servers, and the latest numbers.

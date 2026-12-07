@@ -48,7 +48,7 @@ pub fn value_of(name str, v Vars) str?
     r := v.req
     match name
         "host" => r.host
-        "uri" => r.target
+        "uri" => r.uri()
         "path" => r.path
         "query" => r.query
         "query_suffix" => if r.query == "" then "" else "?{r.query}"
