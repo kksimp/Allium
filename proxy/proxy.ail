@@ -552,7 +552,7 @@ fn host_header(req msg.Request) str
     req.header("host") else req.host
 
 fn backend_host(t config.Target) str
-    if t.scheme == "unix"
+    if t.scheme == "unix" or t.socket != ""
         return "localhost"
     default_port := if tls_scheme(t) then 443 else 80
     if t.port == default_port or t.port == 0
@@ -600,8 +600,8 @@ fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
 fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
     t := b.target
     ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
-    if t.scheme == "unix"
-        c := net.connect_unix_within(t.path, ms) else err
+    if t.scheme == "unix" or t.socket != ""
+        c := net.connect_unix_within(if t.socket != "" then t.socket else t.path, ms) else err
             return failed(502, "connect to {b.key}: {err}", true)
         return c
     port := port_of(t)

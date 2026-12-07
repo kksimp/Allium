@@ -187,7 +187,9 @@ A backend may be a Unix socket: `server unix:/run/app.sock` in an upstream,
 or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
 `Host` as the client gave it (or `localhost` with `pass_host off`), and
 checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
-TCP stream backends may be Unix sockets the same way.
+TCP stream backends may be Unix sockets the same way. For HTTP/2 (gRPC)
+over a socket, as nginx's `grpc_pass` takes it, write
+`grpc://unix:/run/app.sock` or `h2c://unix:/run/app.sock`.
 
 A backend may be reached over TLS: `https://` speaks HTTP/1.1 and
 `grpcs://` speaks HTTP/2 (gRPC) after agreeing on it by ALPN. The
@@ -527,5 +529,4 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 
 `allium run` refuses backends with a scheme other than `http`, `https`,
 `h2c`, `grpc`, `grpcs` or `unix` (`ws://` and the like) that is not an
-extension's protocol ([extensions.md](extensions.md#backend-protocols)). HTTP/2 to a backend on a Unix
-socket is not built: `unix:` backends speak HTTP/1.1.
+extension's protocol ([extensions.md](extensions.md#backend-protocols)).
