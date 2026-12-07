@@ -1,7 +1,9 @@
-## HTTP/1.1 requests to a Unix socket, for providers whose API listens on
-## one (`provider docker unix:/var/run/docker.sock`). A URL `unix:PATH/REST`
-## names the socket at the first prefix of PATH that is not a directory and
-## asks it for `/REST`. Every other URL goes to `net.request`.
+## HTTP/1.1 requests over connections Allium opens itself: to a Unix
+## socket, for providers whose API listens on one (`provider docker
+## unix:/var/run/docker.sock`), and over TLS with options of its own (the
+## Kubernetes API server, server/kubeapi.ail). A URL `unix:PATH/REST` names
+## the socket at the first prefix of PATH that is not a directory and asks
+## it for `/REST`. Every other URL goes to `net.request`.
 use http1
 use msg
 use std.url
@@ -39,9 +41,14 @@ fn unix_request(method str, sock str, target str, o net.Options) net.Response ! 
     conn := net.connect_unix_within(sock, o.timeout_ms) else err
         return Fail(msg: "{err}")
     defer conn.close()
+    conn_request(conn, method, target, "localhost", o)
+
+## One HTTP/1.1 request over an open connection (plain, TLS or a Unix
+## socket), with `host` as its Host header; the connection is not reused.
+fn conn_request(conn net.Conn, method str, target str, host str, o net.Options) net.Response ! Fail
     conn.set_timeout(o.timeout_ms)
     mut hs := [
-        msg.Header(name: "host", value: "localhost"),
+        msg.Header(name: "host", value: host),
         msg.Header(name: "connection", value: "close"),
     ]
     for k, v in o.headers
@@ -61,7 +68,7 @@ fn unix_request(method str, sock str, target str, o net.Options) net.Response ! 
     rd.read_ms = o.timeout_ms
     got := rd.head_bytes(65536, false) else err
         return Fail(msg: "{err}")
-    head := got else return Fail(msg: "the socket closed before answering")
+    head := got else return Fail(msg: "the connection closed before an answer")
     r := http1.parse_response(head, method) else err
         return Fail(msg: "{err}")
     mut body := b""
@@ -72,6 +79,8 @@ fn unix_request(method str, sock str, target str, o net.Options) net.Response ! 
             if piece.len() == 0
                 break
             out.push_bytes(piece)
+            if out.len() > UNIX_MAX
+                return Fail(msg: "an answer over {UNIX_MAX} bytes")
         body = bytes.from_list(out)
     else
         body = rd.read_body(r.framing, UNIX_MAX) else err
