@@ -46,6 +46,7 @@ pub fn run(words List[str]) int
         "service" => service(p.opts)
         "hash-password" => hash_password(p.opts)
         "build" => build(p.opts)
+        "trust" => trust(p.opts)
         "explain" => explain(p.opts)
         "suggest" => suggest(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
@@ -120,6 +121,12 @@ pub fn commands() List[args.Command]
             "read a password on standard input and print its hash for an auth basic file",
             [args.opt("rounds", "r", "PBKDF2 rounds", "{DEFAULT_ROUNDS}")],
         ),
+        args.command("trust", "add the local CA's root to this machine's trust store", [
+            file,
+            args.flag("remove", "", "take it out again"),
+            args.flag("dry-run", "n", "print the commands instead of running them"),
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
         args.command("build", "build an Allium with extensions compiled in", [
             args.many("with", "w", "an extension: a directory of AIL files or a git URL"),
             args.opt("output", "o", "the binary to write", "allium"),
