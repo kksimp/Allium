@@ -52,6 +52,20 @@ pub enum H3Frame
     ## A type this server doesn't know, skipped.
     Unknown(kind int)
 
+## The largest request body kept over HTTP/3, as for HTTP/2 (std.net.http2);
+## a larger one is answered 413.
+pub BODY_MAX := 16777216
+
+## When `buf` starts with a DATA frame's type and length: the bytes they
+## take and the payload's length. The payload is then read as it arrives.
+pub fn data_start(buf bytes)(int, int)?
+    mut c := quic.cursor(buf)
+    kind := c.varint() else return none
+    if kind != 0
+        return none
+    n := c.varint() else return none
+    (c.at, n)
+
 ## The next whole frame at the start of `buf`, and how many bytes it took;
 ## none while it is incomplete.
 pub fn next_frame(buf bytes)(H3Frame, int)? ! H3Error

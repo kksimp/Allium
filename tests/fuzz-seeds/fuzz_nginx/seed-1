@@ -1,0 +1,1 @@
+=http {\n    server {\n        listen 80;\n        root /srv;\n        if ($http_user_agent ~ bot) { return 403; }\n    }\n}\n

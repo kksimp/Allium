@@ -9,7 +9,7 @@ use route
 
 ## The configuration in a request body: JSON (the structured model) when
 ## it starts with `{`, else `allium.conf` text.
-fn config_of_body(body str, path str)(config.Config, str) ! str
+pub fn config_of_body(body str, path str)(config.Config, str) ! str
     if not body.trim_start().starts_with("\{")
         c := config.parse(body, path) else err
             return "{err}"

@@ -1238,6 +1238,9 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
             headers.push(msg.Header(name: f.name, value: f.value))
     if authority != "" and not headers.any(|h| h.name == "host")
         headers.push(msg.Header(name: "host", value: authority))
+    if too := http1.fields_over(headers, live.limits)
+        h2_send(s, method, msg.error_page(too.status))
+        return
     q := target.find("?")
     raw_path := if q == none then target else target.slice(0, q else 0)
     path := http1.normalize(raw_path) else err
