@@ -4,12 +4,16 @@
 ## connection on it (quic/conn.ail); each request is answered in a task of
 ## its own, which hands the reply back to the loop in pieces.
 ##
+## Field sections are decoded with a QPACK dynamic table (h3/qpack.ail):
+## the client's encoder stream fills it, Allium's decoder stream
+## acknowledges, and a request whose headers need entries still on their
+## way waits for them.
+##
 ## WebSockets ride extended CONNECT streams (RFC 9220, server/ws.ail): a
 ## request task gets the backend's answer, then hands the backend
 ## connection to the loop, which carries the stream both ways from then on.
 ##
-## Not built yet: server push (never needed), a QPACK dynamic table, and
-## connection migration.
+## Not built yet: server push (never needed), and connection migration.
 use config
 use h3
 use msg
@@ -58,11 +62,13 @@ struct H3Req
     buf bytes = b""
     fields List[http2.Field]? = none
     body bytes = b""
+    ## The stream ended, and the request went to a task.
+    fin bool = false
     sent bool = false
+    ## Its HEADERS wait for QPACK entries that have not arrived.
+    blocked bool = false
     ## An extended CONNECT: its DATA is the WebSocket's.
     ws bool = false
-    ## The client ended the stream.
-    fin bool = false
     ## The loop has carried the WebSocket (it may have ended since).
     carried bool = false
 
@@ -71,6 +77,12 @@ struct H3Conn
     q quic.Conn
     ## Allium's control stream, opened once the handshake is done.
     control int = -1
+    ## The QPACK decoder of the client's field sections, and Allium's
+    ## decoder stream, which carries its acknowledgements.
+    qpack h3.Decoder
+    decoder int = -1
+    ## The client's QPACK encoder stream, once it is open.
+    encoder int = -1
     reqs Map[int, H3Req] = {}
     ## The client's unidirectional streams, by type once known.
     uni Map[int, int] = {}
@@ -190,7 +202,7 @@ fn h3_datagram(
             return
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
-        conns[key] = H3Conn(q: q)
+        conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))
     mut hc := conns.get(key) else return
     was_done := hc.q.done
     hc.q.on_datagram(d.data, now)
@@ -202,14 +214,18 @@ fn h3_datagram(
         quic.put_varint(mut first, h3.STREAM_CONTROL)
         first.push_bytes(h3.frame_bytes(h3.our_settings()))
         hc.q.send(hc.control, bytes.from_list(first), false)
+        hc.decoder = hc.q.open_uni()
+        hc.q.send(hc.decoder, quic.varint_bytes(h3.STREAM_QPACK_DECODER), false)
     for ev in hc.q.take_events()
         h3_event(mut hc, ev, key, index, sh, out, g)
+    if hc.decoder >= 0
+        acks := hc.qpack.take_out()
+        if acks.len() > 0
+            hc.q.send(hc.decoder, acks, false)
     conns[key] = hc
 
 ## Stream data for HTTP/3: a request stream's frames, or a client's
-## unidirectional stream (control, QPACK), whose contents need no answer
-## with no dynamic table.
-@allow("expr.match.3")
+## unidirectional stream (control, QPACK encoder).
 fn h3_event(
     mut hc H3Conn,
     ev quic.Event,
@@ -220,9 +236,13 @@ fn h3_event(
     g TaskGroup,
 )
     if (ev.id & 2) == 2
-        h3_uni(mut hc, ev)
+        h3_uni(mut hc, ev, key, index, sh, out, g)
         return
     if ev.reset
+        r := hc.reqs.get(ev.id) else H3Req()
+        if r.fields == none
+            # Its field section will never be read (RFC 9204 4.4.2).
+            hc.qpack.cancel(ev.id)
         hc.reqs.remove(ev.id)
         ws_end(mut hc, ev.id, false)
         return
@@ -230,62 +250,127 @@ fn h3_event(
     if r.sent and not r.ws
         return
     r.buf = r.buf.concat(ev.data)
+    r.fin = ev.fin
+    hc.reqs[ev.id] = r
+    h3_progress(mut hc, ev.id, key, index, sh, out, g)
+
+## Reads the frames of request stream `id` that have arrived, and hands
+## the request to a task once the stream ends. HEADERS that need QPACK
+## entries still on their way stay unread until they come.
+@allow("expr.match.3")
+fn h3_progress(
+    mut hc H3Conn,
+    id int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    mut r := hc.reqs.get(id) else return
+    if r.sent and not r.ws
+        return
     while true
         next := h3.next_frame(r.buf) else err
             hc.q.close(err.code, err.reason)
             return
         f, n := next else break
+        whole := r.buf
         r.buf = r.buf[n..r.buf.len()]
         match f
             h3.H3Frame.Headers(section) =>
                 if r.fields == none
-                    fields := h3.decode(section) else err
+                    got := hc.qpack.decode(id, section) else err
                         hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
                         return
+                    fields := got else
+                        r.buf = whole
+                        if not r.blocked
+                            r.blocked = true
+                            hc.reqs[id] = r
+                            if blocked_count(hc) > h3.BLOCKED_STREAMS
+                                hc.q.close(
+                                    h3.QPACK_DECOMPRESSION_FAILED,
+                                    "too many blocked streams",
+                                )
+                        return
+                    r.blocked = false
                     r.fields = fields
             h3.H3Frame.Data(p) =>
                 if r.ws
-                    ws_up(mut hc, mut r, ev.id, p)
+                    ws_up(mut hc, mut r, id, p)
                 else
                     r.body = r.body.concat(p)
             _ => continue
     if r.ws
-        if ev.fin
-            r.fin = true
-            ws_half(mut hc, ev.id)
-        if not r.carried or ws_at(hc, ev.id) >= 0
-            hc.reqs[ev.id] = r
+        if r.fin
+            ws_half(mut hc, id)
+        if not r.carried or ws_at(hc, id) >= 0
+            hc.reqs[id] = r
+        else
+            hc.reqs.remove(id)
         return
     if fields := r.fields
         if is_ws(fields)
             # An extended CONNECT is answered at once: its stream stays open.
             r.sent = true
             r.ws = true
-            r.fin = ev.fin
-            g.add(spawn h3_ws(fields, key, ev.id, hc.q.peer, index, sh, out))
-            hc.reqs[ev.id] = r
+            g.add(spawn h3_ws(fields, key, id, hc.q.peer, index, sh, out))
+            hc.reqs[id] = r
             return
-    if ev.fin
+    if r.fin
         fields := r.fields else
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
-        g.add(spawn h3_answer(fields, r.body, key, ev.id, hc.q.peer, index, sh, out))
-    hc.reqs[ev.id] = r
+        g.add(spawn h3_answer(fields, r.body, key, id, hc.q.peer, index, sh, out))
+    hc.reqs[id] = r
 
-## A client's unidirectional stream: its type is read and its contents
-## are not needed (SETTINGS with no dynamic table, QPACK instructions that
-## can't refer to one).
-fn h3_uni(mut hc H3Conn, ev quic.Event)
-    if hc.uni.contains(ev.id)
+fn blocked_count(hc H3Conn) int
+    mut n := 0
+    for id in hc.reqs.keys()
+        if r := hc.reqs.get(id)
+            if r.blocked
+                n += 1
+    n
+
+## A client's unidirectional stream: its type, then for the QPACK encoder
+## stream the instructions that fill the dynamic table, after which the
+## requests that waited for them are read again. The control stream's
+## SETTINGS need nothing from Allium, and other types are ignored.
+fn h3_uni(
+    mut hc H3Conn,
+    ev quic.Event,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    mut data := ev.data
+    if not hc.uni.contains(ev.id)
+        buf := (hc.uni_buf.get(ev.id) else b"").concat(ev.data)
+        mut c := quic.cursor(buf)
+        kind := c.varint() else
+            hc.uni_buf[ev.id] = buf
+            return
+        hc.uni[ev.id] = kind
+        hc.uni_buf.remove(ev.id)
+        if kind == h3.STREAM_QPACK_ENCODER
+            if hc.encoder >= 0
+                hc.q.close(h3.H3_STREAM_CREATION_ERROR, "a second QPACK encoder stream")
+                return
+            hc.encoder = ev.id
+        data = buf[c.at..buf.len()]
+    if ev.id != hc.encoder or data.len() == 0
         return
-    buf := (hc.uni_buf.get(ev.id) else b"").concat(ev.data)
-    mut c := quic.cursor(buf)
-    kind := c.varint() else
-        hc.uni_buf[ev.id] = buf
+    hc.qpack.feed_encoder(data) else err
+        hc.q.close(h3.QPACK_ENCODER_STREAM_ERROR, err.reason)
         return
-    hc.uni[ev.id] = kind
-    hc.uni_buf.remove(ev.id)
+    for id in hc.reqs.keys()
+        if r := hc.reqs.get(id)
+            if r.blocked
+                h3_progress(mut hc, id, key, index, sh, out, g)
 
 ## Whether a request's fields are an extended CONNECT (RFC 9220 3).
 fn is_ws(fields List[http2.Field]) bool

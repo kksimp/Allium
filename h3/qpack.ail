@@ -1,17 +1,28 @@
-## QPACK (RFC 9204), the header compression of HTTP/3, without a dynamic
-## table: Allium announces a table capacity of 0 (SETTINGS_QPACK_MAX_TABLE_CAPACITY),
-## so a peer may use only the static table and literals, and a field
-## section that refers to a dynamic entry is an error
-## (QPACK_DECOMPRESSION_FAILED). Huffman-coded strings use HPACK's code
-## (RFC 7541 appendix B), decoded by std.net.http2's HPACK decoder.
+## QPACK (RFC 9204), the header compression of HTTP/3. Allium decodes with
+## a dynamic table: it announces a table capacity of `TABLE_CAPACITY` and
+## lets `BLOCKED_STREAMS` request streams wait for entries still on their
+## way. A `Decoder` reads the client's encoder stream (inserts into the
+## table), decodes field sections against it, and writes the decoder
+## stream's acknowledgements. Allium encodes its replies with the static
+## table and literals only, which needs nothing from the client's table.
+## Huffman-coded strings use HPACK's code (RFC 7541 appendix B), decoded by
+## std.net.http2's HPACK decoder.
 use std.net.http2
 
 ## Why a field section can't be decoded.
 pub error struct QpackError "{self.reason}"
     pub reason str
 
-## HTTP/3's code for a field section that can't be decoded (RFC 9204 6).
+## QPACK's error codes (RFC 9204 6): a field section that can't be
+## decoded, and a bad instruction on the encoder or decoder stream.
 pub QPACK_DECOMPRESSION_FAILED := 512
+pub QPACK_ENCODER_STREAM_ERROR := 513
+pub QPACK_DECODER_STREAM_ERROR := 514
+
+## The dynamic table capacity Allium lets a client's encoder use, and how
+## many request streams may wait for entries at once (RFC 9204 5).
+pub TABLE_CAPACITY := 4096
+pub BLOCKED_STREAMS := 16
 
 ## The largest field section Allium decodes, in bytes of names and values.
 pub FIELDS_MAX := 65536
@@ -126,9 +137,12 @@ STATIC := [
 struct Reader
     b bytes
     at int = 0
+    ## It ran out of bytes (an encoder instruction may continue later).
+    short bool = false
 
 fn Reader.byte(mut self) int ! QpackError
     if self.at >= self.b.len()
+        self.short = true
         return qp("truncated field section")
     v := self.b[self.at].to_int()
     self.at += 1
@@ -158,6 +172,7 @@ fn Reader.string(mut self, first int, h int, n int) str ! QpackError
     huff := (first & (1 << h)) != 0
     len := self.int(first, n)?
     if len > self.b.len() - self.at
+        self.short = true
         return qp("truncated string")
     raw := self.b[self.at..self.at + len]
     self.at += len
@@ -190,13 +205,146 @@ fn put_int(mut out List[u8], flags int, n int, v int)
         rest = rest >> 7
     out.push(rest.to_u8())
 
-## The fields of an encoded field section (RFC 9204 4.5).
-pub fn decode(section bytes) List[http2.Field] ! QpackError
-    mut r := Reader(b: section)
-    ric := r.int(r.byte()?, 8)?
-    if ric != 0
+## A QPACK decoder: the dynamic table the client's encoder fills, and
+## the decoder stream instructions Allium owes it.
+pub struct Decoder
+    ## The capacity Allium announced, and the one the encoder set.
+    max_cap int
+    cap int = 0
+    ## The entries, oldest first; `dropped` is the absolute index of the
+    ## first one (entries before it were evicted), and `size` their size.
+    entries List[(str, str)] = []
+    dropped int = 0
+    size int = 0
+    ## Entries inserted so far, and how many of them the encoder knows
+    ## arrived (from acknowledgements and increments).
+    pub inserts int = 0
+    known int = 0
+    ## Encoder stream bytes that are not a whole instruction yet.
+    pending bytes = b""
+    ## Decoder stream bytes to send.
+    out List[u8] = []
+
+## A decoder whose table may grow to `max_cap` bytes (0: static table only).
+pub fn decoder(max_cap int) Decoder
+    Decoder(max_cap: max_cap)
+
+fn enc_err(reason str) QpackError
+    QpackError(reason: "encoder stream: {reason}")
+
+## Reads encoder stream bytes (RFC 9204 4.3): capacity changes, inserts and
+## duplicates. A partial instruction waits for the rest. Afterwards an
+## Insert Count Increment tells the encoder about the new entries.
+pub fn Decoder.feed_encoder(mut self, data bytes) ! QpackError
+    buf := self.pending.concat(data)
+    mut r := Reader(b: buf)
+    while r.at < buf.len()
+        start := r.at
+        self.instruction(mut r) else err
+            if not r.short
+                return enc_err(err.reason)
+            r.at = start
+            break
+    self.pending = buf[r.at..buf.len()]
+    if self.pending.len() > FIELDS_MAX + 64
+        return enc_err("an instruction over {FIELDS_MAX} bytes")
+    if self.inserts > self.known
+        put_int(mut self.out, 0, 6, self.inserts - self.known)
+        self.known = self.inserts
+
+## One encoder instruction, applied only once it is whole.
+fn Decoder.instruction(mut self, mut r Reader) ! QpackError
+    b := r.byte()?
+    if (b & 128) != 0
+        # Insert with name reference: static, or relative to the inserts.
+        i := r.int(b, 6)?
+        value := r.string(r.byte()?, 7, 7)?
+        mut name := ""
+        if (b & 64) != 0
+            if i >= STATIC.len()
+                return qp("static index {i} out of range")
+            name = STATIC[i].0
+        else
+            name = self.entry(self.inserts - 1 - i)?.0
+        return self.insert(name, value)
+    if (b & 64) != 0
+        # Insert with literal name.
+        name := r.string(b, 5, 5)?
+        value := r.string(r.byte()?, 7, 7)?
+        return self.insert(name, value)
+    if (b & 32) != 0
+        c := r.int(b, 5)?
+        if c > self.max_cap
+            return qp("a table capacity of {c} over the {self.max_cap} allowed")
+        self.cap = c
+        self.evict(0)?
+        return
+    i := r.int(b, 5)?
+    e := self.entry(self.inserts - 1 - i)?
+    self.insert(e.0, e.1)?
+
+## The entry with absolute index `abs`, if it is still in the table.
+fn Decoder.entry(self, abs int)(str, str) ! QpackError
+    if abs < self.dropped or abs >= self.inserts
+        return qp("dynamic entry {abs} is not in the table")
+    self.entries[abs - self.dropped]
+
+## Evicts the oldest entries until `room` more bytes fit.
+fn Decoder.evict(mut self, room int) ! QpackError
+    mut n := 0
+    while self.size + room > self.cap and n < self.entries.len()
+        e := self.entries[n]
+        self.size -= e.0.byte_len() + e.1.byte_len() + 32
+        n += 1
+    if self.size + room > self.cap
+        return qp("an entry larger than the table")
+    if n > 0
+        self.entries = self.entries.slice(n, self.entries.len())
+        self.dropped += n
+
+fn Decoder.insert(mut self, name str, value str) ! QpackError
+    size := name.byte_len() + value.byte_len() + 32
+    self.evict(size)?
+    self.entries.push((name, value))
+    self.size += size
+    self.inserts += 1
+
+## The Required Insert Count of a field section from its encoded form
+## (RFC 9204 4.5.1.1).
+fn Decoder.required(self, enc int) int ! QpackError
+    if enc == 0
+        return 0
+    max_entries := self.max_cap / 32
+    full := 2 * max_entries
+    if enc > full
         return qp("a field section that needs the dynamic table")
-    _ := r.int(r.byte()?, 7)?
+    max_value := self.inserts + max_entries
+    wrapped := (max_value / full) * full
+    mut ric := wrapped + enc - 1
+    if ric > max_value
+        if ric <= full
+            return qp("a bad Required Insert Count")
+        ric -= full
+    if ric == 0
+        return qp("a bad Required Insert Count")
+    ric
+
+## The fields of field section `section` on request stream `stream`
+## (RFC 9204 4.5), or none while it needs entries that have not arrived
+## (the stream is blocked: decode it again after more encoder data). A
+## section that used the dynamic table is acknowledged.
+pub fn Decoder.decode(mut self, stream int, section bytes) List[http2.Field]? ! QpackError
+    mut r := Reader(b: section)
+    ric := self.required(r.int(r.byte()?, 8)?)?
+    first := r.byte()?
+    delta := r.int(first, 7)?
+    mut base := ric + delta
+    if (first & 128) != 0
+        base = ric - delta - 1
+        if base < 0
+            return qp("a negative Base")
+    if ric > self.inserts
+        return none
     mut out := List[http2.Field]()
     mut total := 0
     while r.at < section.len()
@@ -204,31 +352,72 @@ pub fn decode(section bytes) List[http2.Field] ! QpackError
         mut name := ""
         mut value := ""
         if (b & 128) != 0
-            if (b & 64) == 0
-                return qp("a dynamic table reference")
             i := r.int(b, 6)?
-            if i >= STATIC.len()
-                return qp("static index {i} out of range")
-            name = STATIC[i].0
-            value = STATIC[i].1
+            if (b & 64) != 0
+                if i >= STATIC.len()
+                    return qp("static index {i} out of range")
+                name = STATIC[i].0
+                value = STATIC[i].1
+            else
+                e := self.used(base - 1 - i, ric)?
+                name = e.0
+                value = e.1
         elif (b & 64) != 0
-            if (b & 16) == 0
-                return qp("a dynamic table reference")
             i := r.int(b, 4)?
-            if i >= STATIC.len()
-                return qp("static index {i} out of range")
-            name = STATIC[i].0
+            if (b & 16) != 0
+                if i >= STATIC.len()
+                    return qp("static index {i} out of range")
+                name = STATIC[i].0
+            else
+                name = self.used(base - 1 - i, ric)?.0
             value = r.string(r.byte()?, 7, 7)?
         elif (b & 32) != 0
             name = r.string(b, 3, 3)?
             value = r.string(r.byte()?, 7, 7)?
+        elif (b & 16) != 0
+            e := self.used(base + r.int(b, 4)?, ric)?
+            name = e.0
+            value = e.1
         else
-            return qp("a dynamic table reference")
+            name = self.used(base + r.int(b, 3)?, ric)?.0
+            value = r.string(r.byte()?, 7, 7)?
         total += name.byte_len() + value.byte_len() + 32
         if total > FIELDS_MAX
             return qp("field section too large")
         out.push(http2.Field(name: name, value: value))
+    if ric > 0
+        # Section Acknowledgment (RFC 9204 4.4.1).
+        put_int(mut self.out, 128, 7, stream)
+        if ric > self.known
+            self.known = ric
     out
+
+## A dynamic entry a field section refers to: it must be below the
+## section's Required Insert Count.
+fn Decoder.used(self, abs int, ric int)(str, str) ! QpackError
+    if abs < 0 or abs >= ric
+        return qp("dynamic entry {abs} past the Required Insert Count {ric}")
+    self.entry(abs)
+
+## Tells the encoder that request stream `stream` was given up before its
+## field section was read (Stream Cancellation, RFC 9204 4.4.2).
+pub fn Decoder.cancel(mut self, stream int)
+    if self.max_cap > 0
+        put_int(mut self.out, 64, 6, stream)
+
+## The decoder stream bytes to send, once.
+pub fn Decoder.take_out(mut self) bytes
+    b := bytes.from_list(self.out)
+    self.out = []
+    b
+
+## The fields of a field section that uses only the static table and
+## literals.
+pub fn decode(section bytes) List[http2.Field] ! QpackError
+    mut d := decoder(0)
+    got := d.decode(0, section)?
+    fields := got else return qp("a field section that needs the dynamic table")
+    fields
 
 ## The field section for `fields`: static entries where name and value
 ## match, a static name with a literal value where the name matches, and
@@ -289,3 +478,60 @@ pub fn encode(fields List[http2.Field]) bytes
     for b in [b"\x01\x00", b"\x00\x00\x80", b"\x00\x00\x10", b"\x00\x00\xff\x7f"]
         got := decode(b) else continue
         unreachable("decoded {got.len()} fields")
+
+fn hx(s str) bytes
+    bytes.from_hex(s) else unreachable("bad hex in a test")
+
+fn names(fields List[http2.Field]) List[str]
+    fields.map(|f| "{f.name}={f.value}")
+
+## RFC 9204 appendix B.2 to B.5: the dynamic table filled, used, duplicated
+## and evicted, with the decoder stream bytes Allium answers.
+@test fn qpack_dynamic_table_matches_rfc_9204() !
+    mut d := decoder(220)
+    d.feed_encoder(hx("3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468"))?
+    assert_eq(d.take_out().hex(), "02")
+    got := d.decode(4, hx("03811011"))? else unreachable("blocked")
+    assert_eq(names(got), [":authority=www.example.com", ":path=/sample/path"])
+    assert_eq(d.take_out().hex(), "84")
+    # B.3, fed in two pieces: the instruction waits for its end.
+    d.feed_encoder(hx("4a637573746f6d2d6b6579"))?
+    assert_eq(d.inserts, 2)
+    d.feed_encoder(hx("0c637573746f6d2d76616c7565"))?
+    assert_eq(d.inserts, 3)
+    assert_eq(d.take_out().hex(), "01")
+    d.feed_encoder(hx("02"))?
+    got2 := d.decode(8, hx("050080c181"))? else unreachable("blocked")
+    assert_eq(names(got2), [":authority=www.example.com", ":path=/", "custom-key=custom-value"])
+    assert_eq(d.take_out().hex(), "0188")
+    d.feed_encoder(hx("810d637573746f6d2d76616c756532"))?
+    assert_eq(d.dropped, 1)
+    assert_eq(d.size, 215)
+    e := d.entry(4)?
+    assert_eq(e, ("custom-key", "custom-value2"))
+    _ := d.entry(0) else return
+    unreachable("an evicted entry is still there")
+
+## A section that needs an entry still on its way waits, then decodes.
+@test fn qpack_blocked_stream() !
+    mut d := decoder(TABLE_CAPACITY)
+    section := hx("020080")
+    blocked := d.decode(0, section)?
+    assert(blocked == none)
+    d.feed_encoder(hx("3fe11fc00f7777772e6578616d706c652e636f6d"))?
+    got := d.decode(0, section)? else unreachable("still blocked")
+    assert_eq(names(got), [":authority=www.example.com"])
+    assert_eq(d.take_out().hex(), "0180")
+
+@test fn qpack_encoder_stream_errors()
+    for b in ["3fe120", "8000", "ff7f00", "3f01c00f7777772e6578616d706c652e636f6d"]
+        mut d := decoder(TABLE_CAPACITY)
+        d.feed_encoder(hx(b)) else continue
+        unreachable("accepted {b}")
+    # References past the Required Insert Count, or to evicted entries.
+    mut d := decoder(TABLE_CAPACITY)
+    d.feed_encoder(hx("3fe11fc00f7777772e6578616d706c652e636f6d")) else err
+        unreachable("{err}")
+    for b in ["020011", "020081", "0200800000"]
+        got := d.decode(0, hx(b)) else continue
+        unreachable("decoded {b}")

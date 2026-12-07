@@ -564,12 +564,19 @@ the others. One task owns the UDP socket and every QUIC connection on it;
 each request is answered in a task of its own. What is built: the QUIC
 handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno
-congestion control, flow control, and HTTP/3 requests and replies with
-QPACK's static table. Not built yet: connection migration, Retry, 0-RTT,
-key updates started by the client, and a QPACK dynamic table. WebSockets
-over HTTP/3 (RFC 9220) are proxied as [proxy.md](proxy.md#over-http2-and-http3)
-describes. The packet protection is checked against RFC 9001's test
-vectors, and `tests/h3/run.sh` checks the server against the aioquic client.
+congestion control, flow control, and HTTP/3 requests and replies.
+
+Request headers are decoded with a QPACK dynamic table of 4 KiB, so a
+client can send a repeated header once and refer to it afterwards; a
+request whose headers need table entries that are still on their way
+waits for them (up to 16 such requests per connection). Replies are
+encoded with QPACK's static table and plain literals.
+
+Not built yet: connection migration, Retry, 0-RTT, and key updates started
+by the client. WebSockets over HTTP/3 (RFC 9220) are proxied as
+[proxy.md](proxy.md#over-http2-and-http3) describes. The packet protection is checked
+against RFC 9001's test vectors and QPACK against RFC 9204's examples;
+`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client.
 
 ## Compression
 

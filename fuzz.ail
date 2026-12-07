@@ -126,6 +126,21 @@ fn positionless(c config.Config) str
     if pair := got
         assert(pair.1 <= section.len())
 
+## The QPACK dynamic table: any encoder stream bytes, fed in two pieces,
+## then any field section against the table they built: neither
+## crashes, and a section that decodes re-encodes to one that decodes the
+## same.
+@test fn fuzz_qpack_dynamic(encoder bytes, cut int, section bytes)
+    mut d := h3.decoder(h3.TABLE_CAPACITY)
+    at := if encoder.len() == 0 then 0 else (cut & 0xffff) % (encoder.len() + 1)
+    d.feed_encoder(encoder[0..at]) else return
+    d.feed_encoder(encoder[at..encoder.len()]) else return
+    got := d.decode(4, section) else return
+    fields := got else return
+    again := h3.decode(h3.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+
 ## QUIC stream reassembly: pieces of a stream, overlapping and in any
 ## order, come out whole and in order; and the packet-number ranges hold
 ## each number once.
