@@ -9,7 +9,7 @@
 | `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
-| `storage` | `storage PATH` | the global block | The directory for certificates, ACME state and config history. |
+| `storage` | `storage redis\|consul\|etcd ENDPOINT [prefix VALUE]`<br>`storage PATH` | the global block | The directory for certificates, ACME state and config history; or a Redis, Consul or etcd store that a cluster shares certificates through. |
 | `workers` | `workers NUMBER\|auto` | the global block | How many worker threads; auto uses every core. |
 | `user` | `user NAME [GROUP]` | the global block | The user (and group) to run as after binding ports (Unix). |
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |

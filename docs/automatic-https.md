@@ -22,8 +22,9 @@ IP addresses and internal names get theirs from a local CA.
 2. **The decisions** are Allium's `acme` module. For each certificate it keeps
    a small state file and answers one question: obtain, renew, wait, or back
    off after a failure.
-3. **The storage** is a plain directory, so several Allium nodes can share
-   certificates through any shared directory, with a lock per certificate.
+3. **The storage** is a plain directory, or a Redis, Consul or etcd key-value
+   store, so several Allium nodes can share certificates, with a lock per
+   certificate.
 
 `acme.ensure(store, issuer, names, solver, now)` ties them together. Call it
 for each certificate; it does nothing while the certificate is fresh, and
@@ -243,6 +244,33 @@ ten minutes.
 Keep `ROOT` private: it holds private keys. Back it up if you want to keep
 the same account across machines.
 
+## Sharing certificates across a cluster
+
+Nodes behind one load balancer should share their certificates, so that one
+node gets each certificate and the others serve it, instead of every node
+asking the CA. A shared directory (NFS, a mounted volume) does that as it
+is. Where nodes share no disk, keep the certificates in a key-value store:
+
+```
+global
+    storage redis redis://:secret@10.0.0.5:6379/1
+```
+
+`storage consul http://127.0.0.1:8500` and `storage etcd
+http://127.0.0.1:2379` (etcd's v3 JSON gateway) work the same way. The
+paths of the storage directory above become keys under the prefix `allium`
+(`prefix edge/allium` changes it): `allium/certs/ISSUER/NAME/cert.pem` and
+so on. A lock is a key set only when absent (Redis `SET NX`, a Consul
+check-and-set, an etcd transaction), so one node at a time renews a
+certificate; a lock left by a node that died is broken after ten minutes.
+A certificate another node stores is picked up at the next hourly check,
+or at once on a reload.
+
+Only the ACME certificates, accounts and locks go to the store. The local
+CA (`tls internal`) and the admin API's config history stay on each node's
+disk, under `$XDG_DATA_HOME/allium` or the defaults above. Keep the store
+private: it holds private keys.
+
 ## Testing
 
 `tools/test.sh` runs the unit tests of the `acme` module: renewal timing,
@@ -263,5 +291,4 @@ test at Let's Encrypt's production directory; use its staging directory
 - More DNS providers, such as Google Cloud DNS (which needs RSA signing in
   AIL) and Hetzner;
   until then, `dns exec` reaches them.
-- A key-value store for certificates shared by a cluster.
 - A command that adds the local CA's root to the system trust store.

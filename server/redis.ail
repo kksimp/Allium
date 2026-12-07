@@ -1,8 +1,9 @@
-## The Redis client of `provider redis` (server/provider.ail): one `GET`
-## over RESP (the Redis protocol), with `AUTH` and `SELECT` first when the
-## address asks for them. The address is `HOST:PORT`,
+## The Redis client of `provider redis` (server/provider.ail) and `storage
+## redis` (server/kvstore.ail): one command per connection over RESP (the
+## Redis protocol), with `AUTH` and `SELECT` first when the address asks for
+## them. The address is `HOST:PORT`,
 ## `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`, or the same with
-## `rediss://` for TLS, which the provider block's `tls_*` settings tune as
+## `rediss://` for TLS, which a provider block's `tls_*` settings tune as
 ## they do for backends (`tls_ca`, `tls_verify`, `tls_server_name`,
 ## `tls_client`).
 use config
@@ -75,13 +76,18 @@ fn resp_command(words List[str]) str
 ## The value of `key` on the Redis server at `address`; "" when it is not
 ## set. `opts` are the provider block's settings.
 fn redis_value(address str, key str, opts List[config.Setting]) str ! Fail
+    redis_cmd(address, ["GET", key], opts)
+
+## The reply to one command on the Redis server at `address`, after `AUTH`
+## and `SELECT` when the address asks for them; a nil reply as "".
+fn redis_cmd(address str, words List[str], opts List[config.Setting]) str ! Fail
     a := redis_addr(address)?
     c := redis_dial(a, opts)?
     c.set_timeout(REDIS_MS)
     mut reader := RespReader(conn: c)
     if a.password != ""
-        words := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
-        c.write(resp_command(words)) else err
+        auth := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
+        c.write(resp_command(auth)) else err
             c.close()
             return Fail(msg: "redis: {err}")
         _ := reader.reply() else err
@@ -94,12 +100,12 @@ fn redis_value(address str, key str, opts List[config.Setting]) str ! Fail
         _ := reader.reply() else err
             c.close()
             return Fail(msg: "redis SELECT {a.db}: {err}")
-    c.write(resp_command(["GET", key])) else err
+    c.write(resp_command(words)) else err
         c.close()
         return Fail(msg: "redis: {err}")
     got := reader.reply() else err
         c.close()
-        return Fail(msg: "redis GET {key}: {err}")
+        return Fail(msg: "redis {words[0]} {if words.len() > 1 then words[1] else ""}: {err}")
     c.close()
     got
 

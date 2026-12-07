@@ -979,6 +979,25 @@ for _ in $(seq 30); do grep -q 'evil.test' "$work/od.err" && break; sleep 0.1; d
 expect "on-demand ask refuses" "$(grep -c 'evil.test: .*refused it (403)' "$work/od.err")" "1"
 kill "$opid"
 
+# Certificates in a key-value store (storage redis): a certificate put in
+# Redis by another node is served at once, and the renewal attempt (the CA
+# is down) takes its cluster lock in Redis and gives it back.
+if command -v redis-server > /dev/null; then
+    kvp=$((base + 42))
+    rc() { redis-cli -p "$rds" -a pw --no-auth-warning -n 2 "$@"; }
+    kdir="edge/certs/127.0.0.1_$dead-dir/other.test"
+    rc -x set "$kdir/cert.pem" < "$work/cert.pem" > /dev/null
+    rc -x set "$kdir/key.pem" < "$work/key.pem" > /dev/null
+    printf 'global\n    storage redis redis://:pw@127.0.0.1:%s/2 prefix edge\n    acme_ca http://127.0.0.1:%s/dir\n\nother.test:%s\n    respond 200 "from the shared store"\n' "$rds" "$dead" "$kvp" > "$work/kv.conf"
+    .build/allium run "$work/kv.conf" 2>"$work/kv.err" & kpid=$!; pids+=($kpid)
+    for _ in $(seq 100); do code -k --resolve "other.test:$kvp:127.0.0.1" "https://other.test:$kvp/" | grep -q 200 && break; sleep 0.1; done
+    expect "certificate from redis" "$(curl_ -k --resolve "other.test:$kvp:127.0.0.1" "https://other.test:$kvp/")" "from the shared store"
+    for _ in $(seq 100); do grep -q 'certificate for other.test' "$work/kv.err" && break; sleep 0.1; done
+    expect "redis storage lock given back" "$(rc --scan --pattern 'edge/locks/*' | wc -l | tr -d ' ')" "0"
+    expect "redis storage account kept" "$(rc --scan --pattern 'edge/accounts/*' | grep -c account.key)" "1"
+    kill "$kpid"
+fi
+
 # reuse_port: two servers open the same port, and both start.
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }
 rp=$((base + 39))

@@ -79,7 +79,12 @@ fn all_specs() List[Spec]
         s("bind", "G", ["host:any"], "The local address every port listens on; all IPv4 addresses (0.0.0.0) by default."),
         s("email", "GX", ["str"], "The contact address for ACME certificate accounts."),
         s("acme_ca", "GX", ["url"], "The ACME directory URL; Let's Encrypt by default."),
-        s("storage", "G", ["path"], "The directory for certificates, ACME state and config history."),
+        s(
+            "storage",
+            "G",
+            ["kind:redis|consul|etcd endpoint:any [prefix str]", "path"],
+            "The directory for certificates, ACME state and config history; or a Redis, Consul or etcd store that a cluster shares certificates through.",
+        ),
         s("workers", "G", ["count:int|auto"], "How many worker threads; auto uses every core."),
         s("user", "G", ["name [group:name]"], "The user (and group) to run as after binding ports (Unix)."),
         s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
