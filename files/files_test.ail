@@ -152,3 +152,28 @@ fn go(o Options, r msg.Request) msg.Reply
     assert(not accepts("gzip;q=0", "gzip"))
     assert(accepts("*", "zstd"))
     assert_eq(esc("<a href='x'>&"), "&lt;a href=&#39;x&#39;&gt;&amp;")
+
+@needs(fs) @test fn the_open_file_cache_never_serves_a_stale_size()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    c := new_cache()
+    # Trusted for a minute, so a slow machine does not see entries expire.
+    c.valid.store(60000)
+    o.cache = c
+    assert_eq(go(o, req("/a.txt", [])).length, 10)
+    # A deploy replaces the file: its new size is sent at once.
+    fs.write_text("{dir}/a.new", "01234")?
+    fs.rename("{dir}/a.new", "{dir}/a.txt")?
+    assert_eq(go(o, req("/a.txt", [])).length, 5)
+    # A missing file stays missing while its entry is trusted...
+    assert_eq(go(o, req("/late.txt", [])).status, 404)
+    fs.write_text("{dir}/late.txt", "here")?
+    assert_eq(go(o, req("/late.txt", [])).status, 404)
+    # ...and is found at once without the cache.
+    o.cache = none
+    assert_eq(go(o, req("/late.txt", [])).status, 200)
+    # Hidden files are refused before the cache is asked.
+    o.cache = new_cache()
+    assert_eq(go(o, req("/.env", [])).status, 404)
+    assert_eq(go(o, req("/b.bak", [])).status, 404)

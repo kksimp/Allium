@@ -20,6 +20,8 @@ pub struct Ctx
     pub cache mw.Cache
     ## Token quotas, the semantic cache and MCP sessions (spec 3.12).
     pub ai ai.State
+    ## The open-file cache of static files (files/cache.ail).
+    pub files files.Cache
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -217,7 +219,7 @@ fn run_handler(
     match handler.name
         "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)
-        "files" => files.serve(req, files_options(s, handler), v)
+        "files" => files.serve(req, files_options(ctx, s, handler), v)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
         "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
@@ -238,7 +240,7 @@ fn fastcgi(
         proxy.Script.Static(p) =>
             mut r := req
             r.path = p
-            mut o := files_options(s, handler)
+            mut o := files_options(ctx, s, handler)
             o.try = []
             files.serve(r, o, v)
         _ => proxy.fastcgi(ctx.ups, req, handler, s, v, sc)
@@ -281,11 +283,11 @@ fn redirect_to(st config.Setting, req msg.Request, v route.Vars, keep bool) msg.
     msg.redirect(code, "{req.scheme()}://{to}{req.target}")
 
 ## The options of a `files` handler from the settings in force.
-fn files_options(s List[config.Setting], h config.Setting) files.Options
+fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Options
     mut root := text_setting(s, "root", "path", ".")
     if h.has("path")
         root = h.text("path", root)
-    mut o := files.Options(root: root)
+    mut o := files.Options(root: root, cache: ctx.files)
     if idx := config.find(s, "index")
         o.index = idx.texts("names")
     if t := config.find(s, "try")
