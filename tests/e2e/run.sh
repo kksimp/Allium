@@ -591,6 +591,8 @@ expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "
 expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
 expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
 expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+# Two streams on one connection: the quick one is answered while the slow one waits on its backend.
+expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o /dev/null -o /dev/null -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
 for _ in $(seq 50); do echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -q 'Cert Status: good' && break; sleep 0.1; done
 expect "ocsp stapling" "$(echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -o 'Cert Status: good')" "Cert Status: good"
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
