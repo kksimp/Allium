@@ -10,10 +10,14 @@
 # anything failed.
 set -uo pipefail
 [ -n "${AI_TRACE:-}" ] && set -x
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# On Windows (Git Bash) allium.exe needs E:/... paths in its configuration.
+windows=""
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
+pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"
-work="$(mktemp -d)"
+work="$(cd "$(mktemp -d)" && pwd_)"
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT

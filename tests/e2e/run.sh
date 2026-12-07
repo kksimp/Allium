@@ -9,17 +9,20 @@
 # Needs curl (with HTTP/2) and openssl. Prints one line per failure and a
 # summary; exits 1 when anything failed.
 set -uo pipefail
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Git Bash or MSYS on Windows: no SO_REUSEPORT, Windows programs end lines
+# with CRLF, and allium.exe reads paths written into its configuration
+# as Windows paths, so `root` and `work` are E:/... there (`pwd -W`).
+windows=""
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
+pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"
-work="$(mktemp -d)"
+work="$(cd "$(mktemp -d)" && pwd_)"
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT
 export NO_PROXY='*' no_proxy='*'
-# Git Bash or MSYS on Windows: no SO_REUSEPORT, and Windows programs end lines with CRLF.
-windows=""
-case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
 curl_() { curl --noproxy '*' -s --max-time 10 "$@"; }
 # Admin changes put a whole configuration in force, which takes longer on a
 # loaded machine; a failure shows curl's own error.
