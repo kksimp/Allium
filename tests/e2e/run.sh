@@ -475,17 +475,25 @@ expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "12
 for _ in $(seq 12); do curl_ -o /dev/null "$H/rolled"; done
 for _ in $(seq 30); do [ -f "$work/logs/rolled.log.2" ] && break; sleep 0.1; done
 expect "log roll" "$(ls "$work/logs" | grep -c '^rolled\.log')" "3"
-for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "from provider" ] && break; sleep 0.1; done
-expect "provider site" "$(curl_ -H 'Host: provided.test' "$H/")" "from provider"
+# Providers are polled one after another from one task, and each changed answer is checked in full and
+# applied like a reload, so on a slow host a site can take several seconds to appear or change: wait up to
+# 30 s for each, and on a failure show what the providers logged.
+provided() { # NAME EXPECTED SED CURL-ARGS...: waits until the reply, passed through `sed SED`, is EXPECTED
+    local name="$1" want="$2" filter="$3" got="" i
+    shift 3
+    for i in $(seq 300); do got="$(curl_ "$@" | sed "$filter")"; [ "$got" = "$want" ] && break; sleep 0.1; done
+    expect "$name" "$got" "$want"
+    [ "$got" = "$want" ] || grep -i 'provider' "$work/allium.err" | tail -n 8 | sed 's/^/    allium: /'
+}
+provided "provider site" "from provider" "" -H 'Host: provided.test' "$H/"
 printf 'http://provided.test:%s\n    respond 200 "changed"\n' "$http" > "$work/provided/p.conf"
-for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "changed" ] && break; sleep 0.1; done
-expect "provider change" "$(curl_ -H 'Host: provided.test' "$H/")" "changed"
-expect "consul provider" "$(curl_ -H 'Host: consul.test' "$H/")" "from consul"
-expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
-expect "docker provider" "$(curl_ -H 'Host: docker.test' "$H/x" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+provided "provider change" "changed" "" -H 'Host: provided.test' "$H/"
+provided "consul provider" "from consul" "" -H 'Host: consul.test' "$H/"
+provided "etcd provider" "from etcd" "" -H 'Host: etcd.test' "$H/"
+provided "docker provider" "one" 's/.*"name":"\([^"]*\)".*/\1/' -H 'Host: docker.test' "$H/x"
 if command -v redis-server > /dev/null; then
-    expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
-    expect "redis provider over TLS" "$(curl_ -H 'Host: rediss.test' "$H/")" "from redis over TLS"
+    provided "redis provider" "from redis" "" -H 'Host: redis.test' "$H/"
+    provided "redis provider over TLS" "from redis over TLS" "" -H 'Host: rediss.test' "$H/"
 fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
