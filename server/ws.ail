@@ -1,0 +1,62 @@
+## WebSockets over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220): an extended
+## CONNECT with `:protocol websocket` opens a stream that carries the
+## WebSocket's frames both ways. Allium turns the request into the
+## HTTP/1.1 opening handshake its routes and proxy already know (a GET with
+## `Upgrade: websocket` and a fresh `Sec-WebSocket-Key`), so a backend sees
+## an ordinary WebSocket whichever HTTP version the client spoke. The
+## backend's `101` becomes a `200` on the client's stream, which then
+## carries the frames unchanged until either side ends.
+use msg
+
+## Turns extended CONNECT `req` for `websocket` into the HTTP/1.1 opening
+## handshake (RFC 6455 4.1). Its `version` stays HTTP/2 or HTTP/3 for logs.
+pub fn ws_connect(mut req msg.Request)
+    req.method = "GET"
+    req.protocol = "websocket"
+    if req.header("sec-websocket-key") == none
+        req.headers.push(msg.Header(
+            name: "sec-websocket-key",
+            value: crypto.random_bytes(16).base64(),
+        ))
+
+## The reply an extended CONNECT client gets for `r`: a backend's `101`
+## (whose `tunnel` carries the stream) becomes `200` without the fields
+## that belong to the HTTP/1.1 handshake (RFC 8441 5); any other success
+## becomes `501`, since only a tunnel can carry the stream; errors stay.
+pub fn ws_reply(r msg.Reply) msg.Reply
+    if tun := r.tunnel
+        if r.status != 101
+            return r
+        mut out := r
+        out.status = 200
+        out.headers = r.headers.filter(|h| not WS_H1_ONLY.contains(h.name))
+        return out
+    if r.status >= 200 and r.status < 300
+        return msg.error_page(501)
+    r
+
+## Fields of the HTTP/1.1 handshake reply that an HTTP/2 or HTTP/3 reply
+## leaves out.
+WS_H1_ONLY := ["upgrade", "connection", "sec-websocket-accept", "content-length"]
+
+@test fn ws_connect_becomes_a_handshake()
+    mut req := msg.Request(
+        method: "CONNECT",
+        target: "/chat",
+        path: "/chat",
+        query: "",
+        version: "HTTP/2",
+        protocol: "websocket",
+    )
+    ws_connect(mut req)
+    assert(req.wants_websocket())
+    key := req.header("sec-websocket-key") else ""
+    assert_eq((bytes.from_base64(key) else b"").len(), 16)
+    plain := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/2")
+    assert(not plain.wants_websocket())
+
+@test fn ws_reply_maps_statuses()
+    ok := msg.Reply(status: 200)
+    assert_eq(ws_reply(ok).status, 501)
+    nf := msg.error_page(404)
+    assert_eq(ws_reply(nf).status, 404)
