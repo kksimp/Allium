@@ -1,7 +1,8 @@
 ## QUIC loss detection and congestion control (RFC 9002), for one number
 ## space: the round-trip estimate (section 5), packets declared lost by
 ## packet and time thresholds (6.1), the probe timeout (6.2), and NewReno
-## congestion control (7). Times are microseconds.
+## congestion control (7), or BBR (bbr.ail) with the delivery rate samples
+## it needs. Times are microseconds.
 
 ## Packets this far below the largest acknowledged are lost (kPacketThreshold).
 pub PACKET_THRESHOLD := 3
@@ -24,6 +25,11 @@ pub struct Sent
     ## A path MTU probe: its loss says the path is too narrow, not
     ## congested, so it doesn't shrink the window (RFC 8899 3).
     pub probe bool = false
+    ## For delivery rate samples: the bytes delivered, when the last of them
+    ## was, and when the first packet of this flight went, as it was sent.
+    pub delivered int = 0
+    pub delivered_at int = 0
+    pub first_at int = 0
 
 ## The round-trip estimate (RFC 9002 5).
 pub struct Rtt
@@ -77,10 +83,18 @@ pub struct Recovery
     ## one of these a round trip in congestion avoidance, and never goes
     ## below two (RFC 9002 7.3.3, 7.2).
     pub mss int = 1200
+    ## BBR instead of NewReno, and its model.
+    pub bbr bool = false
+    pub b Bbr
+    ## Bytes acknowledged in all, when the last of them was, and when the
+    ## first packet of the current flight was sent.
+    delivered int = 0
+    delivered_at int = 0
+    first_at int = 0
 
 ## A number space's recovery state before anything was sent.
 pub fn recovery() Recovery
-    Recovery(rtt: Rtt())
+    Recovery(rtt: Rtt(), b: Bbr())
 
 ## What an acknowledgement did: the packets it newly acknowledged and those
 ## it showed to be lost.
@@ -90,7 +104,14 @@ pub struct AckResult
 
 ## Records a packet just sent.
 pub fn Recovery.on_sent(mut self, p Sent)
-    self.sent.push(p)
+    mut s := p
+    if self.in_flight == 0
+        self.first_at = s.at_us
+        self.delivered_at = s.at_us
+    s.delivered = self.delivered
+    s.delivered_at = self.delivered_at
+    s.first_at = self.first_at
+    self.sent.push(s)
     if p.ack_eliciting
         self.in_flight += p.size
 
@@ -123,13 +144,20 @@ pub fn Recovery.on_ack(
         self.largest_acked = largest
     # An RTT sample when the largest acknowledged is newly acknowledged and
     # something in the ACK elicited it (RFC 9002 5.1).
+    mut rtt := -1
     for p in acked
         if p.pn == largest and acked.any(|x| x.ack_eliciting)
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
+            rtt = now - p.at_us
+    mut bytes := 0
     for p in acked
         if p.ack_eliciting
             self.in_flight -= p.size
-            self.on_acked_cc(p)
+            bytes += p.size
+            if not self.bbr
+                self.on_acked_cc(p)
+    if self.bbr and bytes > 0
+        self.on_acked_bbr(acked, bytes, rtt, now)
     lost := self.detect_lost(now)
     self.pto_count = 0
     AckResult(acked: acked, lost: lost)
@@ -197,7 +225,43 @@ fn Recovery.on_acked_cc(mut self, p Sent)
     else
         self.cwnd += self.mss * p.size / self.cwnd
 
+## BBR's part of an ACK: a delivery rate sample from the newest packet
+## acknowledged (the larger of its send and ACK intervals, so neither a
+## burst of sends nor of ACKs inflates it), then the model and the window.
+fn Recovery.on_acked_bbr(mut self, acked List[Sent], bytes int, rtt int, now int)
+    mut newest := acked[0]
+    for p in acked
+        if p.delivered > newest.delivered
+            or (p.delivered == newest.delivered and p.at_us > newest.at_us)
+            newest = p
+    self.delivered += bytes
+    self.delivered_at = now
+    send_span := newest.at_us - newest.first_at
+    ack_span := now - newest.delivered_at
+    span := if send_span > ack_span then send_span else ack_span
+    rate := if span > 0 then (self.delivered - newest.delivered) * 1000000 / span else -1
+    self.first_at = newest.at_us
+    self.b.on_ack(rate, rtt, self.delivered, newest.delivered, self.in_flight, self.mss, now)
+    self.cwnd = self.b.window(self.cwnd, bytes, self.mss, 10 * self.mss)
+
+## The pacing rate in bytes a round trip of `srtt` (RFC 9002 7.7): BBR's,
+## or about the window a round trip, twice that in slow start and 1.25
+## times it after.
+pub fn Recovery.pace(self, srtt int) int
+    if self.bbr
+        rate := self.b.pace(srtt)
+        if rate > 0
+            return rate
+        return self.cwnd * BBR_HIGH_GAIN / 1000
+    if self.cwnd < self.ssthresh
+        return self.cwnd * 2
+    self.cwnd * 5 / 4
+
 fn Recovery.on_congestion(mut self, sent_at int, now int)
+    if self.bbr
+        # BBR v1 doesn't take loss for congestion: its rate follows the
+        # delivery rate it measures.
+        return
     if self.recovery_start >= 0 and sent_at <= self.recovery_start
         return
     self.recovery_start = now

@@ -661,6 +661,23 @@ again what its two oldest unacknowledged packets carried, past the
 congestion window, rather than everything in flight; the rest waits for an
 acknowledgement or for loss detection.
 
+Congestion control is NewReno (RFC 9002 7) unless a site asks for BBR:
+
+```
+example.com
+    http3 on
+    http3_congestion bbr
+```
+
+NewReno halves its window on each loss, so a path that drops packets for
+reasons other than congestion, such as a weak wireless link, slows it down
+a lot: at 1% loss and a 50 ms round trip it moves about 2.5 Mbit/s. BBR
+(version 1) instead measures the path's bandwidth and shortest round trip,
+sends at that rate and keeps about two bandwidth-delay products in flight,
+so random loss costs it little. In exchange it can fill a short queue
+that NewReno would leave room in. The setting applies to every HTTP/3
+connection on the site's port.
+
 An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
 backend's reply, 64 KiB at a time, and only while less than 256 KiB of the
 reply waits to be sent. A large download holds about that much memory, not

@@ -145,6 +145,7 @@ pub BUILT := {
     "http2",
     "http3",
     "http3_retry",
+    "http3_congestion",
     "hsts",
     "cert",
     "key",
