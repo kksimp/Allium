@@ -3,6 +3,7 @@
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
 | `admin` | `admin ADDRESS\|off [token_file PATH]` | the global block | Where the admin API listens (off by default); a public address needs a bearer token file. |
+| `file_cache` | `file_cache on\|off [max NUMBER] [valid DURATION]` | the global block | The open-file cache of static files: link checks and missing paths, on by default, up to max entries (16384), each trusted for valid (1s). |
 | `geoip` | `geoip PATH` | the global block | A MaxMind DB country (or city) database, for allow_countries, deny_countries and {country}. |
 | `trusted_proxies` | `trusted_proxies FROM...` | the global block | Believe these proxies (load balancers, CDNs) about the client's address. |
 | `client_ip_header` | `client_ip_header NAME` | the global block | The header trusted proxies name the client in: X-Forwarded-For by default, or Forwarded (RFC 7239). |

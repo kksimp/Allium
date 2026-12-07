@@ -7,6 +7,7 @@
 ## runtime decides how they share threads.
 use ai
 use config
+use files
 use http1
 use msg
 use mw
@@ -38,6 +39,8 @@ pub struct Shared
     pub auth mw.Auth
     ## The response cache, kept across reloads.
     pub cache mw.Cache
+    ## The open-file cache of static files, kept across reloads.
+    pub files files.Cache
     ## Token quotas, the semantic cache and MCP sessions (spec 3.12), kept
     ## across reloads.
     pub ai ai.State
@@ -466,6 +469,7 @@ fn serve(
         lim: mw.new_limiter(),
         auth: mw.new_auth(),
         cache: mw.new_cache(),
+        files: files.new_cache(),
         ai: ai.new_state(),
         metrics: new_metrics(),
         history: Mutex(List[Applied]()),
@@ -494,6 +498,7 @@ fn serve(
         io.eprint("allium: {err.msg}")
         return 1
     sh.ai.cache.configure(c)
+    sh.files.configure(c.setting("file_cache"))
     limits_of(c, sh)
     _ := remember(sh, "start", fs.read_text(path) else "", base)
     mut opened := List[Open]()
@@ -765,6 +770,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         found: old.pool.found,
     )
     sh.ai.cache.configure(c)
+    sh.files.configure(c.setting("file_cache"))
     # A reload reopens the error log, so a rotated file is let go.
     open_error_log(c, sh, source == "reload") else err
         io.eprint("allium: {err.msg}")
@@ -1051,6 +1057,7 @@ fn serve_h1_with(conn net.Conn, index int, sh Shared, start http1.Reader, peer s
             auth: sh.auth,
             cache: sh.cache,
             ai: sh.ai,
+            files: sh.files,
         )
         mut req := h.req
         req.peer = peer
@@ -1210,6 +1217,7 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         auth: sh.auth,
         cache: sh.cache,
         ai: sh.ai,
+        files: sh.files,
     )
     mut method := ""
     mut target := "/"

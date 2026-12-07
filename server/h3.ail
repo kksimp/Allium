@@ -564,6 +564,7 @@ fn h3_answer(
         auth: sh.auth,
         cache: sh.cache,
         ai: sh.ai,
+        files: sh.files,
     )
     req.peer = peer
     req.tls = true
