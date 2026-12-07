@@ -374,9 +374,11 @@ fn h3_datagram(
             )
             u.send_to(d.from, pkt) else return
             return
-        q := quic.accept(l, h, d.from, ["h3"], retried, tokens, now) else err
+        mut q := quic.accept(l, h, d.from, ["h3"], retried, tokens, now) else err
             io.eprint("allium: http3: {err.reason}")
             return
+        if sh.live.get().plan.ports[index].http3_bbr
+            q.use_bbr()
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
         conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))

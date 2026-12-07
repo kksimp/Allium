@@ -8,6 +8,9 @@
 #   tests/h3/netem.sh --compare REF   this tree, then the commit REF (for
 #                                     example origin/main), built the same way
 #
+# This tree runs each profile twice: with the default congestion control
+# (`tree`) and with `http3_congestion bbr` (`bbr`).
+#
 # Needs root (or sudo), `tc` with the netem and tbf qdiscs, python3 with
 # venv, network access to PyPI and openssl. It changes the loopback
 # device's queueing for the length of the run and puts it back on exit; run
@@ -43,6 +46,7 @@ head -c 20000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
 port=$(( 20000 + RANDOM % 20000 ))
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    root %s/www\n    files\n' \
     "$port" "$work" "$work" "$work" > "$work/allium.conf"
+sed 's/^    http3 on$/    http3 on\n    http3_congestion bbr/' "$work/allium.conf" > "$work/bbr.conf"
 
 # Each profile: a name, then the tc commands that set it up on lo (the
 # delay applies each way, so 25ms is a 50 ms round trip).
@@ -53,9 +57,9 @@ profiles=(
     "rtt-50ms-50mbit-short-queue|tc qdisc add dev lo root handle 1: netem delay 25ms limit 100000; tc qdisc add dev lo parent 1: handle 2: tbf rate 50mbit burst 32kbit limit 30000"
 )
 
-run_one() { # binary, profile
+run_one() { # binary, profile, label, config
     local bin=$1 name=${2%%|*} setup=${2#*|} t0 t1 got total=0 ok=0
-    "$bin" run "$work/allium.conf" 2> "$work/allium.err" & pid=$!
+    "$bin" run "$work/$4" 2> "$work/allium.err" & pid=$!
     sleep 1
     $sudo tc qdisc del dev lo root 2>/dev/null || true
     if [ -n "$setup" ]; then
@@ -81,6 +85,7 @@ run_one() { # binary, profile
 }
 
 for p in "${profiles[@]}"; do
-    run_one "$work/allium-tree" "$p" tree
-    [ -n "$compare" ] && run_one "$work/allium-ref" "$p" ref
+    run_one "$work/allium-tree" "$p" tree allium.conf
+    run_one "$work/allium-tree" "$p" bbr bbr.conf
+    if [ -n "$compare" ]; then run_one "$work/allium-ref" "$p" ref allium.conf; fi
 done

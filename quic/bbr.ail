@@ -1,0 +1,189 @@
+## BBR congestion control (version 1, draft-cardwell-iccrg-bbr-congestion-
+## control-00), chosen per site with `http3_congestion bbr`. Instead of
+## shrinking the window on each loss as NewReno does, BBR measures the
+## path's bottleneck bandwidth (the largest delivery rate in the last ten
+## round trips) and its shortest round trip (in the last ten seconds),
+## paces at about that bandwidth, and keeps about two bandwidth-delay
+## products in flight. Random loss that is not congestion doesn't slow it
+## down. Rates are bytes per second, times microseconds, gains thousandths.
+
+## Startup's gain, 2/ln 2: the rate doubles each round trip.
+BBR_HIGH_GAIN := 2885
+## Rounds kept in the bandwidth filter, and how long a minimum round trip
+## counts before ProbeRTT measures it again.
+BBR_BW_ROUNDS := 10
+BBR_MIN_RTT_US := 10000000
+## How long ProbeRTT holds the window at `BBR_MIN_PACKETS`.
+BBR_PROBE_RTT_US := 200000
+BBR_MIN_PACKETS := 4
+
+## BBR's states.
+BBR_STARTUP := 0
+BBR_DRAIN := 1
+BBR_PROBE_BW := 2
+BBR_PROBE_RTT := 3
+
+## One connection's BBR model.
+pub struct Bbr
+    pub state int = 0
+    ## Delivery rate samples by round (a running maximum: each entry is
+    ## larger than every later one), and their maximum.
+    samples List[(int, int)] = []
+    pub bw int = 0
+    pub min_rtt int = -1
+    min_rtt_at int = 0
+    ## Round trips counted, and the delivered count that ends this one.
+    pub round int = 0
+    next_round int = 0
+    ## Startup ends once the bandwidth stops growing by a quarter for three
+    ## rounds.
+    full_bw int = 0
+    full_count int = 0
+    pub filled bool = false
+    ## ProbeBW's place in its gain cycle and when it got there.
+    cycle int = 0
+    cycle_at int = 0
+    ## When ProbeRTT ends (-1: not yet timed).
+    probe_rtt_done int = -1
+    pub pacing_gain int = 2885
+    pub cwnd_gain int = 2885
+
+## ProbeBW's pacing gains, one round trip each: probe for more bandwidth,
+## drain the queue that made, then cruise.
+fn cycle_gain(i int) int
+    if i == 0
+        return 1250
+    if i == 1
+        return 750
+    1000
+
+## The bandwidth-delay product, or `fallback` before there is one.
+pub fn Bbr.bdp(self, fallback int) int
+    if self.bw <= 0 or self.min_rtt < 0
+        return fallback
+    self.bw * self.min_rtt / 1000000
+
+## Takes a delivery rate sample `rate` (or -1) and an RTT sample `rtt` (or
+## -1) from an ACK at `now`; `delivered` is the total delivered, and
+## `sample_delivered` what had been delivered when the newest acknowledged
+## packet was sent.
+pub fn Bbr.on_ack(
+    mut self,
+    rate int,
+    rtt int,
+    delivered int,
+    sample_delivered int,
+    in_flight int,
+    mss int,
+    now int,
+)
+    mut round_start := false
+    if sample_delivered >= self.next_round
+        self.next_round = delivered
+        self.round += 1
+        round_start = true
+    if rate > 0
+        self.add_sample(rate)
+    if round_start and not self.filled and self.bw > 0
+        if self.bw >= self.full_bw * 5 / 4
+            self.full_bw = self.bw
+            self.full_count = 0
+        else
+            self.full_count += 1
+            if self.full_count >= 3
+                self.filled = true
+    expired := self.min_rtt >= 0 and now > self.min_rtt_at + BBR_MIN_RTT_US
+    if rtt > 0 and (self.min_rtt < 0 or rtt <= self.min_rtt or expired)
+        self.min_rtt = rtt
+        self.min_rtt_at = now
+    if self.state == BBR_STARTUP and self.filled
+        self.state = BBR_DRAIN
+        self.pacing_gain = 1000000 / BBR_HIGH_GAIN
+        self.cwnd_gain = BBR_HIGH_GAIN
+    if self.state == BBR_DRAIN and in_flight <= self.bdp(0)
+        self.enter_probe_bw(now)
+    if self.state == BBR_PROBE_BW and self.min_rtt > 0 and now - self.cycle_at > self.min_rtt
+        self.cycle = (self.cycle + 1) % 8
+        self.cycle_at = now
+        self.pacing_gain = cycle_gain(self.cycle)
+    if self.state != BBR_PROBE_RTT and expired
+        self.state = BBR_PROBE_RTT
+        self.pacing_gain = 1000
+        self.cwnd_gain = 1000
+        self.probe_rtt_done = -1
+    if self.state == BBR_PROBE_RTT
+        if self.probe_rtt_done < 0 and in_flight <= BBR_MIN_PACKETS * mss
+            self.probe_rtt_done = now + BBR_PROBE_RTT_US
+        elif self.probe_rtt_done >= 0 and now >= self.probe_rtt_done
+            self.min_rtt_at = now
+            if self.filled
+                self.enter_probe_bw(now)
+            else
+                self.state = BBR_STARTUP
+                self.pacing_gain = BBR_HIGH_GAIN
+                self.cwnd_gain = BBR_HIGH_GAIN
+
+fn Bbr.enter_probe_bw(mut self, now int)
+    self.state = BBR_PROBE_BW
+    self.cwnd_gain = 2000
+    # Start past the probing phase, so the queue Startup left drains first.
+    self.cycle = 2
+    self.cycle_at = now
+    self.pacing_gain = cycle_gain(self.cycle)
+
+## Adds a rate sample to the windowed maximum.
+fn Bbr.add_sample(mut self, rate int)
+    mut keep := List[(int, int)]()
+    for s in self.samples
+        if s.0 > self.round - BBR_BW_ROUNDS and s.1 > rate
+            keep.push(s)
+    keep.push((self.round, rate))
+    self.samples = keep
+    self.bw = keep[0].1
+
+## The window BBR wants after `acked` more bytes were acknowledged, from
+## `cwnd`.
+pub fn Bbr.window(self, cwnd int, acked int, mss int, initial int) int
+    floor := BBR_MIN_PACKETS * mss
+    if self.state == BBR_PROBE_RTT
+        return floor
+    target := self.bdp(initial) * self.cwnd_gain / 1000 + 3 * mss
+    mut w := cwnd + acked
+    if self.filled and w > target
+        w = target
+    if w < floor
+        w = floor
+    w
+
+## The pacing rate in bytes a round trip of `srtt`, or -1 before there is
+## a bandwidth sample.
+pub fn Bbr.pace(self, srtt int) int
+    if self.bw <= 0
+        return -1
+    self.bw * self.pacing_gain / 1000 * srtt / 1000000
+
+@test fn bbr_keeps_the_largest_recent_rate()
+    mut b := Bbr()
+    b.add_sample(1000)
+    b.add_sample(3000)
+    b.add_sample(2000)
+    assert_eq(b.bw, 3000)
+    b.round = 11
+    b.add_sample(1500)
+    # 3000 (round 0) is out of the window; 2000 too.
+    assert_eq(b.bw, 1500)
+
+@test fn bbr_leaves_startup_when_bandwidth_stops_growing()
+    mut b := Bbr()
+    mut delivered := 0
+    for n in 0..8
+        delivered += 10000
+        # Grows for three rounds, then flat.
+        rate := if n < 3 then 1000000 * (n + 1) else 3000000
+        b.on_ack(rate, 50000, delivered, delivered - 1, 100000, 1200, n * 50000)
+    assert(b.filled)
+    assert_eq(b.bw, 3000000)
+    assert_eq(b.bdp(0), 150000)
+    # In flight below one BDP: Drain is done, and ProbeBW cruises.
+    assert_eq(b.state, BBR_PROBE_BW)
+    assert_eq(b.pacing_gain, 1000)

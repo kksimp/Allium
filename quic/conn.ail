@@ -449,6 +449,7 @@ fn Conn.migrate(mut self, from str, size int, now int)
         self.spaces[APP].rec.cwnd = 12000
         self.spaces[APP].rec.ssthresh = VARINT_MAX
         self.spaces[APP].rec.recovery_start = -1
+        self.spaces[APP].rec.b = Bbr()
     self.peer = from
     self.migrations += 1
     # A new path: its MTU is found again.
@@ -774,6 +775,11 @@ pub fn Conn.writable(self, id int) bool
     st := self.streams.get(id) else return false
     not st.fin
 
+## Uses BBR congestion control (bbr.ail) instead of NewReno for the data
+## of the connection.
+pub fn Conn.use_bbr(mut self)
+    self.spaces[APP].rec.bbr = true
+
 ## Bytes queued and not yet sent on stream `id`.
 pub fn Conn.unsent(self, id int) int
     st := self.streams.get(id) else return 0
@@ -901,16 +907,13 @@ pub fn Conn.poll(mut self, now int) List[bytes]
     out
 
 ## Pacing (RFC 9002 7.7): once the handshake is done, datagrams go out at
-## about the congestion window per round trip, times 2 in slow start and
-## 1.25 after, instead of a whole window at once, so a bottleneck's queue
-## isn't overrun. The budget grows with time up to one `PACE_BURST_US`
+## the congestion controller's rate (`Recovery.pace`) instead of a whole
+## window at once, so a bottleneck's queue isn't overrun. The budget grows with time up to one `PACE_BURST_US`
 ## worth (at least ten datagrams), which the server loop's wake-ups need.
 fn Conn.refill_pacer(mut self, now int)
     rec := self.spaces[APP].rec
     srtt := if rec.rtt.smoothed > 0 then rec.rtt.smoothed else INITIAL_RTT_US
-    mut rate := rec.cwnd * 5 / 4
-    if rec.cwnd < rec.ssthresh
-        rate = rec.cwnd * 2
+    rate := rec.pace(srtt)
     # Bytes per PACE_BURST_US.
     burst_rate := rate * PACE_BURST_US / srtt
     mut cap := burst_rate
