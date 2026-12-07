@@ -96,7 +96,7 @@ fn docker_route(c Json) DockerRoute?
         io.eprint("allium: docker {name}: allium.host {hosts} is not a list of site addresses")
         return none
     path := labels.str("allium.path") else ""
-    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]*$") else return none
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()*+;=:@%/{}-]*$") else return none
     if path != "" and not path_re.is_match(path)
         io.eprint("allium: docker {name}: allium.path {path} is not a route pattern")
         return none

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Writes tests/fuzz-seeds/: starting inputs for the fuzz properties in fuzz.ail.
 
+Each found-* file there is an input that once failed, kept so every run
+replays it first.
+
 Random bytes rarely make a request line or a JSON document, so each property
 starts from real inputs of its format and mutates from there. tools/fuzz.sh
 copies these into the corpus before every run. Run after adding a property:
@@ -154,10 +157,14 @@ seed("fuzz_ocsp_der", der, chain)
 seed("fuzz_acme_files", der, chain)
 seed("fuzz_acme_files", der, json.dumps({"names": ["example.com"], "not_before": 0, "not_after": 0, "failures": 0, "next_try": 0}))
 
-shutil.rmtree(out, ignore_errors=True)
+# Inputs that once failed (found-*, copied from a crash file) are kept as
+# they are; everything else here is rewritten.
+for d in glob.glob(os.path.join(out, "*")):
+    for f in glob.glob(os.path.join(d, "seed-*")):
+        os.remove(f)
 for name, files in sorted(seeds.items()):
     d = os.path.join(out, name)
-    os.makedirs(d)
+    os.makedirs(d, exist_ok=True)
     for i, text in enumerate(files):
         with open(os.path.join(d, f"seed-{i + 1}"), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)

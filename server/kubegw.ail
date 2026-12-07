@@ -73,7 +73,7 @@ fn route_paths(r Json, ours Map[str, List[str]], mut out GatewayRoutes)
     name := meta.str("name") else "?"
     name_re := regex.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$") else return
     host_re := regex.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return
-    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()+,;=:@%/-]*$") else return
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()+;=:@%/-]*$") else return
     if not name_re.is_match(ns) or not name_re.is_match(name)
         return
     mut attached := false

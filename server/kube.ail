@@ -93,7 +93,7 @@ fn ingress_paths(ing Json) List[KubePath]
         return out
     name_re := regex.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$") else return out
     host_re := regex.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return out
-    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()+,;=:@%/-]*$") else return out
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()+;=:@%/-]*$") else return out
     if not name_re.is_match(ns)
         return out
     for rule in spec.arr("rules") else List[Json]()
@@ -153,3 +153,19 @@ fn ingress_paths(ing Json) List[KubePath]
     c := config.parse(text, "kubernetes") else err
         unreachable("{err}")
     assert_eq(c.sites.len(), 1)
+
+## Found by fuzzing: a `,` in a path separated values in the configuration
+## made from it, so the whole provider's configuration failed to parse.
+## Such a path is passed over, and the other paths still serve.
+@test fn paths_that_are_not_route_patterns_are_passed_over()
+    answer := r"""
+    {"metadata":{"name":"web","namespace":"a"},
+     "spec":{"rules":[{"host":"a","http":{"paths":[
+       {"path":"/,","backend":{"service":{"name":"a","port":{"number":1}}}},
+       {"path":"/ok","backend":{"service":{"name":"a","port":{"number":1}}}}]}}]}}
+    """
+    text := kube_config([parse_json(answer) else Json.Null])
+    assert(not text.contains(","))
+    assert(text.contains("/ok"))
+    _ := config.parse(text, "kubernetes") else err
+        unreachable("{err}")
