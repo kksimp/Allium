@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # HTTP/3 against a real client: aioquic (BSD-3-Clause, a test tool only) in
 # a throwaway virtual environment asks a running Allium for a small reply,
-# a static file of 2 MB and several requests at once on one connection.
+# a static file of 2 MB, several requests at once on one connection, and
+# requests whose headers use the QPACK dynamic table.
 # Needs python3 with venv and network access to PyPI. Run from the
 # repository root: tests/h3/run.sh
 set -euo pipefail
@@ -28,5 +29,10 @@ client() { timeout 60 "$work/venv/bin/python" -I tests/h3/client.py "$port" "$wo
 check "small reply" "$(client /hello)" "200 13 hello over h3"
 check "2 MB file" "$(client /big.txt | cut -d' ' -f1,2)" "200 2000000"
 check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 404 "
+# The second round's field sections refer to entries the first round put in
+# Allium's QPACK dynamic table.
+qp=$(client --rounds 2 --stats /hello /hello)
+check "QPACK dynamic table" "$(echo "$qp" | head -4 | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 200 "
+check "QPACK encoder stream used" "$(echo "$qp" | awk '/^qpack-encoder-bytes/ { print ($2 > 1) ? "yes" : "no: " $2 }')" "yes"
 if [ "$fail" = 1 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi
 echo "h3: all passed"

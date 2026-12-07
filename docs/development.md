@@ -79,7 +79,7 @@ mw/                   middleware: authentication, rate limits, CORS, rewrites, e
 ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
 quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
-h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK without a dynamic table (RFC 9204)
+h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK with a dynamic table for decoding (RFC 9204)
 server/               `allium run`: listeners, the request pipeline, compression, access logs, the error log, automatic HTTPS and the local CA, reload, metrics, the admin API
 assist/               `allium explain` and `allium suggest` (docs/assistant.md): sentences per setting, recipes, the review
 config/               configuration (docs/config.md): read in this order
@@ -151,7 +151,7 @@ clients such as curl and h2load.
   the configuration, `fmt` and nginx parsers, and the readers of untrusted
   bytes (PROXY protocol headers, ClientHello server names, FastCGI reply
   heads, `traceparent`, QUIC frames, packet headers and transport
-  parameters, QPACK field sections and HTTP/3 frames).
+  parameters, QPACK field sections and encoder streams, and HTTP/3 frames).
   `ail test .` runs each on generated inputs; `tools/fuzz.sh [SECONDS]` runs
   each as a coverage-guided fuzzer and keeps its corpus in `.fuzz-corpus/`, so
   a crash found once is replayed first on every later run. Every parser gets
