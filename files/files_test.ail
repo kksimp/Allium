@@ -83,12 +83,13 @@ fn go(o Options, r msg.Request) msg.Reply
     fs.make_dir("{dir}/root")?
     fs.write_text("{dir}/root/in.txt", "in")?
     fs.write_text("{dir}/outside.txt", "out")?
-    fs.symlink("../outside.txt", "{dir}/root/escape.txt")?
-    fs.symlink("in.txt", "{dir}/root/ok.txt")?
-    # Windows without Developer Mode may report success and make no link:
+    # Windows without Developer Mode can't make links (kind Permission):
     # nothing to test then.
-    if not fs.exists("{dir}/root/ok.txt")
-        return
+    fs.symlink("../outside.txt", "{dir}/root/escape.txt") else err
+        if err.kind == fs.IoKind.Permission
+            return
+        return err
+    fs.symlink("in.txt", "{dir}/root/ok.txt")?
     o := Options(root: "{dir}/root")
     assert_eq(go(o, req("/escape.txt", [])).status, 404)
     assert_eq(go(o, req("/ok.txt", [])).status, 200)

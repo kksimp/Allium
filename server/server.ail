@@ -796,7 +796,12 @@ fn limits_of(c config.Config, sh Shared)
     sh.max_per_ip.store(if m := c.setting("max_connections") then m.int("per_ip", 0) else 0)
     keep := if h := c.setting("history") then h.int("int", HISTORY) else HISTORY
     sh.keep.store(if keep < 1 then 1 else keep)
-    task.set_threads(workers_of(c, sh.threads0))
+    # Only a change touches the pool: `task.set_threads` makes its count the
+    # pool's hard cap, so calling it on every reload capped a pool that had
+    # grown past its start size for blocked tasks (it wedged on Windows).
+    want := if c.setting("workers") != none then workers_of(c, sh.threads0) else sh.threads0
+    if want != task.threads()
+        task.set_threads(want)
 
 ## The task pool size `workers` asks for: a number, every core (`auto`),
 ## or `fallback` without the setting.

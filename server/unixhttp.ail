@@ -27,8 +27,9 @@ fn web_request(method str, url str, o net.Options) net.Response ! net.NetError
 ## The socket path and the request target of `rest` (`/run/x.sock/a?b`):
 ## the first prefix that exists and is not a directory, and what follows it.
 fn socket_split(rest str)(str, str)?
-    parts := rest.split("/")
-    mut at := ""
+    # The path's own separators are `/` (a Windows path may come with `\`).
+    parts := rest.replace("\\", "/").split("/")
+    mut at := parts[0]
     for i in 1..parts.len()
         at = "{at}/{parts[i]}"
         meta := fs.metadata(at) else return none
@@ -95,5 +96,7 @@ fn conn_request(conn net.Conn, method str, target str, host str, o net.Options) 
     fs.write_text("{dir}/api.sock", "") else err
         unreachable("{err}")
     got := socket_split("{dir}/api.sock/containers/json?all=1") else unreachable("no split")
-    assert_eq(got, ("{dir}/api.sock", "/containers/json?all=1"))
+    # Compared with `/` separators: on Windows the directory may come with `\`.
+    assert_eq(got.0, "{dir}/api.sock".replace("\\", "/"))
+    assert_eq(got.1, "/containers/json?all=1")
     assert(socket_split("{dir}/nothing/here") == none)

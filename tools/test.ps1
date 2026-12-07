@@ -6,7 +6,8 @@
 # The steps are tools/test.sh's: the pin, `ail fmt --check`, `ail check`, `ail test`, `ail build` to .build\allium.exe
 # and the CLI tests. The shell step and the end-to-end tests (bash, curl and openssl scripts) run on Linux and macOS.
 param([string]$Only = '')
-$ErrorActionPreference = 'Stop'
+# Native commands report through $LASTEXITCODE (under 'Stop', PowerShell 5.1 fails on any line they write to stderr).
+$ErrorActionPreference = 'Continue'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
