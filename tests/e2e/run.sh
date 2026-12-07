@@ -216,6 +216,8 @@ chain tiny_limit
         errors 404 -> /tpl.html template
     /echo.Echo/*
         proxy -> grpc://127.0.0.1:$gr
+    /unix.Echo/*
+        proxy -> grpc://unix:$work/grpc.sock
     /h2up/*
         proxy -> h2c://127.0.0.1:$gr
     /rfc7239/*
@@ -328,6 +330,7 @@ CONF
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
 "$work/grpc" serve "127.0.0.1:$gr" & pids+=($!)
+"$work/grpc" serve "unix:$work/grpc.sock" & pids+=($!)
 openssl ocsp -index "$work/ocsp-index.txt" -port "$ocp" -rsigner "$work/ca.pem" -rkey "$work/ca.key" \
     -CA "$work/ca.pem" -nmin 60 > /dev/null 2>&1 & pids+=($!)
 # Redis, for the redis provider, when it is installed.
@@ -500,6 +503,7 @@ expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/ot
 expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")" "400"
 expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
+expect "grpc over a unix socket" "$("$work/grpc" call "127.0.0.1:$http" /unix.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
 # The three calls above went over one pooled HTTP/2 connection to the
 # backend, which stays open for the next request (Linux only: it counts

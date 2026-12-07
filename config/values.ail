@@ -258,8 +258,8 @@ fn default_port(scheme str) int
 
 ## A backend: `host:port`, `:port` (this machine), `SCHEME://host[:port][/path]`
 ## with scheme http, https, h2c, grpc, grpcs, ws, wss or an extension's,
-## `unix:/path`, or the
-## name of an upstream.
+## `unix:/path`, `h2c://unix:/path` or `grpc://unix:/path` (HTTP/2 over a
+## Unix socket), or the name of an upstream.
 pub fn read_target(s str) Target ! str
     if s.starts_with("unix:")
         p := s.slice(5, s.len())
@@ -273,6 +273,12 @@ pub fn read_target(s str) Target ! str
         if not builtin and not is_scheme_name(scheme)
             return "\"{scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss"
         rest := parts[1]
+        if sock := rest.strip_prefix("unix:")
+            if scheme != "h2c" and scheme != "grpc"
+                return "\"{s}\": only h2c and grpc backends go over a Unix socket this way; write unix:/path for HTTP/1.1"
+            if not (sock.starts_with("/") or sock.starts_with("@"))
+                return "\"{s}\": a socket address is {scheme}://unix:/absolute/path"
+            return Target(scheme: scheme, socket: sock)
         slash := rest.find("/") else rest.len()
         hp := rest.slice(0, slash)
         path := rest.slice(slash, rest.len())
@@ -397,6 +403,13 @@ fn check_regex(re str) ! Fail
 @test fn reads_targets()
     assert_eq(read_target("app1:8080")?, Target(scheme: "http", host: "app1", port: 8080))
     assert_eq(read_target(":9000")?, Target(scheme: "http", host: "127.0.0.1", port: 9000))
+    assert_eq(
+        read_target("grpc://unix:/run/app.sock")?,
+        Target(scheme: "grpc", socket: "/run/app.sock"),
+    )
+    assert_eq(read_target("h2c://unix:/run/app.sock")?.text(), "h2c://unix:/run/app.sock")
+    assert((read_target("https://unix:/run/app.sock") else Target()) == Target())
+    assert((read_target("grpc://unix:app.sock") else Target()) == Target())
     assert_eq(read_target("https://api.example.com/v2")?, Target(
         scheme: "https",
         host: "api.example.com",
