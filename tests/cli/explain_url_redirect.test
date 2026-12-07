@@ -1,0 +1,7 @@
+# Plain HTTP to an automatic-HTTPS site is a redirect.
+args: explain tests/cli/data/explain.conf --url http://example.com/x
+exit: 0
+---
+GET /x for host example.com
+  Port 80 answers this host with a redirect to https://example.com/x (automatic
+  HTTPS).

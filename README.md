@@ -30,10 +30,10 @@ and none of them is a release.
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | built |
 | M4 Proxy | load balancing, health checks, retries, connection reuse | built, with DNS service discovery (SRV, A and AAAA), WebSocket, FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, backends over TLS (with their own CA, name and client certificate) and on Unix sockets, and TCP and UDP streams |
 | M5 Middleware | authentication, rate limits, CORS, error pages, compression | built: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) |
-| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | built, with cluster storage locks and DNS-01 through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command, and on-demand certificates guarded by an `ask` URL |
-| M7 Dynamic config | admin API, metrics | built: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
+| M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | built, with certificates shared by a cluster (a shared directory, or Redis, Consul or etcd) and DNS-01 through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command, and on-demand certificates guarded by an `ask` URL |
+| M7 Dynamic config | admin API, metrics | built: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis (with TLS), Docker and Kubernetes (Ingress and Gateway API, in-cluster over HTTPS, TLS secrets) providers |
 | M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | built, off by default while it is new (`http3 on`): the QUIC handshake, packet protection, loss recovery and flow control, HTTP/3 with QPACK's static table, and Alt-Svc; not yet tested against a full HTTP/3 client |
-| M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`); binary upgrade waits on kksimp/ail#2314 |
+| M9 Migration and ops | `allium import`, services, binary upgrade, extensions, the configuration assistant | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`), `allium explain` and `allium suggest`; binary upgrade waits on kksimp/ail#2314 |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | the nginx acceptance suite passes: the five reference nginx configurations, converted by `allium import`, give the same answers as nginx (`tests/nginx/run.sh`), and so do the hand-written [examples](examples/); the benchmark gate is not run yet |
 
 v1 ships only when Allium matches or beats the fastest existing tool on every
@@ -53,7 +53,9 @@ tools/test.sh                        # builds .build/allium and runs every test
 
 `allium run` serves static files, proxies to backends and gets its own
 certificates; `allium check`, `allium fmt` and `allium import nginx.conf`
-work too. A setting that is not built yet stops `run` with its line, so
+work too. `allium explain` says in plain language what a configuration, or
+one request to it, does, and `allium suggest rate limit the api` gives the
+lines for a goal, all offline. A setting that is not built yet stops `run` with its line, so
 nothing is silently ignored. Today every connection holds an operating-system
 thread, so Allium is not yet suitable for many concurrent clients (see
 [docs/serving.md](docs/serving.md#concurrency)). The commands are described
@@ -72,6 +74,7 @@ printf ':8080\n    files .\n' > allium.conf
 - [docs/proxy.md](docs/proxy.md): the reverse proxy and load balancer, WebSocket, LLM backends, the MCP gateway, FastCGI, SCGI and uwsgi.
 - [docs/ai.md](docs/ai.md): the AI gateway: model backends, token quotas per key, the semantic cache, the MCP gateway and AI crawler controls.
 - [docs/admin-api.md](docs/admin-api.md): changing a running server's configuration, with dry runs and rollback.
+- [docs/assistant.md](docs/assistant.md): `allium explain` and `allium suggest`, the offline configuration assistant.
 - [docs/nginx-import.md](docs/nginx-import.md): moving from nginx with `allium import`, and how it is checked against nginx.
 - [examples/](examples/README.md): five complete configurations, from a static HTTPS site to a PHP site and a stream proxy.
 - [docs/v1-spec.md](docs/v1-spec.md): what v1 contains and how it is measured.

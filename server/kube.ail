@@ -2,17 +2,22 @@
 ## cluster's Ingress resources (networking.k8s.io/v1) and serves them, as
 ## an ingress controller does.
 ##
-## URL is the API server over HTTP: `kubectl proxy` beside Allium
-## (`http://127.0.0.1:8001`), which carries the pod's service account. The
-## API server's own HTTPS port waits on TLS client options in AIL
-## (kksimp/ail#2274).
+## The API server is reached as server/kubeapi.ail says: in a pod with no
+## URL, over HTTPS with the service account, or at a URL.
 ##
 ## An Ingress is served when its `ingressClassName` is `allium` or unset.
 ## Each rule's host becomes a site (with automatic HTTPS, as any name
 ## without a port), each path a route, and each backend service the
 ## target `SERVICE.NAMESPACE.svc:PORT`, which cluster DNS resolves. A path
 ## of type `Prefix` matches the path and everything under it; `Exact`
-## matches it alone. Ports must be numbers; TLS secrets are not read yet.
+## matches it alone. Ports must be numbers.
+##
+## An Ingress's `tls` entries name `kubernetes.io/tls` secrets in its
+## namespace (as Gateway listeners' `certificateRefs` do, server/kubegw.ail).
+## Each secret is written under `STORAGE/kubernetes/` (the key readable by
+## Allium alone) with a name that changes with its content, and its hosts'
+## sites get `tls CERT KEY` instead of an automatic certificate. A secret
+## that can't be read leaves its hosts on automatic HTTPS, with a message.
 use config
 use std.regex
 
@@ -22,23 +27,129 @@ struct KubePath
     path str
     target str
 
-## The configuration the cluster at `base` describes, as text.
-fn kube_value(base str) str ! Fail
-    mut o := net.options()
-    o.timeout_ms = 10000
-    url := "{base.strip_suffix("/") else base}/apis/networking.k8s.io/v1/ingresses"
-    got := web_request("GET", url, o) else err
-        return Fail(msg: "can't reach kubernetes at {base}: {err}")
+## A TLS secret and the host names it serves.
+struct TlsRef
+    hosts List[str]
+    ns str
+    name str
+
+## The configuration the cluster at `endpoint` describes, as text; secrets
+## are written under `root` (the storage directory).
+fn kube_value(endpoint str, opts List[config.Setting], root str) str ! Fail
+    api := kube_api(endpoint, opts)?
+    got := kube_get(api, "/apis/networking.k8s.io/v1/ingresses")?
     if got.status != 200
-        return Fail(msg: "kubernetes at {base} answered {got.status}")
-    doc := parse_json(got.body) else return Fail(msg: "kubernetes at {base} did not answer JSON")
-    items := doc.arr("items") else return Fail(msg: "kubernetes at {base} did not answer an IngressList")
-    gw := gateway_routes(base)?
-    kube_text(ingress_list(items).concat(gw.paths), gw.upstreams)
+        return Fail(msg: "{api.name} answered {got.status}")
+    doc := parse_json(got.body) else return Fail(msg: "{api.name} did not answer JSON")
+    items := doc.arr("items") else return Fail(msg: "{api.name} did not answer an IngressList")
+    gw := gateway_routes(api)?
+    refs := ingress_tls(items).concat(gw.tls)
+    certs := secret_files(api, refs, root)
+    kube_text(ingress_list(items).concat(gw.paths), gw.upstreams, certs)
 
 ## The configuration text for Ingress `items`.
 fn kube_config(items List[Json]) str
-    kube_text(ingress_list(items), [])
+    kube_text(ingress_list(items), [], [])
+
+## The TLS secrets the Ingresses of `items` that Allium serves name.
+fn ingress_tls(items List[Json]) List[TlsRef]
+    mut out := List[TlsRef]()
+    name_re := regex.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") else return out
+    for ing in items
+        meta := json_at(ing, "metadata")
+        spec := json_at(ing, "spec")
+        if (spec.str("ingressClassName") else "allium") != "allium"
+            continue
+        ns := meta.str("namespace") else "default"
+        for t in spec.arr("tls") else List[Json]()
+            secret := t.str("secretName") else ""
+            mut hosts := List[str]()
+            for h in t.arr("hosts") else List[Json]()
+                if x := h.as_str()
+                    hosts.push(x)
+            if hosts.len() > 0 and name_re.is_match(secret) and name_re.is_match(ns)
+                out.push(TlsRef(hosts: hosts, ns: ns, name: secret))
+    out
+
+## A certificate and key file pair for a host.
+struct CertFiles
+    host str
+    cert str
+    key str
+
+## Reads each secret of `refs` once and writes it under `root`; the files
+## for each host. A secret that can't be read is logged and left out.
+fn secret_files(api KubeApi, refs List[TlsRef], root str) List[CertFiles]
+    mut out := List[CertFiles]()
+    mut done := Map[str, (str, str)?]()
+    for r in refs
+        id := "{r.ns}/{r.name}"
+        if not done.contains(id)
+            done[id] = secret_or_none(api, r, root, id)
+        if pair := done[id]
+            for h in r.hosts
+                if not out.any(|c| c.host == h)
+                    out.push(CertFiles(host: h, cert: pair.0, key: pair.1))
+    out
+
+fn secret_or_none(api KubeApi, r TlsRef, root str, id str)(str, str)?
+    got := write_secret(api, r, root) else err
+        io.eprint("allium: kubernetes secret {id}: {err.msg}; its hosts keep automatic HTTPS")
+        return none
+    got
+
+## Fetches the `kubernetes.io/tls` secret `r` and writes its certificate
+## and key under `root`; the two paths.
+fn write_secret(api KubeApi, r TlsRef, root str)(str, str) ! Fail
+    got := kube_get(api, "/api/v1/namespaces/{r.ns}/secrets/{r.name}")?
+    if got.status != 200
+        return Fail(msg: "{api.name} answered {got.status}")
+    doc := parse_json(got.body) else return Fail(msg: "not JSON")
+    data := json_at(doc, "data")
+    crt64 := data.str("tls.crt") else return Fail(msg: "no tls.crt")
+    key64 := data.str("tls.key") else return Fail(msg: "no tls.key")
+    crt := (bytes.from_base64(crt64) else return Fail(msg: "tls.crt is not base64")).text()
+    key := (bytes.from_base64(key64) else return Fail(msg: "tls.key is not base64")).text()
+    if not crt.contains("-----BEGIN CERTIFICATE-----") or not key.contains("PRIVATE KEY-----")
+        return Fail(msg: "tls.crt and tls.key are not PEM")
+    save_pair(root, "{r.ns}_{r.name}", crt, key)
+
+## Writes a certificate and key as `ROOT/kubernetes/BASE-HASH.crt` and
+## `.key`, the key (and the directory) readable by Allium alone, each file
+## written beside and renamed in place; the two paths.
+fn save_pair(root str, base str, crt str, key str)(str, str) ! Fail
+    dir := "{root}/kubernetes"
+    fs.make_dir(dir) else err
+        return Fail(msg: "can't make {dir}: {err.kind}")
+    fs.set_mode(dir, 448) else err
+        return Fail(msg: "can't protect {dir}: {err.kind}")
+    stem := "{dir}/{base}-{hash.sha256("{crt}\n{key}").slice(0, 16)}"
+    for pair in [(".crt", crt), (".key", key)]
+        final := "{stem}{pair.0}"
+        if fs.exists(final)
+            continue
+        tmp := "{final}.tmp"
+        fs.write_text(tmp, "") else err
+            return Fail(msg: "can't write {tmp}: {err.kind}")
+        fs.set_mode(tmp, 384) else err
+            return Fail(msg: "can't protect {tmp}: {err.kind}")
+        fs.write_text(tmp, pair.1) else err
+            return Fail(msg: "can't write {tmp}: {err.kind}")
+        fs.rename(tmp, final) else err
+            return Fail(msg: "can't write {final}: {err.kind}")
+    ("{stem}.crt", "{stem}.key")
+
+## The certificate files for site `host`: an exact name first, then a
+## wildcard that covers it (`*.example.com` covers one more label).
+fn cert_for(certs List[CertFiles], host str) CertFiles?
+    for c in certs
+        if c.host == host
+            return c
+    for c in certs
+        if suffix := c.host.strip_prefix("*")
+            if host.ends_with(suffix) and not host.slice(0, host.len() - suffix.len()).contains(".")
+                return c
+    none
 
 ## The paths of every Ingress in `items` that Allium serves.
 fn ingress_list(items List[Json]) List[KubePath]
@@ -47,8 +158,9 @@ fn ingress_list(items List[Json]) List[KubePath]
         paths.extend(ingress_paths(ing))
     paths
 
-## The configuration text for `paths`, after the `upstreams` blocks.
-fn kube_text(paths List[KubePath], upstreams List[str]) str
+## The configuration text for `paths`, after the `upstreams` blocks; a
+## site with files in `certs` gets them.
+fn kube_text(paths List[KubePath], upstreams List[str], certs List[CertFiles]) str
     mut hosts := List[str]()
     mut routes := Map[str, Map[str, List[str]]]()
     for p in paths
@@ -64,6 +176,8 @@ fn kube_text(paths List[KubePath], upstreams List[str]) str
     mut out := upstreams
     for h in hosts
         out.push(h)
+        if c := cert_for(certs, h)
+            out.push("    tls {config.quote(c.cert)} {config.quote(c.key)}")
         by := routes[h]
         mut keys := by.keys()
         keys.sort()
@@ -153,3 +267,52 @@ fn ingress_paths(ing Json) List[KubePath]
     c := config.parse(text, "kubernetes") else err
         unreachable("{err}")
     assert_eq(c.sites.len(), 1)
+
+@test fn ingress_tls_secrets_become_site_certificates()
+    items := (parse_json(r"""
+    {"items":[
+      {"metadata":{"name":"web","namespace":"shop"},
+       "spec":{"tls":[{"hosts":["shop.example.com","*.shop.example.com"],"secretName":"shop-tls"},{"secretName":"no-hosts"}],
+        "rules":[{"host":"shop.example.com","http":{"paths":[
+         {"path":"/","pathType":"Prefix","backend":{"service":{"name":"front","port":{"number":80}}}}]}},
+         {"host":"eu.shop.example.com","http":{"paths":[
+         {"path":"/","pathType":"Prefix","backend":{"service":{"name":"front","port":{"number":80}}}}]}}]}},
+      {"metadata":{"name":"other","namespace":"x"},
+       "spec":{"ingressClassName":"nginx","tls":[{"hosts":["n.example.com"],"secretName":"n"}]}}
+    ]}
+    """) else Json.Null).arr("items") else List[Json]()
+    refs := ingress_tls(items)
+    assert_eq(refs.len(), 1)
+    assert_eq(
+        (refs[0].ns, refs[0].name, refs[0].hosts),
+        ("shop", "shop-tls", ["shop.example.com", "*.shop.example.com"]),
+    )
+    certs := [
+        CertFiles(host: "shop.example.com", cert: "/d/a.crt", key: "/d/a.key"),
+        CertFiles(host: "*.shop.example.com", cert: "/d/w.crt", key: "/d/w.key"),
+    ]
+    assert((cert_for(certs, "eu.shop.example.com") else certs[0]).cert == "/d/w.crt")
+    assert(cert_for(certs, "a.eu.shop.example.com") == none)
+    text := kube_text(ingress_list(items), [], certs)
+    assert_eq(
+        text,
+        "shop.example.com\n    tls \"/d/a.crt\" \"/d/a.key\"\n    proxy -> front.shop.svc:80\n\neu.shop.example.com\n    tls \"/d/w.crt\" \"/d/w.key\"\n    proxy -> front.shop.svc:80\n",
+    )
+    c := config.parse(text, "kubernetes") else err
+        unreachable("{err}")
+    assert_eq(c.sites.len(), 2)
+
+@needs(fs) @test fn secrets_are_saved_once_and_private()
+    root := test.temp_dir()
+    a := save_pair(root, "shop_tls", "CERT", "KEY") else err
+        unreachable(err.msg)
+    assert_eq(fs.read_text(a.1) else "", "KEY")
+    # Only the owner may read the key (Windows keeps no such bits).
+    m := fs.mode(a.1) else 0
+    assert(m == 384 or m == 438)
+    b := save_pair(root, "shop_tls", "CERT", "KEY") else err
+        unreachable(err.msg)
+    assert_eq(a, b)
+    c := save_pair(root, "shop_tls", "CERT2", "KEY") else err
+        unreachable(err.msg)
+    assert(c.0 != a.0)

@@ -11,10 +11,12 @@
 ## | 3 | the command is valid but not built yet (a later milestone) |
 ## | 4 | `import` finished, but some directives could not be converted |
 ## | 5 | `fmt --check` found a file that is not formatted |
+## | 6 | `suggest` has no suggestion for the goal |
 use config
 use mw
 use server
 use version
+use assist
 
 pub OK := 0
 pub BAD_CONFIG := 1
@@ -22,6 +24,7 @@ pub BAD_USAGE := 2
 pub NOT_YET := 3
 pub PARTIAL := 4
 pub UNFORMATTED := 5
+pub NO_SUGGESTION := 6
 
 ABOUT := "A web server, reverse proxy and load balancer written in AIL."
 DEFAULT_CONFIG := "allium.conf"
@@ -43,6 +46,9 @@ pub fn run(words List[str]) int
         "service" => service(p.opts)
         "hash-password" => hash_password(p.opts)
         "build" => build(p.opts)
+        "trust" => trust(p.opts)
+        "explain" => explain(p.opts)
+        "suggest" => suggest(p.opts)
         _ => unreachable("args.parse_commands returned an unknown command")
 
 ## The subcommands and their options, which `--help` prints.
@@ -75,6 +81,32 @@ pub fn commands() List[args.Command]
             file,
             args.rest("file", "configuration file (same as --config)"),
         ]),
+        args.command(
+            "explain",
+            "say in plain language what the configuration, or one request to it, does",
+            [
+                file,
+                args.opt(
+                    "url",
+                    "u",
+                    "explain this request instead: which site and route take it, and what applies",
+                    "",
+                ),
+                args.opt("method", "m", "the request's method, with --url", "GET"),
+                args.many("header", "H", "a request header as NAME:VALUE, with --url"),
+                args.opt("from", "", "the client's IP address, with --url", ""),
+                args.rest("file", "configuration file (same as --config)"),
+            ],
+        ),
+        args.command("suggest", "propose settings for a goal, or fixes for the configuration", [
+            args.opt(
+                "config",
+                "c",
+                "configuration file (default allium.conf, when there is one)",
+                "",
+            ),
+            args.rest("goal", "what you want, in a few words (such as: rate limit the api)"),
+        ]),
         args.command("version", "print the Allium version and its AIL commit", []),
         args.command(
             "service",
@@ -89,6 +121,12 @@ pub fn commands() List[args.Command]
             "read a password on standard input and print its hash for an auth basic file",
             [args.opt("rounds", "r", "PBKDF2 rounds", "{DEFAULT_ROUNDS}")],
         ),
+        args.command("trust", "add the local CA's root to this machine's trust store", [
+            file,
+            args.flag("remove", "", "take it out again"),
+            args.flag("dry-run", "n", "print the commands instead of running them"),
+            args.rest("file", "configuration file (same as --config)"),
+        ]),
         args.command("build", "build an Allium with extensions compiled in", [
             args.many("with", "w", "an extension: a directory of AIL files or a git URL"),
             args.opt("output", "o", "the binary to write", "allium"),
@@ -187,6 +225,60 @@ fn import(a args.Args) int
         what := if n == 1 then "1 directive was" else "{n} directives were"
         io.eprint("allium import: {what} not converted; the output marks each with a comment")
         return PARTIAL
+    OK
+
+## `allium explain`: the whole configuration, or with `--url` one request.
+fn explain(a args.Args) int
+    c := config.load(config_path(a)) else err
+        io.eprint("{err}")
+        return BAD_CONFIG
+    url := a.get("url")
+    if url == ""
+        io.write_bytes(assist.explain(c).to_bytes())
+        return OK
+    ask := assist.Ask(
+        url: url,
+        method: a.get("method"),
+        headers: a.all("header"),
+        from: a.get("from"),
+    )
+    text := assist.explain_request(c, ask) else err
+        io.eprint("allium explain: {err}")
+        return BAD_USAGE
+    io.write_bytes(text.to_bytes())
+    OK
+
+## `allium suggest`: recipes for the goal in the words given; with no goal,
+## fixes and improvements for the configuration.
+fn suggest(a args.Args) int
+    mut path := a.get("config")
+    if path == "" and fs.exists(DEFAULT_CONFIG)
+        path = DEFAULT_CONFIG
+    goal := a.rest.join(" ")
+    if path == ""
+        if goal == ""
+            io.write_bytes(assist.goals_text().to_bytes())
+            return OK
+        return suggest_goal(goal, none)
+    c := config.load(path) else err
+        io.eprint("{err}")
+        io.eprint("allium suggest: fix these first; each problem above says how")
+        return BAD_CONFIG
+    if goal != ""
+        return suggest_goal(goal, c)
+    found := assist.review(c)
+    if found.len() == 0
+        print("{c.path}: nothing to suggest. Name a goal for settings that reach it, such as: allium suggest rate limit")
+        return OK
+    io.write_bytes(assist.findings_text(found).to_bytes())
+    OK
+
+fn suggest_goal(goal str, c config.Config?) int
+    text := assist.suggest_goal(goal, c)
+    if text == ""
+        io.eprint("allium suggest: no suggestion for \"{goal}\"; `allium suggest` with no goal lists the goals it knows")
+        return NO_SUGGESTION
+    io.write_bytes(text.to_bytes())
     OK
 
 fn serve(path str) int

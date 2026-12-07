@@ -1,7 +1,13 @@
-## The Redis client of `provider redis` (server/provider.ail): one `GET`
-## over RESP (the Redis protocol), with `AUTH` and `SELECT` first when the
-## address asks for them. The address is `HOST:PORT` or
-## `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`.
+## The Redis client of `provider redis` (server/provider.ail) and `storage
+## redis` (server/kvstore.ail): one command per connection over RESP (the
+## Redis protocol), with `AUTH` and `SELECT` first when the address asks for
+## them. The address is `HOST:PORT`,
+## `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`, or the same with
+## `rediss://` for TLS, which a provider block's `tls_*` settings tune as
+## they do for backends (`tls_ca`, `tls_verify`, `tls_server_name`,
+## `tls_client`).
+use config
+use proxy
 
 REDIS_MS := 10000
 
@@ -12,13 +18,15 @@ struct RedisAddr
     user str = ""
     password str = ""
     db str = ""
+    tls bool = false
 
 ## Reads `address`.
 fn redis_addr(address str) RedisAddr ! Fail
-    if address.starts_with("rediss://")
-        return Fail(msg: "redis address {address}: TLS to Redis (rediss://) is not built yet")
     mut rest := address.strip_prefix("redis://") else address
     mut a := RedisAddr(host: "", port: 6379)
+    if r := address.strip_prefix("rediss://")
+        rest = r
+        a.tls = true
     if at := rest.rfind("@")
         cred := rest.slice(0, at)
         rest = rest.slice(at + 1)
@@ -45,6 +53,18 @@ fn redis_addr(address str) RedisAddr ! Fail
         return Fail(msg: "redis address {address}: no host")
     a
 
+## A connection to `a`: plain, or TLS with the `tls_*` settings of `opts`.
+fn redis_dial(a RedisAddr, opts List[config.Setting]) net.Conn ! Fail
+    if not a.tls
+        c := net.connect_within(a.host, a.port, REDIS_MS) else err
+            return Fail(msg: "can't reach redis at {a.host}:{a.port}: {err}")
+        return c
+    o := proxy.tls_options(opts, []) else err
+        return Fail(msg: "redis: {err}")
+    c := net.connect_tls_with(a.host, a.port, REDIS_MS, o) else err
+        return Fail(msg: "can't reach redis at {a.host}:{a.port} over TLS: {err}")
+    c
+
 ## One RESP command: an array of bulk strings.
 fn resp_command(words List[str]) str
     mut out := "*{words.len()}\r\n"
@@ -54,16 +74,20 @@ fn resp_command(words List[str]) str
     out
 
 ## The value of `key` on the Redis server at `address`; "" when it is not
-## set.
-fn redis_value(address str, key str) str ! Fail
+## set. `opts` are the provider block's settings.
+fn redis_value(address str, key str, opts List[config.Setting]) str ! Fail
+    redis_cmd(address, ["GET", key], opts)
+
+## The reply to one command on the Redis server at `address`, after `AUTH`
+## and `SELECT` when the address asks for them; a nil reply as "".
+fn redis_cmd(address str, words List[str], opts List[config.Setting]) str ! Fail
     a := redis_addr(address)?
-    c := net.connect_within(a.host, a.port, REDIS_MS) else err
-        return Fail(msg: "can't reach redis at {a.host}:{a.port}: {err}")
+    c := redis_dial(a, opts)?
     c.set_timeout(REDIS_MS)
     mut reader := RespReader(conn: c)
     if a.password != ""
-        words := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
-        c.write(resp_command(words)) else err
+        auth := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
+        c.write(resp_command(auth)) else err
             c.close()
             return Fail(msg: "redis: {err}")
         _ := reader.reply() else err
@@ -76,12 +100,12 @@ fn redis_value(address str, key str) str ! Fail
         _ := reader.reply() else err
             c.close()
             return Fail(msg: "redis SELECT {a.db}: {err}")
-    c.write(resp_command(["GET", key])) else err
+    c.write(resp_command(words)) else err
         c.close()
         return Fail(msg: "redis: {err}")
     got := reader.reply() else err
         c.close()
-        return Fail(msg: "redis GET {key}: {err}")
+        return Fail(msg: "redis {words[0]} {if words.len() > 1 then words[1] else ""}: {err}")
     c.close()
     got
 
@@ -149,4 +173,8 @@ fn RespReader.fill(mut self) ! Fail
     v6 := redis_addr("redis://u:p@[::1]:7000") else err
         unreachable("{err}")
     assert_eq((v6.host, v6.port, v6.user), ("::1", 7000, "u"))
+    t := redis_addr("rediss://default:pw@cache.example.com:6380") else err
+        unreachable("{err}")
+    assert_eq((t.host, t.port, t.user, t.tls), ("cache.example.com", 6380, "default", true))
+    assert(not a.tls)
     assert_eq(resp_command(["GET", "allium/config"]), "*2\r\n$3\r\nGET\r\n$13\r\nallium/config\r\n")

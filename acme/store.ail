@@ -14,11 +14,27 @@
 ## `default`), NAME the certificate's first name with `*` written `wildcard_`.
 ## Files are written to a temporary name and renamed, so a reader never sees
 ## half a file.
+##
+## A store can instead live in a key-value store (`storage redis|consul|etcd`,
+## server/kvstore.ail): the same paths are its keys, under a prefix, and a
+## lock is a key set only when absent.
 use std.net.acme as stdacme
 
 ## Where certificates live.
 pub struct Store
     pub root str
+    ## The key-value store holding them instead of the directory `root`
+    ## (`root` is then the key prefix).
+    pub kv Kv? = none
+
+## The operations a key-value store gives a `Store`.
+pub struct Kv
+    ## The value of a key, or `none` when it is not set.
+    pub get fn(str) str? ! Fail
+    pub put fn(str, str) ! Fail
+    pub del fn(str) ! Fail
+    ## Sets a key only when it is not set: whether it did.
+    pub create fn(str, str) bool ! Fail
 
 ## Why storage failed: the path and the reason.
 pub error struct StoreError "{self.path}: {self.message}"
@@ -64,6 +80,39 @@ pub fn State.fresh(names List[str]) State
 ## A store rooted at `root` (created when first written).
 pub fn open(root str) Store
     Store(root: root.strip_suffix("/") else root)
+
+## A store in the key-value store `kv`, its keys under `prefix`.
+pub fn open_kv(prefix str, kv Kv) Store
+    Store(root: prefix.strip_suffix("/") else prefix, kv: kv)
+
+fn kv_fail(path str, msg str) StoreError
+    StoreError(path: path, message: msg)
+
+## The text at `path`, or `none`.
+fn Store.read(self, path str) str? ! StoreError
+    if k := self.kv
+        f := k.get
+        got := f(path) else err
+            return kv_fail(path, err.msg)
+        return got
+    read_opt(path)
+
+## Writes `text` at `path`, whole.
+fn Store.write(self, path str, text str) ! StoreError
+    if k := self.kv
+        f := k.put
+        f(path, text) else err
+            return kv_fail(path, err.msg)
+        return
+    write_atomic(path, text)?
+
+## Removes `path`, if it is there.
+fn Store.remove(self, path str)
+    if k := self.kv
+        f := k.del
+        f(path) else return
+        return
+    try_remove(path)
 
 fn io_fail(path str, err fs.IoError) StoreError
     StoreError(path: path, message: "{err.kind}")
@@ -123,20 +172,20 @@ pub fn read_opt(path str) str? ! StoreError
 ## that is stored first (so a crash never loses an account).
 pub fn Store.account_key(self, directory str, contacts List[str]) bytes ! StoreError
     path := "{self.account_dir(directory, contacts)}/account.key"
-    if text := read_opt(path)?
+    if text := self.read(path)?
         old := stdacme.key_from_pem(text) else err
             return StoreError(path: path, message: "{err}")
         return old
     key := stdacme.new_key()
     pem := stdacme.key_pem(key) else err
         return StoreError(path: path, message: "{err}")
-    write_atomic(path, pem)?
+    self.write(path, pem)?
     key
 
 ## The stored account URL, or "" when the account was never registered.
 pub fn Store.account_url(self, directory str, contacts List[str]) str ! StoreError
     path := "{self.account_dir(directory, contacts)}/account.json"
-    found := read_opt(path)?
+    found := self.read(path)?
     text := found else return ""
     j := parse_json(text) else return ""
     j.str("url") else ""
@@ -148,13 +197,13 @@ pub fn Store.save_account(self, directory str, contacts List[str], url str) ! St
         JsonMember(key: "url", value: Json.Str(url)),
         JsonMember(key: "contacts", value: cs),
     ])
-    write_atomic("{self.account_dir(directory, contacts)}/account.json", j.pretty(2))?
+    self.write("{self.account_dir(directory, contacts)}/account.json", j.pretty(2))?
 
 ## The stored chain and key of a certificate, when both are there.
 pub fn Store.load_cert(self, directory str, names List[str])(str, str)? ! StoreError
     dir := self.cert_dir(directory, names)
-    c := read_opt("{dir}/cert.pem")?
-    k := read_opt("{dir}/key.pem")?
+    c := self.read("{dir}/cert.pem")?
+    k := self.read("{dir}/key.pem")?
     chain := c else return none
     key := k else return none
     (chain, key)
@@ -163,19 +212,19 @@ pub fn Store.load_cert(self, directory str, names List[str])(str, str)? ! StoreE
 ## reader that sees the new chain also sees its key.
 pub fn Store.save_cert(self, directory str, names List[str], chain str, key_pem str) ! StoreError
     dir := self.cert_dir(directory, names)
-    write_atomic("{dir}/key.pem", key_pem)?
-    write_atomic("{dir}/cert.pem", chain)?
+    self.write("{dir}/key.pem", key_pem)?
+    self.write("{dir}/cert.pem", chain)?
 
 ## The renewal state of a certificate (`State.fresh` when there is none).
 pub fn Store.load_state(self, directory str, names List[str]) State ! StoreError
     path := "{self.cert_dir(directory, names)}/state.json"
-    found := read_opt(path)?
+    found := self.read(path)?
     text := found else return State.fresh(names)
     j := parse_json(text) else return State.fresh(names)
     State.from_json(j) else State.fresh(names)
 
 pub fn Store.save_state(self, directory str, s State) ! StoreError
-    write_atomic("{self.cert_dir(directory, s.names)}/state.json", s.to_json().pretty(2))?
+    self.write("{self.cert_dir(directory, s.names)}/state.json", s.to_json().pretty(2))?
 
 ## A held lock; `Store.unlock` gives it back.
 pub struct Lock
@@ -185,6 +234,8 @@ pub struct Lock
 ## older than `stale_s` seconds is taken to belong to a node that died, and is
 ## broken. Fails with `held by ...` when another node has it.
 pub fn Store.lock(self, name str, now int, stale_s int) Lock ! StoreError
+    if k := self.kv
+        return kv_lock(self.root, k, name, now, stale_s)
     fs.make_dir("{self.root}/locks") else err
         return io_fail("{self.root}/locks", err)
     path := "{self.root}/locks/{safe_name(name)}.lock"
@@ -211,8 +262,38 @@ pub fn Store.lock(self, name str, now int, stale_s int) Lock ! StoreError
     StoreError(path: path, message: "could not take the lock")
 
 pub fn Store.unlock(self, l Lock)
+    if _ := self.kv
+        self.remove(l.path)
+        return
     try_remove("{l.path}/owner")
     try_remove(l.path)
+
+## `Store.lock` in a key-value store: the key `PREFIX/locks/NAME.lock` holds
+## the owner and time, and is set only when absent.
+fn kv_lock(root str, k Kv, name str, now int, stale_s int) Lock ! StoreError
+    path := "{root}/locks/{safe_name(name)}.lock"
+    create := k.create
+    get := k.get
+    del := k.del
+    for attempt in 0..2
+        made := create(path, "{proc.pid()} {os.hostname()} {now}") else err
+            return kv_fail(path, err.msg)
+        if made
+            return Lock(path: path)
+        found := get(path) else err
+            return kv_fail(path, err.msg)
+        held := found else ""
+        parts := held.split(" ")
+        since := if parts.len() == 3 then parts[2].to_int() else 0 else 0
+        if attempt == 0 and since > 0 and now - since > stale_s
+            del(path) else err
+                return kv_fail(path, err.msg)
+            continue
+        return StoreError(
+            path: path,
+            message: "held by {if held == "" then "another node" else held}",
+        )
+    StoreError(path: path, message: "could not take the lock")
 
 @test fn names_are_safe()
     assert_eq(safe_name("*.Example.com"), "wildcard_.example.com")
@@ -252,3 +333,56 @@ pub fn Store.unlock(self, l Lock)
     l3 := st.lock("*.a.test", 1900, 600)?
     assert_eq(l2.path, l3.path)
     st.unlock(l3)
+
+## A key-value store over files in `dir`, for the tests.
+fn file_kv(dir str) Kv
+    Kv(
+        get: |key| fk_get(dir, key),
+        put: |key,
+        v | fk_put(dir, key, v),
+        del: |key| fk_del(dir, key),
+        create: |key,
+        v | fk_create(dir, key, v),
+    )
+
+fn fk_path(dir str, key str) str
+    "{dir}/{key.replace("/", "_")}"
+
+fn fk_get(dir str, key str) str? ! Fail
+    read_opt(fk_path(dir, key)) else err
+        return Fail(msg: "{err}")
+
+fn fk_put(dir str, key str, v str) ! Fail
+    write_atomic(fk_path(dir, key), v) else err
+        return Fail(msg: "{err}")
+
+fn fk_del(dir str, key str) ! Fail
+    try_remove(fk_path(dir, key))
+
+fn fk_create(dir str, key str, v str) bool ! Fail
+    if fs.exists(fk_path(dir, key))
+        return false
+    fk_put(dir, key, v)?
+    true
+
+@test fn a_kv_store_keeps_state_and_locks() !
+    st := open_kv("allium/", file_kv(test.temp_dir()))
+    dir := "https://ca.test/dir"
+    assert_eq(st.load_cert(dir, ["a.test"])?, none)
+    st.save_cert(dir, ["a.test"], "CHAIN", "KEY")?
+    assert_eq(st.load_cert(dir, ["a.test"])?, ("CHAIN", "KEY"))
+    mut s := State.fresh(["a.test"])
+    s.failures = 2
+    st.save_state(dir, s)?
+    assert_eq(st.load_state(dir, ["a.test"])?, s)
+    k1 := st.account_key(dir, [])?
+    assert_eq(st.account_key(dir, [])?, k1)
+    l := st.lock("a.test", 1000, 600)?
+    assert_eq(l.path, "allium/locks/a.test.lock")
+    _ := st.lock("a.test", 1100, 600) else err
+        assert(err.message.starts_with("held by"))
+        Lock(path: "")
+    st.unlock(l)
+    l2 := st.lock("a.test", 1200, 600)?
+    l3 := st.lock("a.test", 1900, 600)?
+    assert_eq(l2.path, l3.path)
