@@ -444,6 +444,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `tls` | `tls off\|on\|internal`<br>`tls CERT KEY`<br>`tls` | a site, a stream block | HTTPS: off, automatic (on), a local CA (internal), or a certificate and key. |
 | `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
 | `http3` | `http3 on\|off` | a site | Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new). |
+| `http3_retry` | `http3_retry on\|off` | a site | Check every new HTTP/3 client's address with a QUIC Retry first (one more round trip); off, Retry is used only while many handshakes are pending. |
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
