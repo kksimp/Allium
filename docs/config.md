@@ -139,9 +139,34 @@ example.com
 | `~ REGEX` | paths the regular expression matches (RE2 syntax) |
 | `~* REGEX` | the same, ignoring case |
 | `when CONDITION and ...` | requests for which every condition holds |
+| `@NAME` | no request path; the last entry of `try` sends requests to it |
 
 `*` may only end a path; anything more complex is a pattern. One route can
 list several matchers, separated by commas: `/api/*, /graphql`.
+
+### Named routes
+
+A **named route**, `@app`, is reached only through `try`: when none of the
+other entries names a file, the request goes to the named route unchanged,
+with its path and query as the client sent them. It is the usual way to serve
+an application's static files directly and pass everything else to the
+application:
+
+```
+example.com
+    root /srv/app/public
+    try {path}, @app
+    files
+
+    @app
+        proxy -> 127.0.0.1:3000
+```
+
+A named route sits directly in a site, has one name of letters, digits, `-`
+and `_`, and holds no routes of its own. It inherits the site's settings like
+any route. `allium check` reports a `try` that names a route the site doesn't
+have, and a name anywhere but last in `try`. nginx's named locations
+(`location @app`) convert to named routes.
 
 ### Which route wins
 
@@ -391,7 +416,7 @@ include     = "include" pattern { pattern } ;
 block       = INDENT { setting | route | include } DEDENT ;
 route       = matcher { "," matcher } block
             | "when" condition { "and" condition } block ;
-matcher     = path | "~" regex | "~*" regex ;
+matcher     = path | "~" regex | "~*" regex | "@" name ;
 setting     = name { value } [ block ] ;   (* each setting's values are in the tables below *)
 ```
 
@@ -460,7 +485,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `maintenance` | `maintenance on\|off [retry DURATION]` | a site, a route, a chain block | Answer 503 instead of running the handler, with Retry-After when retry is set. |
 | `replace` | `replace FROM TO` | a site, a route, a chain block | Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML). |
 | `rewrite` | `rewrite MATCH -> TO` | a site, a route, a chain block | Change the request path before routing goes on. |
-| `errors` | `errors STATUS... -> PAGE [template]` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders. |
+| `errors` | `errors STATUS... -> PAGE [template]`<br>`errors off` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders; off turns off the pages a route would inherit. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
 | `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, add another with +Name, or remove it with -Name. |

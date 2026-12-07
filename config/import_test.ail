@@ -53,7 +53,7 @@ fn reference(name str) str
 @test fn reports_what_it_cannot_convert() !
     text := "http \{\n    server \{\n        listen 80;\n        if ($bad) \{ return 403; }\n        location @named \{ proxy_pass http://a:1; }\n    }\n}\n"
     r := convert_nginx(text, "nginx.conf", false)?
-    assert_eq([u.line for u in r.unmapped], [4, 5])
+    assert_eq([u.line for u in r.unmapped], [4])
     assert(r.text.contains("# nginx line 4, not converted: if ($bad)"))
 
 @test fn plain_prefixes_keep_nginx_regex_order() !
@@ -265,3 +265,36 @@ fn valid(r Imported) str
     text := "server \{ listen 80; root /srv; location /a/ \{ rewrite ^/a/(.*)$ /b/$1 break; } location /c/ \{ break; } }\n"
     r := convert_nginx(text, "site.conf", false)?
     _ := valid(r)
+
+## `try_files $uri @app` and `location @app`, as Mastodon, Discourse and
+## gunicorn's guides write them, become a named route.
+@test fn named_locations_become_named_routes() !
+    text := "upstream backend \{ server 127.0.0.1:3000; }\nserver \{\n    listen 80;\n    root /srv/public;\n    location / \{ try_files $uri @app; }\n    location @app \{\n        proxy_set_header Host $host;\n        proxy_pass http://backend;\n    }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("    try \{path}, @app\n"))
+    assert(out.contains("    @app\n        proxy -> backend\n"))
+    assert_eq(r.unmapped.len(), 0)
+
+## nginx's error pages reach a proxied reply only with
+## proxy_intercept_errors on; otherwise only the 502 and 504 it makes itself.
+@test fn error_pages_skip_backend_replies() !
+    text := "server \{\n    listen 80;\n    root /srv;\n    error_page 404 500 502 503 504 /500.html;\n    location /api/ \{ proxy_pass http://127.0.0.1:3000; }\n    location /own/ \{ proxy_pass http://127.0.0.1:3000; proxy_intercept_errors on; }\n    location /php/ \{ error_page 404 /404.html; fastcgi_pass 127.0.0.1:9000; }\n    location /static/ \{ expires 1d; }\n}\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("    errors 404, 500, 502, 503, 504 -> /500.html\n"))
+    assert(out.contains("        proxy -> http://127.0.0.1:3000\n            pass_host off\n        errors 502, 504 -> /500.html\n"))
+    assert(out.contains("    /php/*\n        fastcgi -> 127.0.0.1:9000\n        errors off\n"))
+    assert(out.contains("    /static/*\n        expires 1d\n"))
+    own := out.slice(out.find("/own/*") else 0, out.len())
+    assert(not own.slice(0, own.find("/php/*") else own.len()).contains("errors"))
+
+## Only the cache time for 200 replies is kept (Allium has one ttl), and an
+## empty proxy_set_header value removes the header.
+@test fn cache_ttl_and_empty_headers() !
+    text := "proxy_cache_path /var/cache keys_zone=C:10m;\nserver \{ listen 80; location / \{ proxy_pass http://127.0.0.1:1; proxy_set_header Host $host; proxy_set_header Proxy \"\"; proxy_cache C; proxy_cache_valid 200 7d; proxy_cache_valid 410 24h; } }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    out := valid(r)
+    assert(out.contains("header_up -Proxy\n"))
+    assert(out.contains("ttl 7d\n"))
+    assert(not out.contains("ttl 24h"))

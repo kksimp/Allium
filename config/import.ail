@@ -797,10 +797,21 @@ fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
     if handler_of(kids) == "" and has_root(site_body)
         kids.push(node([word("files")], []))
     regexes := locations.filter(|l| l.args.len() > 0 and (l.args[0] == "~" or l.args[0] == "~*"))
+    site_pages := site_body.filter(|x| x.name == "error_page")
+    mut written := "full"
+    if site_pages.len() > 0 and passes_on(handler_of(kids)) and not intercepts(
+        handler_of(kids),
+        site_body,
+    )
+        kids = kids.filter(|k| k.head() != "errors")
+        kids.extend(self.errors_nodes(site_pages, true))
+        written = "filtered"
     up := Inherit(
         handler: handler_of(kids),
         try: site_body.any(|x| x.name == "try_files"),
         pass: site_body.filter(|x| pass_family(x) != ""),
+        pages: site_pages,
+        written: written,
     )
     for l in locations
         kids.push(self.location(l, regexes, up))
@@ -876,6 +887,11 @@ fn override(dirs List[NDir]) List[NDir]
         "limit_req",
         "include",
         "location",
+        "proxy_cache_valid",
+        "proxy_hide_header",
+        "fastcgi_hide_header",
+        "set_real_ip_from",
+        "error_log",
     }
     mut out := List[NDir]()
     for d in dirs
@@ -911,6 +927,10 @@ struct Inherit
     try bool
     ## Backend settings in force: proxy_set_header, fastcgi_param and the like.
     pass List[NDir] = []
+    ## The error_page lines in force, and what the Allium route in force has
+    ## of them: "full", or "filtered" (502 and 504 only, for a backend).
+    pages List[NDir] = []
+    written str = "full"
 
 ## The family of a backend setting that nginx locations inherit, or "".
 ## A location that sets any directive of a family inherits none of that
@@ -968,6 +988,9 @@ PASS_DOWN := {
     "fastcgi_connect_timeout",
     "fastcgi_send_timeout",
     "fastcgi_intercept_errors",
+    "proxy_intercept_errors",
+    "scgi_intercept_errors",
+    "uwsgi_intercept_errors",
     "fastcgi_hide_header",
     "fastcgi_buffers",
     "fastcgi_buffer_size",
@@ -1120,8 +1143,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             "try_files" =>
                 mut parts := List[str]()
                 mut ok := true
-                for x in a
-                    if x.starts_with("@")
+                for i, x in a.enumerate()
+                    if x.starts_with("@") and i == a.len() - 1 and named_ok(x)
+                        # The named location, a named route in Allium.
+                        parts.push(x)
+                    elif x.starts_with("@")
                         ok = false
                     elif v := vars_text(x)
                         parts.push(v)
@@ -1130,11 +1156,8 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                 if ok
                     out.push(self.mapped(d, cat(["try"], commas(parts))))
                 else
-                    self.skip(d, "named locations and these variables have no Allium equivalent")
-                    out.push(unmapped_node(
-                        d,
-                        "named locations and these variables have no Allium equivalent",
-                    ))
+                    self.skip(d, "these variables have no Allium equivalent")
+                    out.push(unmapped_node(d, "these variables have no Allium equivalent"))
             "autoindex" =>
                 if a.len() > 0 and a[0] == "on"
                     files_kids.push(self.mapped(d, ["browse", "on"]))
@@ -1181,9 +1204,13 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                 d,
                 "Allium's read_timeout covers sending to the backend",
             )
-            "fastcgi_intercept_errors" | "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
+            "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
                 d,
-                "Allium handles FastCGI buffering and errors itself",
+                "Allium handles FastCGI buffering itself",
+            )
+            "proxy_intercept_errors" | "fastcgi_intercept_errors" | "scgi_intercept_errors" | "uwsgi_intercept_errors" => self.drop(
+                d,
+                "the route's errors lines say which statuses get error pages",
             )
             "proxy_set_header" =>
                 if a.len() < 2
@@ -1197,6 +1224,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                 elif lower == "upgrade"
                     or (lower == "connection" and (value.to_lower() == "upgrade" or value == "$connection_upgrade" or self.upgrade_vars.contains(value)))
                     self.drop(d, "Allium proxies WebSocket upgrades by default")
+                elif value == ""
+                    # An empty value means nginx doesn't send the header.
+                    proxy_kids.push(self.mapped(d, ["header_up", "-{name}"]))
                 elif v := vars_text(value)
                     if lower == "host"
                         host_set = true
@@ -1245,7 +1275,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                             words.extend(["max", size_of(m.strip_prefix("max_size=") else "")])
                         cache_kids.push(self.mapped(p, words))
             "proxy_cache_valid" =>
-                cache_kids.push(self.mapped(d, ["ttl", duration_of(a[a.len() - 1])]))
+                # Allium has one ttl for every cacheable status: the one nginx
+                # gives 200 responses.
+                codes := a[..a.len() - 1]
+                if codes.len() > 0 and not codes.contains("200") and not codes.contains("any")
+                    self.drop(
+                        d,
+                        "Allium caches every cacheable status for the one ttl (nginx's for 200)",
+                    )
+                elif cache_kids.any(|k| k.head() == "ttl")
+                    self.drop(d, "Allium has one ttl; the first line for 200 is used")
+                else
+                    cache_kids.push(self.mapped(d, ["ttl", duration_of(a[a.len() - 1])]))
             "proxy_cache_key" =>
                 if v := vars_text(a.join(" "))
                     cache_kids.push(self.mapped(d, ["key", v]))
@@ -1611,8 +1652,8 @@ fn Converter.error_page(mut self, d NDir) Node
         self.skip(d, "changing the status with =CODE is not converted")
         return unmapped_node(d, "changing the status with =CODE is not converted")
     if page.starts_with("@")
-        self.skip(d, "named locations have no Allium equivalent")
-        return unmapped_node(d, "named locations have no Allium equivalent")
+        self.skip(d, "Allium's error pages are files; a named route can't be one")
+        return unmapped_node(d, "Allium's error pages are files; a named route can't be one")
     self.mapped(d, cat(cat(["errors"], commas(codes)), ["->", page]))
 
 fn Converter.limit_req(mut self, d NDir) Node
@@ -1704,9 +1745,11 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     elif a.len() == 2 and a[0] == "^~"
         matcher = ["{a[1]}*"]
         prefix = a[1]
+    elif a.len() == 1 and a[0].starts_with("@") and named_ok(a[0])
+        matcher = [a[0]]
     elif a.len() == 1 and a[0].starts_with("@")
-        self.skip(d, "named locations have no Allium equivalent")
-        return unmapped_node(d, "named locations have no Allium equivalent")
+        self.skip(d, "Allium route names are letters, digits, - and _")
+        return unmapped_node(d, "Allium route names are letters, digits, - and _")
     elif a.len() == 1
         matcher = ["{a[0]}*"]
         prefix = a[0]
@@ -1727,8 +1770,18 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     for x in inner
         if pass_family(x) != ""
             passed.push(x)
-    mut kids := self.body(cat(inherited_pass(up.pass, inner), inner), "R", prefix, false)
+    in_force := cat(inherited_pass(up.pass, inner), inner)
+    mut kids := self.body(in_force, "R", prefix, false)
     own := handler_of(kids)
+    # nginx's error_page applies to a proxied reply only with
+    # proxy_intercept_errors on (fastcgi_intercept_errors for FastCGI);
+    # otherwise only to the 502 and 504 nginx makes when the backend fails.
+    own_pages := inner.filter(|x| x.name == "error_page")
+    pages := if own_pages.len() > 0 then own_pages else up.pages
+    want := if passes_on(own) and not intercepts(own, in_force) then "filtered" else "full"
+    if pages.len() > 0 and (want != up.written or (own_pages.len() > 0 and want == "filtered"))
+        kids = kids.filter(|k| k.head() != "errors")
+        kids.extend(self.errors_nodes(pages, want == "filtered"))
     has_try := inner.any(|x| x.name == "try_files")
     # Settings a route inherits that an nginx location doesn't: the files
     # handler comes back where the route around it passes requests on, and
@@ -1745,7 +1798,13 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
         "uwsgi",
     ].contains(handler)
         kids.push(node(toks(["try", "off"]), []))
-    here := Inherit(handler: handler, try: up.try or has_try, pass: passed)
+    here := Inherit(
+        handler: handler,
+        try: up.try or has_try,
+        pass: passed,
+        pages: pages,
+        written: if pages.len() > 0 then want else up.written,
+    )
     for n in nested
         kids.push(self.location(n, [], here))
     if plain
@@ -1759,6 +1818,44 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     n.lead = d.lead
     n.comment = d.comment
     n
+
+## Whether a handler passes requests to a backend.
+fn passes_on(h str) bool
+    ["proxy", "fastcgi", "scgi", "uwsgi"].contains(h)
+
+## Whether nginx would put its error pages on this backend's error replies.
+fn intercepts(h str, dirs List[NDir]) bool
+    name := if h == "proxy" then "proxy_intercept_errors" else "{h}_intercept_errors"
+    dirs.any(|x| x.name == name and x.args == ["on"])
+
+## The statuses nginx itself answers a proxied request with when the backend
+## fails, which get its error pages even without intercepting.
+GATEWAY := ["502", "504"]
+
+## `errors` lines for these error_page lines: with `gateway_only`, just their
+## 502 and 504, and `errors off` when that leaves none.
+fn Converter.errors_nodes(mut self, pages List[NDir], gateway_only bool) List[Node]
+    mut out := List[Node]()
+    for d in pages
+        mut e := d
+        e.lead = []
+        e.comment = ""
+        if gateway_only
+            if d.args.len() < 2
+                continue
+            codes := d.args[..d.args.len() - 1].filter(|c| GATEWAY.contains(c))
+            if codes.len() == 0
+                continue
+            e.args = cat(codes, [d.args[d.args.len() - 1]])
+        out.push(self.error_page(e))
+    if out.len() == 0
+        out.push(node(toks(["errors", "off"]), []))
+    out
+
+## Whether an nginx named location's name (`@app`) is one Allium takes.
+fn named_ok(x str) bool
+    name := x.strip_prefix("@") else return false
+    name != "" and name.chars().all(|c| c.is_alpha() or c.is_digit() or c == '_' or c == '-')
 
 ## A block whose every line was left unconverted, as comments: a route or
 ## site with no settings would not be a valid configuration.

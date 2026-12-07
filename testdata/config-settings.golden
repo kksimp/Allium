@@ -53,7 +53,7 @@
 | `maintenance` | `maintenance on\|off [retry DURATION]` | a site, a route, a chain block | Answer 503 instead of running the handler, with Retry-After when retry is set. |
 | `replace` | `replace FROM TO` | a site, a route, a chain block | Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML). |
 | `rewrite` | `rewrite MATCH -> TO` | a site, a route, a chain block | Change the request path before routing goes on. |
-| `errors` | `errors STATUS... -> PAGE [template]` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders. |
+| `errors` | `errors STATUS... -> PAGE [template]`<br>`errors off` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders; off turns off the pages a route would inherit. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
 | `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, add another with +Name, or remove it with -Name. |

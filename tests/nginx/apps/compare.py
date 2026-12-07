@@ -2,13 +2,14 @@
 """Differential check of `allium import` on the patterns real application configurations use.
 
 One nginx configuration (below) holds the patterns: certbot's host redirects, a server's proxy_set_header lines
-inherited by its locations (and replaced by a location's own), `alias`, and a WebSocket map under another name.
+inherited by its locations (and replaced by a location's own), `alias`, a WebSocket map under another name, a
+named location after try_files, and error pages on proxied replies.
 It is served by nginx, and converted by `allium import` and served by Allium; both get the same requests, and
 the status, the headers that matter and what the backend saw must agree. Run from the repository root:
 
     python3 tests/nginx/apps/compare.py --allium .build/allium [--nginx /opt/nginx/sbin/nginx]
 
-Needs nginx 1.25.1 or later and python3. Ports 18180 to 18183 on 127.0.0.1 must be free.
+Needs nginx 1.25.1 or later and python3. Ports 18180 to 18183 on 127.0.0.1 must be free (18183 stays closed: the backend that is down).
 """
 
 import argparse
@@ -24,6 +25,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BACKEND = 18180
+DEAD = 18183
 PORTS = {"nginx": 18181, "allium": 18182}
 
 CONFIG = """
@@ -83,6 +85,31 @@ http {{
             expires 1h;
         }}
     }}
+
+    # Mastodon's and gunicorn's shape: files first, then a named location;
+    # error pages that nginx puts on a proxied reply only when it fails, or
+    # with proxy_intercept_errors on.
+    server {{
+        listen 127.0.0.1:{port};
+        server_name named.test;
+        root {work}/www;
+        error_page 404 500 502 503 504 /500.html;
+
+        location / {{
+            try_files $uri @app;
+        }}
+        location /down/ {{
+            proxy_pass http://127.0.0.1:{dead};
+        }}
+        location /caught/ {{
+            proxy_pass http://app;
+            proxy_intercept_errors on;
+        }}
+        location @app {{
+            proxy_set_header Host $host;
+            proxy_pass http://app;
+        }}
+    }}
 }}
 """
 
@@ -98,6 +125,11 @@ REQUESTS = [
     ("app.test", "/static/sub/b.txt", ["body"]),
     ("app.test", "/static/missing.txt", []),
     ("app.test", "/static/sub", ["location"]),
+    ("named.test", "/file.txt", ["body"]),
+    ("named.test", "/feed?page=2", ["backend"]),
+    ("named.test", "/missing", ["body"]),
+    ("named.test", "/down/x", ["body"]),
+    ("named.test", "/caught/missing", ["body"]),
 ]
 
 # Request headers the backend reports. Allium always sends X-Forwarded-Proto, and nginx's Connection header
@@ -109,6 +141,14 @@ class Backend(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path.endswith("/missing"):
+            body = b"backend 404\n"
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         seen = {h: self.headers.get(h) for h in SEEN if self.headers.get(h) is not None}
         body = json.dumps({"path": self.path, "headers": seen}, sort_keys=True).encode()
         self.send_response(200)
@@ -166,6 +206,10 @@ def main():
     work = tempfile.mkdtemp(prefix="allium-apps-")
     os.makedirs(f"{work}/assets/sub")
     os.makedirs(f"{work}/www")
+    with open(f"{work}/www/file.txt", "w") as f:
+        f.write("a file\n")
+    with open(f"{work}/www/500.html", "w") as f:
+        f.write("error page\n")
     with open(f"{work}/assets/a.txt", "w") as f:
         f.write("alias a\n")
     with open(f"{work}/assets/sub/b.txt", "w") as f:
@@ -181,7 +225,7 @@ def main():
         for kind, port in PORTS.items():
             conf = f"{work}/{kind}-nginx.conf"
             with open(conf, "w") as f:
-                f.write(CONFIG.format(work=work, kind=kind, port=port, backend=BACKEND))
+                f.write(CONFIG.format(work=work, kind=kind, port=port, backend=BACKEND, dead=DEAD))
             log = f"{work}/{kind}.out"
             if kind == "nginx":
                 args = [a.nginx, "-p", work, "-c", conf, "-g", "daemon off;"]
@@ -204,6 +248,9 @@ def main():
         if n != al:
             fails += 1
             print(f"DIFF {h}{path}\n  nginx:  {n}\n  allium: {al}")
+    if os.environ.get("SHOW"):
+        for (h, path, _), n in zip(REQUESTS, answers["nginx"]):
+            print(f"{h}{path}: {n}")
     print(f"apps compare: {len(REQUESTS) - fails} of {len(REQUESTS)} requests agree")
     if fails == 0:
         shutil.rmtree(work, ignore_errors=True)
