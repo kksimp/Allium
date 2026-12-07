@@ -175,6 +175,7 @@ fn all_specs() List[Spec]
         many("header_up", "PUM", ["name:any [value:any]"], "Set a header on requests to the backend, or remove it with -Name."),
         many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
         s("keepalive", "PUM", ["int"], "Idle connections kept open to each backend."),
+        s("cluster_domain", "V", ["name:word"], "Kubernetes: the cluster domain of service names, instead of the one resolv.conf searches (cluster.local)."),
         s("token_file", "V", ["path"], "Kubernetes: send the bearer token in this file, instead of the pod's service-account token."),
         s("tls_verify", "PUV", ["bool"], "Whether the certificates of TLS backends and providers are verified (on by default)."),
         s("tls_ca", "PUV", ["path"], "Trust the PEM certificates in this file for TLS backends and providers, instead of the system's."),

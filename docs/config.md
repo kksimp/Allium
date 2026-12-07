@@ -610,6 +610,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 
 | Setting | Written as | Allowed in | What it does |
 |---|---|---|---|
+| `cluster_domain` | `cluster_domain NAME` | a provider block | Kubernetes: the cluster domain of service names, instead of the one resolv.conf searches (cluster.local). |
 | `token_file` | `token_file PATH` | a provider block | Kubernetes: send the bearer token in this file, instead of the pod's service-account token. |
 <!-- settings:end -->
 

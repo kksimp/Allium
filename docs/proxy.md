@@ -130,7 +130,12 @@ can have several `mirror` lines.
 A backend fails a request when it can't be reached within `connect_timeout`
 (5 seconds by default), closes the connection before replying, doesn't send
 its reply head within `read_timeout` (60 seconds), or sends a malformed one.
-The client then gets `502`, or `504` for a timeout.
+The client then gets `502`, or `504` for a timeout, and the error log says
+why: `allium: backend HOST:PORT: connect to HOST:PORT: ...`. Each backend logs
+a reason once, until it answers again or fails for another reason, so a
+backend that is down does not fill the log. When every backend of a group is
+marked down, so none is tried, the log says `allium: proxy NAME: no backend
+is up`, again once.
 
 The first two kinds are retried on another backend, up to `retries` more
 times (one fewer than the number of backends by default), because the

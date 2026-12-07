@@ -8,7 +8,8 @@
 ## An Ingress is served when its `ingressClassName` is `allium` or unset.
 ## Each rule's host becomes a site (with automatic HTTPS, as any name
 ## without a port), each path a route, and each backend service the
-## target `SERVICE.NAMESPACE.svc:PORT`, which cluster DNS resolves. A path
+## target `SERVICE.NAMESPACE.svc.DOMAIN:PORT`, which cluster DNS resolves
+## (the cluster domain, server/kubeapi.ail). A path
 ## of type `Prefix` matches the path and everything under it; `Exact`
 ## matches it alone. Ports must be numbers.
 ##
@@ -45,11 +46,11 @@ fn kube_value(endpoint str, opts List[config.Setting], root str) str ! Fail
     gw := gateway_routes(api)?
     refs := ingress_tls(items).concat(gw.tls)
     certs := secret_files(api, refs, root)
-    kube_text(ingress_list(items).concat(gw.paths), gw.upstreams, certs)
+    kube_text(ingress_list(items, api.domain).concat(gw.paths), gw.upstreams, certs)
 
 ## The configuration text for Ingress `items`.
 fn kube_config(items List[Json]) str
-    kube_text(ingress_list(items), [], [])
+    kube_text(ingress_list(items, CLUSTER_DOMAIN), [], [])
 
 ## The TLS secrets the Ingresses of `items` that Allium serves name.
 fn ingress_tls(items List[Json]) List[TlsRef]
@@ -152,10 +153,10 @@ fn cert_for(certs List[CertFiles], host str) CertFiles?
     none
 
 ## The paths of every Ingress in `items` that Allium serves.
-fn ingress_list(items List[Json]) List[KubePath]
+fn ingress_list(items List[Json], domain str) List[KubePath]
     mut paths := List[KubePath]()
     for ing in items
-        paths.extend(ingress_paths(ing))
+        paths.extend(ingress_paths(ing, domain))
     paths
 
 ## The configuration text for `paths`, after the `upstreams` blocks; a
@@ -192,7 +193,7 @@ fn kube_text(paths List[KubePath], upstreams List[str], certs List[CertFiles]) s
     out.join("\n")
 
 ## The paths of one Ingress that Allium serves.
-fn ingress_paths(ing Json) List[KubePath]
+fn ingress_paths(ing Json, domain str) List[KubePath]
     mut out := List[KubePath]()
     mut meta := Json.Null
     if m := ing.get("metadata")
@@ -237,12 +238,16 @@ fn ingress_paths(ing Json) List[KubePath]
             exact := (p.str("pathType") else "Prefix") == "Exact"
             pattern := if exact then raw elif raw
                 == "/" then "" else "{raw.strip_suffix("/") else raw}/*"
-            out.push(KubePath(host: host, path: pattern, target: "{svc_name}.{ns}.svc:{port}"))
+            out.push(KubePath(
+                host: host,
+                path: pattern,
+                target: "{svc_name}.{ns}.svc.{domain}:{port}",
+            ))
             if not exact and raw != "/"
                 out.push(KubePath(
                     host: host,
                     path: raw.strip_suffix("/") else raw,
-                    target: "{svc_name}.{ns}.svc:{port}",
+                    target: "{svc_name}.{ns}.svc.{domain}:{port}",
                 ))
     out
 
@@ -262,7 +267,7 @@ fn ingress_paths(ing Json) List[KubePath]
     text := kube_config(items)
     assert_eq(
         text,
-        "shop.example.com\n    proxy -> front.shop.svc:80\n    /api\n        proxy -> api.shop.svc:8080\n    /api/*\n        proxy -> api.shop.svc:8080\n    /health\n        proxy -> api.shop.svc:8080\n",
+        "shop.example.com\n    proxy -> front.shop.svc.cluster.local:80\n    /api\n        proxy -> api.shop.svc.cluster.local:8080\n    /api/*\n        proxy -> api.shop.svc.cluster.local:8080\n    /health\n        proxy -> api.shop.svc.cluster.local:8080\n",
     )
     c := config.parse(text, "kubernetes") else err
         unreachable("{err}")
@@ -293,10 +298,10 @@ fn ingress_paths(ing Json) List[KubePath]
     ]
     assert((cert_for(certs, "eu.shop.example.com") else certs[0]).cert == "/d/w.crt")
     assert(cert_for(certs, "a.eu.shop.example.com") == none)
-    text := kube_text(ingress_list(items), [], certs)
+    text := kube_text(ingress_list(items, CLUSTER_DOMAIN), [], certs)
     assert_eq(
         text,
-        "shop.example.com\n    tls \"/d/a.crt\" \"/d/a.key\"\n    proxy -> front.shop.svc:80\n\neu.shop.example.com\n    tls \"/d/w.crt\" \"/d/w.key\"\n    proxy -> front.shop.svc:80\n",
+        "shop.example.com\n    tls \"/d/a.crt\" \"/d/a.key\"\n    proxy -> front.shop.svc.cluster.local:80\n\neu.shop.example.com\n    tls \"/d/w.crt\" \"/d/w.key\"\n    proxy -> front.shop.svc.cluster.local:80\n",
     )
     c := config.parse(text, "kubernetes") else err
         unreachable("{err}")

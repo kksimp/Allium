@@ -226,6 +226,12 @@ is never cut short. The error is kept in the state file, so `allium` and the
 admin API can show why a certificate is not renewing. The existing
 certificate keeps being served until a new one arrives.
 
+Allium checks the ACME server's certificate against the system's trusted
+roots. A minimal container image (`scratch`, distroless, or Alpine without
+the `ca-certificates` package) has none, and every order then fails with
+"no trusted root certificates". Install the package in the image, or mount
+the host's roots (`/etc/ssl/certs`) into the container.
+
 ## The storage directory
 
 ```

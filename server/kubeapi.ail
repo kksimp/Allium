@@ -28,6 +28,10 @@ IN_CLUSTER_NAME := "kubernetes.default.svc"
 
 KUBE_MS := 10000
 
+## The cluster domain when neither `cluster_domain` nor resolv.conf names
+## one.
+CLUSTER_DOMAIN := "cluster.local"
+
 ## How to reach one API server.
 struct KubeApi
     ## How it is named in messages.
@@ -45,6 +49,8 @@ struct KubeApi
     ca str = ""
     ## The name to check when the block names none ("" for the host).
     server_name str = ""
+    ## The cluster domain: services are `SERVICE.NAMESPACE.svc.DOMAIN`.
+    domain str = "cluster.local"
 
 ## The API server that a `provider kubernetes` line names.
 fn kube_api(endpoint str, opts List[config.Setting]) KubeApi ! Fail
@@ -52,6 +58,7 @@ fn kube_api(endpoint str, opts List[config.Setting]) KubeApi ! Fail
 
 fn kube_api_in(endpoint str, opts List[config.Setting], sa str) KubeApi ! Fail
     mut api := KubeApi(name: "kubernetes {endpoint}", opts: opts)
+    api.domain = cluster_domain(opts, fs.read_text("/etc/resolv.conf") else "")
     if endpoint == ""
         host := env.get("KUBERNETES_SERVICE_HOST") else return Fail(msg: "kubernetes: no address is given and Allium is not running in a pod (KUBERNETES_SERVICE_HOST is not set)")
         api.name = "kubernetes in-cluster"
@@ -88,6 +95,23 @@ fn kube_api_in(endpoint str, opts List[config.Setting], sa str) KubeApi ! Fail
         api.ca = "{sa}/ca.crt"
     api
 
+## The cluster domain: the block's `cluster_domain`, else the one a pod's
+## resolv.conf searches (`search NS.svc.DOMAIN svc.DOMAIN DOMAIN`), else
+## `cluster.local`. Backends get full names, as Allium's resolver does not
+## use resolv.conf's search list.
+fn cluster_domain(opts List[config.Setting], resolv str) str
+    if cd := config.find(opts, "cluster_domain")
+        return (cd.text("name", CLUSTER_DOMAIN).strip_suffix(".") else CLUSTER_DOMAIN)
+    for line in resolv.lines()
+        words := line.replace("\t", " ").split(" ").filter(|w| w != "")
+        if words.len() == 0 or words[0] != "search"
+            continue
+        for w in words[1..]
+            if d := w.strip_prefix("svc.")
+                if d != ""
+                    return d.strip_suffix(".") else d
+    CLUSTER_DOMAIN
+
 ## The TLS options for `api`: the block's settings, then the service
 ## account's CA and the in-cluster name where the block sets neither.
 fn kube_tls(api KubeApi) net.TlsOptions ! Fail
@@ -118,6 +142,11 @@ fn kube_get(api KubeApi, path str) net.Response ! Fail
     host := if api.host.contains(":") then "[{api.host}]:{api.port}" else "{api.host}:{api.port}"
     conn_request(conn, "GET", path, host, o) else err
         return Fail(msg: "{api.name}: {err.msg}")
+
+@test fn finds_the_cluster_domain()
+    resolv := "nameserver 10.96.0.10\nsearch app.svc.k8s.internal svc.k8s.internal k8s.internal\noptions ndots:5\n"
+    assert_eq(cluster_domain([], resolv), "k8s.internal")
+    assert_eq(cluster_domain([], "nameserver 1.1.1.1\n"), "cluster.local")
 
 @needs(fs) @test fn reads_kubernetes_addresses()
     dir := test.temp_dir()

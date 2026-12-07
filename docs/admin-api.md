@@ -258,14 +258,18 @@ global
     provider kubernetes https://k8s.example.com:6443 every 30s
         token_file /etc/allium/k8s-token
         tls_ca /etc/allium/k8s-ca.pem
+        cluster_domain k8s.internal
 ```
 
 Allium reads `networking.k8s.io/v1` Ingress resources whose
 `ingressClassName` is `allium` or unset. Each rule's host becomes a site
 (with automatic HTTPS), each path a route, and each backend the service's
-cluster name, `SERVICE.NAMESPACE.svc:PORT`. A `Prefix` path matches itself
-and everything under it; `Exact` matches itself. Service ports must be
-numbers.
+full cluster name, `SERVICE.NAMESPACE.svc.cluster.local:PORT`. A `Prefix`
+path matches itself and everything under it; `Exact` matches itself. Service
+ports must be numbers. Names are written in full because Allium's resolver
+does not apply resolv.conf's `search` list; the cluster domain is the one
+that list names (`svc.DOMAIN`), `cluster.local` without one, or
+`cluster_domain` in the provider's block.
 
 An Ingress's `tls` entries are honoured: each names a `kubernetes.io/tls`
 secret in the Ingress's namespace and the hosts it serves. Allium reads the
