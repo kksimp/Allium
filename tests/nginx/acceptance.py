@@ -3,15 +3,19 @@
 For each reference nginx configuration in tests/nginx/, this script writes a copy whose ports, paths and
 upstream addresses point at a scratch directory and local test servers, then runs the same requests against
 
-  nginx    the copy, served by a real nginx (and a real PHP-FPM for config 4), and
-  allium   the copy converted by `allium import` (which must convert every directive), served by Allium,
+  nginx    the copy, served by a real nginx (and a real PHP-FPM for config 4),
+  allium   the copy converted by `allium import` (which must convert every directive), served by Allium, and
+  example  the hand-written Allium config for the same site in examples/, served by Allium,
 
 and checks each response's status, headers and body. The expectations are written once, from nginx's
-documented behaviour; a server passes when it meets all of them. Run it through tests/nginx/run.sh.
+documented behaviour; a server passes when it meets all of them. A few checks pin down an accident of the
+nginx config rather than what the site wants (nginx drops the server's add_header in a location that has its
+own); `allium import` must keep those, while the hand-written examples need not. Run it through
+tests/nginx/run.sh.
 
 Only the Python standard library is used. Usage:
 
-  acceptance.py --server nginx|allium [--allium PATH] [--keep] [CONFIG...]
+  acceptance.py --server nginx|allium|example [--allium PATH] [--nginx PATH] [--keep] [CONFIG...]
 
 CONFIG is a number 1 to 5 (default: all). Prints one line per failed check and a summary; exit 1 on any failure.
 """
@@ -365,6 +369,8 @@ class Run:
     def __init__(self, server, config):
         self.server = server
         self.config = config
+        # Whether the checks that pin an accident of the nginx config apply (not to the hand-written examples).
+        self.quirks = server != "example"
         self.failures = []
         self.checks = 0
 
@@ -431,7 +437,12 @@ def suite_1(t, env, c):
     r = g(http, "example.com", "/about?x=1")
     t.resp("http apex goes to https", r, 301, {"Location": "https://example.com/about?x=1"})
     r = g(http, "www.example.com", "/")
-    t.resp("http www goes to https apex", r, 301, {"Location": "https://example.com/"})
+    if t.quirks:
+        t.resp("http www goes to https apex", r, 301, {"Location": "https://example.com/"})
+    elif t.resp("http www goes to https", r, 301):
+        # Automatic HTTPS goes to the same name first; the www redirect follows over HTTPS.
+        loc = r.header("location")
+        t.check("http www: Location", loc in ("https://example.com/", "https://www.example.com/"), f"got {loc!r}")
     r = g(https, "www.example.com", "/a/b?c", tls=True)
     t.resp("https www goes to apex", r, 301, {"Location": "https://example.com/a/b?c"})
 
@@ -444,8 +455,9 @@ def suite_1(t, env, c):
 
     css = env["files"]["srv/example.com/assets/app.css"]
     r = g(https, "example.com", "/assets/app.css", tls=True)
+    # nginx sends no HSTS here: a location's add_header replaces all of the server's.
     if t.resp("asset", r, 200, {"Content-Type": "text/css", "Cache-Control": "max-age=2592000, public, immutable"},
-              absent=["Strict-Transport-Security"], body=css):
+              absent=["Strict-Transport-Security"] if t.quirks else [], body=css):
         t.expires("asset", r, 2592000)
 
     r = g(https, "example.com", "/favicon.ico", tls=True)
@@ -526,7 +538,8 @@ def suite_2(t, env, c):
         t.eq("api POST: method", e["method"], "POST")
         t.eq("api POST: body", e["body"], '{"name":"x"}')
     # nginx checks regex locations before the /api/ prefix: an asset-looking API path is a static file.
-    t.resp("regex location beats /api/", g("/api/v1/bundle.js"), 404, absent=["X-Backend"])
+    if t.quirks:
+        t.resp("regex location beats /api/", g("/api/v1/bundle.js"), 404, absent=["X-Backend"])
 
     big = b"x" * (10 * 1024 * 1024 + 1)
     t.resp("body over 10m is refused", g("/api/upload", method="POST", body=big), 413)
@@ -725,7 +738,8 @@ echo json_encode($out);
 FILES = {
     "srv/example.com/index.html": "<!doctype html><title>Example</title><h1>Example home</h1>\n",
     "srv/example.com/404.html": "<!doctype html><title>Not found</title><p>No such page.</p>\n",
-    "srv/example.com/assets/app.css": "body { margin: 0; font-family: system-ui, sans-serif; color: #222; }\n" * 4,
+    # Larger than Allium's own compression threshold (512 bytes), so the examples compress it too.
+    "srv/example.com/assets/app.css": "body { margin: 0; font-family: system-ui, sans-serif; color: #222; }\n" * 12,
     "srv/example.com/favicon.ico": "ICO",
     "srv/example.com/docs/index.html": "<h1>Docs</h1>\n",
     "srv/app/dist/index.html": "<!doctype html><div id=app></div><script src=/app.js></script>\n",
@@ -850,6 +864,62 @@ def render(n, work, env):
     return path
 
 
+EXAMPLES = {n: os.path.join(ROOT, "examples", name) for n, name in CONFIGS.items()}
+
+
+def privileged_ports_free():
+    if os.geteuid() != 0:
+        return False
+    for p in (80, 443):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+def render_example(n, work, env):
+    """The hand-written example with its paths, backends and ports pointed at the scratch layout."""
+    with open(EXAMPLES[n]) as f:
+        text = f.read()
+    w = work
+    api = env["backends"]["api"].port if "api" in env["backends"] else 0
+    subs = [
+        ("/etc/ssl/db", f"{w}/ssl/db"),
+        ("/srv/", f"{w}/srv/"),
+        ("/var/www/php", f"{w}/www/php"),
+        ("unix:/run/php/php8.3-fpm.sock", f"unix:{w}/run/php-fpm.sock"),
+        ("127.0.0.1:3000", f"127.0.0.1:{api}"),
+        ("127.0.0.1:9000", f"127.0.0.1:{api}"),
+        ("http://app.example.com\n", f"http://app.example.com:{env['port80']}\n"),
+        ("http://lb.example.com\n", f"http://lb.example.com:{env['port80']}\n"),
+        ("http://php.example.com\n", f"http://php.example.com:{env['port80']}\n"),
+        ("http://api.example.com:8080", f"http://api.example.com:{env['port8080']}"),
+        ("stream :6432", f"stream :{env['port6432']}"),
+        ("stream :53", f"stream :{env['port53']}"),
+        # Config 1 uses automatic HTTPS on ports 80 and 443; the test brings its own certificate.
+        ("    tls\n", f"    tls\n        cert {w}/ssl/example.com.pem\n        key {w}/ssl/example.com.key\n"),
+    ]
+    for i, b in ((11, "b1"), (12, "b2"), (13, "b3")):
+        if b in env["backends"]:
+            subs.append((f"10.0.0.{i}:8080", f"127.0.0.1:{env['backends'][b].port}"))
+    if "tcp" in env:
+        subs.append(("10.0.1.5:5432", f"127.0.0.1:{env['tcp'].port}"))
+    if "udp" in env:
+        subs.append(("10.0.1.53:53", f"127.0.0.1:{env['udp'].port}"))
+    for old, new in subs:
+        text = text.replace(old, new)
+    text = f"global\n    bind 127.0.0.1\n    storage {w}/data\n\n" + text
+    path = os.path.join(work, f"example-{n}.conf")
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
 def wait_port(port, timeout=20.0, udp=False):
     end = time.time() + timeout
     while time.time() < end:
@@ -898,6 +968,8 @@ def start_server(kind, n, conf, work, allium, failures):
         if test.returncode != 0:
             failures.append(f"nginx config {n}: nginx -t failed: {test.stderr.strip()}")
             return None
+    elif kind == "example":
+        args = [allium, "run", conf]
     else:
         # The reference file itself must convert with nothing left over (exit 0), before the copy is served.
         ref = subprocess.run([allium, "import", os.path.join(HERE, CONFIGS[n]), "-o", os.devnull],
@@ -939,6 +1011,12 @@ def run_config(kind, n, allium, keep):
         make_layout(work)
         for p in ("port80", "port443", "port8080", "port6432", "port53"):
             env[p] = free_port()
+        if kind == "example" and n == 1:
+            if not privileged_ports_free():
+                print(f"example config 1: skipped (automatic HTTPS needs ports 80 and 443: run as root)",
+                      file=sys.stderr)
+                return failures, 0
+            env["port80"], env["port443"] = 80, 443
         if n in (2, 5):
             env["backends"]["api"] = Backend("api")
         if n == 3:
@@ -953,7 +1031,7 @@ def run_config(kind, n, allium, keep):
                 failures.append(f"{kind} config 4: php-fpm not found")
                 return failures, 0
             procs.append(fpm)
-        conf = render(n, work, env)
+        conf = render_example(n, work, env) if kind == "example" else render(n, work, env)
         server = start_server(kind, n, conf, work, allium, failures)
         if server is None:
             return failures, 0
@@ -965,6 +1043,10 @@ def run_config(kind, n, allium, keep):
             return failures, 0
         if n == 1:
             wait_port(env["port80"])
+        if n == 5:
+            # The stream listeners may open after the HTTP port; UDP can't be probed, so give it a moment too.
+            wait_port(env["port6432"])
+            time.sleep(0.5)
         SUITES[n](t, env, Client(env["ca"]))
         failures += t.failures
         return failures, t.checks
@@ -987,7 +1069,7 @@ def run_config(kind, n, allium, keep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--server", choices=["nginx", "allium"], required=True)
+    ap.add_argument("--server", choices=["nginx", "allium", "example"], required=True)
     ap.add_argument("--allium", default=os.path.join(ROOT, ".build", "allium"))
     ap.add_argument("--nginx", help="the nginx to test (1.25.1 or later, with the stream and ssl modules)")
     ap.add_argument("--keep", action="store_true")

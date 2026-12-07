@@ -169,7 +169,8 @@ comes from MaxMind under their terms, not with Allium.
 2. **AI crawlers** are let through, refused (`403`) or asked to pay (`402`).
 3. **CORS preflights** from an allowed origin are answered (`204`).
 4. **Authentication** lets the request in as a user, or refuses it (`401`).
-5. **Rate limits** delay or refuse the request (`429`).
+5. **Rate limits** delay or refuse the request (`429`, or the line's
+   `status`).
 6. **Host and path redirects** (`redirect www.example.com -> example.com`,
    `redirect /old -> /new`).
 7. **The semantic cache** answers a model request it has seen, and **token
@@ -180,7 +181,13 @@ comes from MaxMind under their terms, not with Allium.
    `404`.
 9. **On the way out:** an `errors` page replaces a listed error, the CORS
    headers are added, then `expires`, `hsts` (HTTPS only), `header` (set,
-   or remove with `-Name`), and `compress`.
+   add another with `+Name`, or remove with `-Name`), and `compress`.
+
+A handler may instead **route the request again** with a new path: the last
+entry of `try`, and a directory's index file, are internal redirects, as in
+nginx. The request then starts over at step 1 with the new path (keeping the
+client's original `{uri}`, and without counting against rate limits twice);
+more than ten rounds is a loop, answered with `500`.
 
 ## AI crawlers
 
@@ -293,7 +300,7 @@ A line allows `RATE`, plus `burst` more at once (none by default). Requests
 are spaced out at the rate: one that comes early, but within the burst,
 waits for its turn, as nginx's `limit_req` does, unless `nodelay` lets it
 through at once. One beyond the burst gets `429 Too Many Requests` with
-`Retry-After`. Several lines all apply; the first refusal wins. The counts
+`Retry-After`, or the status the line names (`status 503`, nginx's choice). Several lines all apply; the first refusal wins. The counts
 live in memory, are kept across reloads, and are not shared between
 machines.
 
@@ -437,8 +444,11 @@ example.com
 
 `files` serves the directory in `root`, or the one written after it
 (`files /var/www`). A path ending in `/` is a directory: its `index` files
-(`index.html` by default) are tried in order. A directory requested without
-the slash is redirected to it, with the query kept.
+(`index.html` by default) are tried in order, and the first that exists is
+routed again under its own name, so the route for that name serves it:
+`index index.php` with a `~ \.php$` route runs the script rather than send
+its source. A directory requested without the slash is redirected to it, with
+the query kept.
 
 ```
 example.com
@@ -470,9 +480,13 @@ so it never passes through Allium's memory. Over TLS and on Windows it is read
 and sent in 64 KiB parts.
 
 `try` lists paths to test in order; the first that names an existing file (or,
-ending in `/`, a directory with an index) is served. `=404` (or any status)
-ends the list with that status. `try {path}, {path}/, /index.html` is the
-usual fallback for a single-page app.
+ending in `/`, a directory with an index) is served. The last entry is not
+tested: the request is routed again to it, as with nginx's `try_files`, so
+`try {path}, /index.php?{query}` hands every other path to the route that runs
+PHP. A last entry without `?` drops the query. `=404` (or any status) as the
+last entry ends the list with that status instead. `try {path}, {path}/,
+/index.html` is the usual fallback for a single-page app. Routes inherit
+`try` from their site; `try off` turns it off in one.
 
 ## HTTPS and HTTP/2
 

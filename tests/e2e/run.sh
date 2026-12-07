@@ -707,7 +707,7 @@ expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
 # The configuration as JSON: the whole model, sent back as a dry run, is
 # written out and read again without a problem.
 curl_ "$A/config" > "$work/model.json"
-expect "admin json config" "$(curl_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
+expect "admin json config" "$(admin_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
 # One block at a time: a site added, read back, changed and removed.
 expect "admin put site" "$(printf 'http://patched.test:%s\n    respond 200 "patched"\n' "$http" | admin_ -X PUT --data-binary @- "$A/config/sites/patched.test" | grep -o '"applied":true')" '"applied":true'
 expect "admin put served" "$(curl_ -H 'Host: patched.test' "$H/")" "patched"

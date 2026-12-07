@@ -332,7 +332,7 @@ allium.conf:3:9: unknown setting "balence"; did you mean "balance"?
 allium.conf:7:5: "balance" can't be used in a site
     hint: it belongs in a proxy block, an upstream block or an mcp block
 allium.conf:9:11: "fortnight" is not a rate period; use s, min, hour or day
-    hint: limit RATE per ip|key|host [burst NUMBER] [nodelay]  or  limit RATE per header NAME [burst NUMBER] [nodelay]
+    hint: limit RATE per ip|key|host|user [burst NUMBER] [nodelay] [status STATUS]  or  limit RATE per header NAME [burst NUMBER] [nodelay] [status STATUS]
 ```
 
 Nothing is guessed. An unknown name, a setting in the wrong block, a value of
@@ -529,7 +529,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
 | `key` | `key PATH` | a tls block | The private key file (PEM). |
-| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered; both by default. |
+| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered: TLS 1.3 always, TLS 1.2 when listed. |
 | `ciphers` | `ciphers NAMES...` | a tls block | The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
