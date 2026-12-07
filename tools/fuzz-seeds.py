@@ -142,6 +142,14 @@ seed("fuzz_crawlers", "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/
 seed("fuzz_docker_labels", "example.com, www.example.com", "/api/*", "8080", "172.17.0.2", "running")
 seed("fuzz_kube_ingress", "default", "app.example.com", "/api", "web", 80, "Prefix")
 
+# Certificates: the OCSP test chain in server/ocsp.ail, as PEM and as DER.
+src = read("server/ocsp.ail")
+chain = "\n".join(l.strip().strip('",') for l in src[src.index("TEST_CHAIN := ["):].split("]")[0].splitlines()[1:]) + "\n"
+der = base64.b64decode("".join(chain.split("-----END CERTIFICATE-----")[0].splitlines()[1:]))
+seed("fuzz_ocsp_der", der, chain)
+seed("fuzz_acme_files", der, chain)
+seed("fuzz_acme_files", der, json.dumps({"names": ["example.com"], "not_before": 0, "not_after": 0, "failures": 0, "next_try": 0}))
+
 shutil.rmtree(out, ignore_errors=True)
 for name, files in sorted(seeds.items()):
     d = os.path.join(out, name)

@@ -16,6 +16,8 @@ use msg
 use files
 use route
 use ai
+use acme
+use std.net.acme as stdacme
 
 ## Parsing never traps, whatever the input: it gives a config or problems.
 @test fn fuzz_parse(text str)
@@ -464,3 +466,19 @@ fn positionless(c config.Config) str
         unreachable("our own Initial does not open: {err}")
     assert_eq(o.pn, n)
     assert_eq(o.payload, body)
+
+## Automatic HTTPS: certificates and keys from a CA or the disk, and the
+## renewal state Allium keeps beside them, read or refused.
+@test fn fuzz_acme_files(der bytes, text str)
+    if info := stdacme.cert_info_der(der)
+        _ := acme.renewal_time(info, none, 0.5)
+    else err
+        assert("{err}" != "")
+    if c := stdacme.cert_info(text)
+        assert(c.not_after >= 0 or c.not_after < 0)
+    else err
+        assert("{err}" != "")
+    _ := stdacme.key_from_pem(text) else b""
+    _ := stdacme.pem_blocks(text, "CERTIFICATE")
+    j := parse_json(text) else return
+    _ := acme.State.from_json(j) else return
