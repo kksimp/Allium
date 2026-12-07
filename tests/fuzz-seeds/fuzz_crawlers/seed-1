@@ -1,0 +1,2 @@
+=Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)
+=gptbot 20.15.240.64/28, 52.230.152.0/24 # OpenAI\nclaudebot 2600:1f28::/32\n

@@ -90,7 +90,7 @@ SHA1_ALG := b"\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00"
 ## What OCSP needs from a leaf certificate: its serial number (the whole
 ## INTEGER element), its issuer's name (the whole Name element), and its
 ## responder URL ("" for none).
-struct LeafInfo
+pub struct LeafInfo
     serial bytes
     issuer bytes
     url str
@@ -103,7 +103,7 @@ fn tbs_fields(cert bytes) List[Der]
         return []
     der_kids(cert, parts[0])
 
-fn leaf_info(cert bytes) LeafInfo?
+pub fn leaf_info(cert bytes) LeafInfo?
     mut f := tbs_fields(cert)
     if f.len() > 0 and f[0].tag == 0xa0
         f = f[1..]
@@ -130,7 +130,7 @@ fn leaf_info(cert bytes) LeafInfo?
 
 ## The issuer's public key: the contents of its subjectPublicKey BIT STRING
 ## without the unused-bits byte.
-fn issuer_key(cert bytes) bytes?
+pub fn issuer_key(cert bytes) bytes?
     mut f := tbs_fields(cert)
     if f.len() > 0 and f[0].tag == 0xa0
         f = f[1..]
@@ -152,7 +152,7 @@ fn ocsp_request(leaf LeafInfo, key bytes) bytes
     der(0x30, der(0x30, der(0x30, der(0x30, cert_id))))
 
 ## The DER certificates of a PEM chain, in order.
-fn pem_certs(text str) List[bytes]
+pub fn pem_certs(text str) List[bytes]
     mut out := List[bytes]()
     mut inside := false
     mut b64 := List[str]()

@@ -259,3 +259,9 @@ fn valid(r Imported) str
     out := valid(r)
     assert(out.contains("    /static/*\n        expires 30d\n        files /opt/app/static/\n            strip_prefix /static/\n"))
     assert_eq([u.line for u in r.unmapped], [1])
+
+## `break` takes no value in nginx (Discourse and Jenkins use it bare).
+@test fn bare_break_is_read() !
+    text := "server \{ listen 80; root /srv; location /a/ \{ rewrite ^/a/(.*)$ /b/$1 break; } location /c/ \{ break; } }\n"
+    r := convert_nginx(text, "site.conf", false)?
+    _ := valid(r)

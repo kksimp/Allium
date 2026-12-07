@@ -25,7 +25,10 @@ pub fn request_head(method str, target str, headers List[msg.Header]) bytes
 ## Reads a response head. `method` is the request's, since a response to
 ## HEAD has no body whatever its headers say (RFC 9112 6.3).
 pub fn parse_response(head bytes, method str) RespHead ! Bad
-    ls := lines_of(head)?
+    # Found by fuzzing: the head checks are those of a request, whose
+    # failures are 400s that name the request.
+    ls := lines_of(head) else err
+        return bad(502, "{err.message.replace("request head", "response head")} from the backend")
     if ls.len() == 0
         return bad(502, "empty response from the backend")
     line := ls[0].to_str() else return bad(502, "malformed status line from the backend")
@@ -100,6 +103,7 @@ fn has_close(headers List[msg.Header]) bool
     assert(not e.keep_alive)
     assert_eq(resp_status("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), 502)
     assert_eq(resp_status("HTTP/1.1 2000 OK\r\n\r\n"), 502)
+    assert_eq(resp_status("\0\n\n"), 502)
     assert_eq(
         request_head("GET", "/x", [msg.Header(name: "host", value: "a")]),
         "GET /x HTTP/1.1\r\nhost: a\r\n\r\n".to_bytes(),

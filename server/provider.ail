@@ -126,7 +126,7 @@ fn no_slash(u str) str
     u.strip_suffix("/") else u
 
 ## Reads an endpoint's answer: JSON (the model) or `allium.conf` text.
-fn provided_from(body str, url str) config.Config ! str
+pub fn provided_from(body str, url str) config.Config ! str
     if body.trim_start().starts_with("\{")
         doc := parse_json(body) else err
             return "{url}: the answer is not JSON: {err}"

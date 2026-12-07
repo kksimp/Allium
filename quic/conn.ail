@@ -97,9 +97,14 @@ fn space() Space
 struct Stream
     id int
     recv Reassembly
-    ## Bytes the application wrote and that have not been sent, and the
-    ## stream offset of the first of them.
-    out bytes = b""
+    ## Bytes the application wrote and that have not been sent, in the
+    ## pieces it wrote (the first `out_head` bytes of the first piece went
+    ## already): sending takes from the front without copying the rest, so
+    ## a large reply costs time in proportion to its size. `out_len` counts
+    ## the bytes left and `out_off` is the stream offset of the first.
+    out List[bytes] = []
+    out_head int = 0
+    out_len int = 0
     out_off int = 0
     ## Whether the end is queued, and whether it went out.
     fin bool = false
@@ -603,7 +608,9 @@ pub fn Conn.close(mut self, code int, reason str)
                         code: code,
                         final_size: st.out_off,
                     ))
-                st.out = b""
+                st.out = []
+                st.out_head = 0
+                st.out_len = 0
                 st.fin = true
                 st.fin_sent = true
                 self.streams[id] = st
@@ -738,21 +745,23 @@ pub fn Conn.send(mut self, id int, data bytes, fin bool)
     mut st := self.streams.get(id) else return
     if st.fin
         return
-    st.out = st.out.concat(data)
+    if data.len() > 0
+        st.out.push(data)
+        st.out_len += data.len()
     st.fin = fin
     self.streams[id] = st
 
 ## Bytes queued and not yet sent on stream `id`.
 pub fn Conn.unsent(self, id int) int
     st := self.streams.get(id) else return 0
-    st.out.len()
+    st.out_len
 
 ## Whether everything written was sent and acknowledged: no stream data
 ## or end waiting, and nothing in flight.
 pub fn Conn.quiet(self) bool
     for id in self.streams.keys()
         st := self.streams.get(id) else continue
-        if st.out.len() > 0 or (st.fin and not st.fin_sent)
+        if st.out_len > 0 or (st.fin and not st.fin_sent)
             return false
     self.spaces[APP].rec.in_flight == 0
 
@@ -764,7 +773,7 @@ pub fn Conn.stop_sending(mut self, id int, code int)
 ## Forgets a stream both sides are done with.
 pub fn Conn.forget(mut self, id int)
     if st := self.streams.get(id)
-        if st.out.len() == 0 and (st.fin_sent or st.closed)
+        if st.out_len == 0 and (st.fin_sent or st.closed)
             self.streams.remove(id)
 
 ## The stream data that arrived since the last call.
@@ -996,9 +1005,9 @@ fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
         if size >= left - 32
             return
         mut st := self.streams.get(id) else continue
-        if st.fin_sent or (st.out.len() == 0 and not st.fin)
+        if st.fin_sent or (st.out_len == 0 and not st.fin)
             continue
-        mut n := st.out.len()
+        mut n := st.out_len
         stream_room := st.max_send - st.out_off
         conn_room := self.max_data_peer - self.data_sent
         if n > stream_room
@@ -1010,18 +1019,46 @@ fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
             n = fit
         if n < 0
             n = 0
-        if n == 0 and (st.out.len() > 0 or not st.fin)
+        if n == 0 and (st.out_len > 0 or not st.fin)
             continue
-        all := n == st.out.len()
-        f := Frame.Stream(id: id, offset: st.out_off, data: st.out[0..n], fin: all and st.fin)
+        all := n == st.out_len
+        f := Frame.Stream(
+            id: id,
+            offset: st.out_off,
+            data: take_unsent(mut st, n),
+            fin: all and st.fin,
+        )
         out.push(f)
         size += frames_bytes([f]).len()
-        st.out = st.out[n..st.out.len()]
         st.out_off += n
         self.data_sent += n
         if all and st.fin
             st.fin_sent = true
         self.streams[id] = st
+
+## The first `n` unsent bytes of `st` (at most what it holds), taken off
+## its queue.
+fn take_unsent(mut st Stream, n int) bytes
+    mut got := List[u8]()
+    mut whole := b""
+    mut left := n
+    while left > 0 and st.out.len() > 0
+        piece := st.out[0]
+        k := if piece.len() - st.out_head < left then piece.len() - st.out_head else left
+        part := piece[st.out_head..st.out_head + k]
+        if left == n and k == n
+            whole = part
+        else
+            got.push_bytes(part)
+        st.out_head += k
+        st.out_len -= k
+        left -= k
+        if st.out_head == piece.len()
+            st.out.remove_at(0)
+            st.out_head = 0
+    if got.len() > 0
+        return bytes.from_list(got)
+    whole
 
 ## One protected packet of space `sp` carrying `frames`.
 fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes

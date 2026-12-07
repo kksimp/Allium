@@ -157,6 +157,10 @@ fn is_standard_include(name str) bool
         return true
     false
 
+## The nginx directives that take no value; any other directive with no
+## value and no block is an error, as nginx refuses it.
+NO_VALUE := ["ip_hash", "least_conn", "random", "internal", "ntlm", "break"]
+
 ## Converts the nginx configuration at `path`, following its includes.
 pub fn import_nginx(path str) Imported ! ConfigError
     text := fs.read_text(path) else err
@@ -254,6 +258,9 @@ fn Converter.expand(
 ) List[NDir]
     mut out := List[NDir]()
     for d in dirs
+        if d.args.len() == 0 and not d.has_block and not NO_VALUE.contains(d.name)
+            ps.add(d.file, d.line, 1, "`{d.name}` needs a value")
+            continue
         if d.name != "include"
             mut e := d
             e.block = self.expand(d.block, mut files, depth, mut ps)
@@ -1957,6 +1964,16 @@ pub fn vars_text(text str) str?
     assert_eq(vars_text("/new/$1") else "", "/new/\{1}")
     assert_eq(vars_text("$geoip_country") else "none", "none")
     assert_eq(vars_text("a\{b}") else "", "a\{\{b}}")
+
+@test fn directives_with_no_value_are_refused()
+    conv := convert_nginx(
+        "http \{\n  server \{\n    location / \{\n      proxy_next_upstream_tries ;\n    }\n  }\n}\n",
+        "nginx.conf",
+        false,
+    ) else err
+        assert(err.text().contains("`proxy_next_upstream_tries` needs a value"))
+        return
+    assert(false)
 
 @test fn converts_times_and_sizes()
     assert_eq(duration_of("65"), "65s")
