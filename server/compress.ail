@@ -14,7 +14,8 @@ MAX_FILE := 16777216
 
 ## Compresses `r` in place when the settings, the client and the reply
 ## allow it.
-@allow("expr.match.3") pub fn compress_reply(req msg.Request, c config.Setting, mut r msg.Reply)
+@allow("expr.match.3")
+pub fn compress_reply(req msg.Request, c config.Setting, packed files.Cache, mut r msg.Reply)
     if r.status != 200 or msg.bodiless(req.method, r.status)
         return
     if r.header("content-encoding") != none or r.header("content-range") != none
@@ -67,16 +68,36 @@ MAX_FILE := 16777216
         r.remove("accept-ranges")
         weaken(mut r)
         return
-    data := match r.body
-        msg.Body.Data(b) => b
-        msg.Body.File(fd, p, off, n) =>
-            if n > MAX_FILE
-                return
-            got := fs.fd_read(fd, p, off, n) else return
-            fs.fd_close(fd)
-            got
-        _ => return
-    out := encode(pick, data, level)
+    # A file is compressed once and kept (files/cache.ail) while its size
+    # and modification time stay the same.
+    mut key := ""
+    if lm := r.header("last-modified")
+        match r.body
+            msg.Body.File(_, p, off, n) => key = files.packed_key(p, off, n, lm, pick, level)
+            _ => key = ""
+    mut out := b""
+    mut kept := false
+    if key != ""
+        if got := packed.packed_get(key)
+            out = got
+            kept = true
+    if kept
+        match r.body
+            msg.Body.File(fd, _, _, _) => fs.fd_close(fd)
+            _ => kept = true
+    else
+        data := match r.body
+            msg.Body.Data(b) => b
+            msg.Body.File(fd, p, off, n) =>
+                if n > MAX_FILE
+                    return
+                got := fs.fd_read(fd, p, off, n) else return
+                fs.fd_close(fd)
+                got
+            _ => return
+        out = encode(pick, data, level)
+        if key != ""
+            packed.packed_keep(key, out)
     r.body = msg.Body.Data(out)
     r.length = out.len()
     r.set("content-encoding", pick)

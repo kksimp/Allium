@@ -52,11 +52,20 @@ MAX_REWRITES := 10
 ## that is an internal redirect (`try`, an index file) routes the request
 ## again with its new target.
 pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
+    # The first pass borrows the request and its route; only an internal
+    # redirect copies them to change them (each copy copies every setting).
+    r := answer_once(ctx, first, first_t, 0) else return msg.error_page(500)
+    if r.reroute == ""
+        return r
+    rerouted(ctx, first, first_t, r)
+
+## `answer` after a first reply that is an internal redirect.
+fn rerouted(ctx Ctx, first msg.Request, first_t Target, r0 msg.Reply) msg.Reply
     mut req := first
     mut t := first_t
+    mut r := r0
     mut rounds := 0
     while true
-        r := answer_once(ctx, req, t, rounds) else return msg.error_page(500)
         if r.reroute == ""
             return r
         rounds += 1
@@ -73,17 +82,26 @@ pub fn answer(ctx Ctx, first msg.Request, first_t Target) msg.Reply
                 return msg.error_page(500)
             req.internal = true
             t = Target(site: t.site, chosen: chosen)
-            continue
-        req = mw.redirected(req, r.reroute)
-        t = target_of(ctx, req)
+        else
+            req = mw.redirected(req, r.reroute)
+            t = target_of(ctx, req)
+        r = answer_once(ctx, req, t, rounds) else return msg.error_page(500)
     msg.error_page(500)
 
 ## One pass of `answer`: rewrites, then the chosen route's reply. None when
 ## rewrites loop.
 fn answer_once(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
+    if first_t.site >= 0
+        if next := mw.rewrite(first_t.chosen.settings, first)
+            if next.target != first.target
+                return rewritten(ctx, first, first_t, start)
+    answer_routed(ctx, first, first_t)
+
+## `answer_once` for a request its route rewrites: rewrites change the
+## path, then the route is chosen again for it.
+fn rewritten(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
     mut req := first
     mut t := first_t
-    # Rewrites change the path, then the route is chosen again for it.
     mut rounds := start
     while t.site >= 0
         next := mw.rewrite(t.chosen.settings, req) else break
@@ -94,6 +112,10 @@ fn answer_once(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
             return none
         req = next
         t = target_of(ctx, req)
+    answer_routed(ctx, req, t)
+
+## The reply of the route `t` chose for `req`, rewrites done.
+fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
     if t.site == route.REDIRECT
         return to_https(req)
     if t.site < 0
@@ -103,20 +125,19 @@ fn answer_once(ctx Ctx, first msg.Request, first_t Target, start int) msg.Reply?
         captures: t.chosen.captures,
         root: text_setting(t.chosen.settings, "root", "path", ""),
     )
-    s := t.chosen.settings
     mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
     if _ := r.tunnel
         return r
     if r.reroute != ""
         return r
     user := r.user
-    r = mw.error_pages(s, req, v, r)
+    r = mw.error_pages(t.chosen.settings, req, v, r)
     r.user = user
-    if c := config.find(s, "cors")
+    if c := config.find(t.chosen.settings, "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
-    replace_body(req, s, mut r)
-    finish(req, s, mut r)
+    replace_body(req, t.chosen.settings, mut r)
+    finish(req, t.chosen.settings, ctx.files, mut r)
     r
 
 ## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
@@ -128,48 +149,60 @@ fn to_https(req msg.Request) msg.Reply
 ## Access rules, CORS preflights, authentication, rate limits, host
 ## redirects, then the handler.
 fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site str) msg.Reply
-    s := ch.settings
-    if not allowed(s, first)
+    if not allowed(ch.settings, first)
         return msg.error_page(403)
-    if r := mw.country_refusal(s, first)
+    if r := mw.country_refusal(ch.settings, first)
         return r
-    if r := method_refusal(s, first)
+    if r := method_refusal(ch.settings, first)
         return r
-    if r := maintenance_reply(s)
+    if r := maintenance_reply(ch.settings)
         return r
-    if c := config.find(s, "crawlers")
+    if c := config.find(ch.settings, "crawlers")
         if r := ai.screen_crawlers(ctx.ai, c, first)
             return r
-    if c := config.find(s, "cors")
+    if c := config.find(ch.settings, "cors")
         if mw.is_preflight(first)
             if origin := mw.origin_allowed(c, first)
                 return mw.preflight(c, first, origin)
-    mut req := first
-    match mw.authenticate(ctx.auth, s, first)
+    user := match mw.authenticate(ctx.auth, ch.settings, first)
         mw.Outcome.Refuse(r) => return r
-        mw.Outcome.Pass(user) => req.user = user
+        mw.Outcome.Pass(u) => u
+    if user == first.user
+        # Nothing changed: no copies of the request.
+        mut r := after_auth(ctx, first, ch.settings, vars, site)
+        r.user = user
+        return r
+    mut req := first
+    req.user = user
     mut v := vars
     v.req = req
-    mut r := after_auth(ctx, req, s, v, site)
+    mut r := after_auth(ctx, req, ch.settings, v, site)
     r.user = req.user
     r
 
 ## Rate limits, host redirects and the handler, for a request let in.
 fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars, site str) msg.Reply
-    mut req := first
-    mut v := v0
     # A request routed again by an internal redirect was counted already.
-    verdict := if req.internal then mw.Verdict() else mw.check_all(ctx.lim, s, req)
+    verdict := if first.internal then mw.Verdict() else mw.check_all(ctx.lim, s, first)
     if not verdict.ok
         mut r := msg.error_page(verdict.status)
         r.set("retry-after", "{verdict.retry_s}")
         return r
     if verdict.delay_ms > 0
         time.sleep_ms(verdict.delay_ms)
+    if not s.any(|x| x.name == "plugin")
+        # No middleware can change the request: no copies of it.
+        return after_plugins(ctx, first, s, v0, site)
+    mut req := first
+    mut v := v0
     # Extension middleware (`plugin`), in file order.
     if r := run_plugins(s, mut req)
         return r
     v.req = req
+    after_plugins(ctx, req, s, v, site)
+
+## Host redirects and the handler, after the rate limits and plugins.
+fn after_plugins(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars, site str) msg.Reply
     # A redirect from a host (or path) is middleware: it applies first.
     for rd in config.find_all(s, "redirect")
         if rd.has("from")
@@ -341,7 +374,7 @@ fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Option
     o
 
 ## Headers, `expires`, HSTS and compression on the way out.
-fn finish(req msg.Request, s List[config.Setting], mut r msg.Reply)
+fn finish(req msg.Request, s List[config.Setting], packed files.Cache, mut r msg.Reply)
     if exp := config.find(s, "expires")
         ms := exp.duration("max_age", -1)
         if ms >= 0 and (r.status == 200 or r.status == 206 or r.status == 304)
@@ -361,7 +394,7 @@ fn finish(req msg.Request, s List[config.Setting], mut r msg.Reply)
         else
             r.set(name.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
     if c := config.find(s, "compress")
-        compress_reply(req, c, mut r)
+        compress_reply(req, c, packed, mut r)
 
 ## The text of `slot` of the setting `name`, or `fallback`.
 pub fn text_setting(s List[config.Setting], name str, slot str, fallback str) str

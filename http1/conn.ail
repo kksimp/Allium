@@ -316,11 +316,25 @@ pub fn write_reply(conn net.Conn, r msg.Reply, x Exchange) int ! Bad
                 return 0
             pump(conn, src, chunked)?
 
+## Files up to this size are read and sent with their head in one write,
+## not with `sendfile`: one system call instead of two for small files, and
+## a client that hangs up can't stop the server with SIGPIPE (Linux
+## `sendfile` raises it, kksimp/ail#2421).
+SMALL_FILE := 65536
+
 fn write_file(conn net.Conn, head bytes, skip bool, fd int, off int, n int) int ! Bad
     defer fs.fd_close(fd)
-    wr(conn, head)?
     if skip
+        wr(conn, head)?
         return 0
+    if n <= SMALL_FILE
+        body := fs.fd_read(fd, "", off, n) else err
+            return bad(0, "read failed: {err}")
+        if body.len() != n
+            return bad(0, "the file ended early")
+        wr(conn, head + body)?
+        return n
+    wr(conn, head)?
     send_range(conn, fd, off, n)?
     n
 

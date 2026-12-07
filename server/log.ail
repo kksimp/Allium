@@ -163,6 +163,17 @@ fn quiet_rename(from str, to str)
 
 ## Logs `e` as the `log` setting in force says (with the global one as the
 ## fallback).
+## Where a request's access log goes (`log`'s `to`): the route's setting,
+## else the global one, else "off". Read in place, with no copy of either.
+pub fn log_to(s List[config.Setting], global List[config.Setting]) str
+    for st in s
+        if st.name == "log"
+            return st.text("to", "off")
+    for st in global
+        if st.name == "log"
+            return st.text("to", "off")
+    "off"
+
 pub fn record(logs Logs, s List[config.Setting], global List[config.Setting], e Entry)
     mut found := config.find(s, "log")
     if found == none
