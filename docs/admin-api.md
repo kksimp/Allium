@@ -244,8 +244,8 @@ with the pod's service-account token and CA from
 `/var/run/secrets/kubernetes.io/serviceaccount`, checking the server's
 certificate for `kubernetes.default.svc`. The token is read again at every
 poll, so the projected tokens the kubelet rotates keep working. The service
-account needs `get` and `list` on `ingresses`, `gateways` and `httproutes`,
-and `get` on the `secrets` that TLS entries name.
+account needs `get` and `list` on `ingresses`, `gateways`, `httproutes` and
+`referencegrants`, and `get` on the `secrets` that TLS entries name.
 
 An address names the API server instead. `https://HOST[:PORT]` is read
 over HTTPS, with the service-account token and CA when they are mounted;
@@ -285,9 +285,10 @@ the refs' weights, so a 90/10 canary split works as written. Rules with
 filters, or matches on headers, query parameters or methods, are passed over
 with a message for now. A listener with a `hostname` and
 `tls.certificateRefs` serves its hosts with the secret it names, as an
-Ingress `tls` entry does; the secret must be in the Gateway's own namespace,
-since a cross-namespace reference needs a ReferenceGrant, which Allium does
-not read yet. A cluster without the Gateway API installed serves its Ingress
+Ingress `tls` entry does. A secret in another namespace is used only when a
+ReferenceGrant in that namespace lets Gateways from the Gateway's namespace
+refer to it (to every Secret there, or to that one by name); otherwise the
+listener's hosts keep automatic HTTPS and the refusal is logged. A cluster without the Gateway API installed serves its Ingress
 resources alone.
 
 ### Ports and certificates
@@ -299,6 +300,4 @@ get their automatic certificates within seconds, without a restart.
 
 ## Not built yet
 
-- Kubernetes ReferenceGrants, so a Gateway can name a secret in another
-  namespace.
 - Watching a key instead of reading it on a timer.
