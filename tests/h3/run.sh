@@ -47,6 +47,8 @@ check "path MTU" "$(client --stats /big.txt | awk '/^largest-datagram/ { print $
 # backend, a plain request beside it, and the close handshake.
 check "websocket" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ws.py "$port" "$work/cert.pem" /ws 3 2>&1 | tr '\n' ' ' || true)" \
     "extended connect 1 websocket 200 one: m0 one: m1 one: m2 page 200 hello over h3 close 8 1000 ended "
+# A 300 KB body arrives over many packets and is read as it comes.
+check "POST body" "$(client --post 300000 /hello)" "200 13 hello over h3"
 check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 404 "
 # The second round's field sections refer to entries the first round put in
 # Allium's QPACK dynamic table.

@@ -215,7 +215,7 @@ Each running container with an `allium.host` label is served:
 |---|---|
 | `allium.host` | Site addresses, comma-separated, as in the file: `app.example.com`, `http://app.internal:8080`. Required. |
 | `allium.port` | The container port to send to. Default: the lowest TCP port it exposes. |
-| `allium.path` | A route pattern such as `/api/*`. Default: the whole site. |
+| `allium.path` | A route path such as `/api/*` (a `*` only at the end, as in the file). Default: the whole site. |
 | `allium.network` | The network whose address is used. Default: the first. |
 | `allium.enable` | `false` leaves the container out. |
 

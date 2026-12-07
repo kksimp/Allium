@@ -151,12 +151,12 @@ fn screen_calls(req msg.Request, tools Tools, mut notes List[msg.Header]) msg.Re
 
 ## A JSON-RPC message the client sent: its id (as JSON text, "" for a
 ## notification), method and, for `tools/call`, the tool.
-struct Call
-    id str
-    method str
-    tool str
+pub struct Call
+    pub id str
+    pub method str
+    pub tool str
 
-fn calls_of(doc Json) List[Call]
+pub fn calls_of(doc Json) List[Call]
     if items := doc.as_arr()
         return [call_of(x) for x in items]
     [call_of(doc)]
@@ -252,7 +252,7 @@ fn strip_of(opts List[config.Setting]) str
 
 ## `doc` (one JSON-RPC message or a batch) with ruled-out tools removed
 ## from `result.tools`.
-fn filter_doc(doc Json, tools Tools) Json
+pub fn filter_doc(doc Json, tools Tools) Json
     if items := doc.as_arr()
         return Json.Arr([filter_doc(x, tools) for x in items])
     res := doc.get("result") else return doc
@@ -310,7 +310,7 @@ fn next_events(
         out.push_bytes(rewrite_event(ev, tools, prefix, sessions, up).encode().to_bytes())
     bytes.from_list(out)
 
-fn rewrite_event(ev sse.Event, tools Tools, prefix str, sessions Sessions, up str) sse.Event
+pub fn rewrite_event(ev sse.Event, tools Tools, prefix str, sessions Sessions, up str) sse.Event
     if ev.name == "endpoint"
         q := ev.data.split("?")
         if q.len() > 1

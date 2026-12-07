@@ -19,7 +19,9 @@ allium import: 1 directive was not converted; the output marks each with a comme
 ```
 
 The exit code says how it went: 0 when everything converted, 4 when some
-directives need your attention, 1 when the nginx file can't be read or parsed.
+directives need your attention, 1 when the nginx file can't be read or parsed
+(nginx would refuse it too: a directive with no value, such as
+`proxy_next_upstream_tries ;`, is reported with its line).
 `--all` also lists the directives that were left out because Allium needs no
 setting for them, such as `sendfile on`.
 

@@ -124,3 +124,25 @@ fn norm_status(p str) int
     _ := normalize(p) else err
         return err.status
     200
+
+@test fn decoded_fields_keep_to_the_head_limits()
+    lim := Limits(max_head: 100, max_line: 100, max_headers: 3)
+    few := [msg.Header(name: "a", value: "1"), msg.Header(name: "b", value: "2")]
+    assert_eq(fields_over(few, lim), none)
+    many := [msg.Header(name: "x", value: "y") for _ in 0..4]
+    assert_eq((fields_over(many, lim) else Bad(status: 0, message: "")).status, 431)
+    big := [msg.Header(name: "x", value: "v".repeat(200))]
+    assert_eq((fields_over(big, lim) else Bad(status: 0, message: "")).status, 431)
+
+@test fn head_ends_found_from_any_line_start()
+    text := "GET / HTTP/1.1\r\nHost: a\r\n\r\nrest".to_bytes()
+    mut from := 0
+    for n in 0..text.len() + 1
+        got := head_end_from(text[0..n], from)
+        if end := got.0
+            assert_eq(end, 27)
+            assert_eq(n >= 27, true)
+            return
+        assert(got.1 >= from and got.1 <= n)
+        from = got.1
+    unreachable("no head end found")

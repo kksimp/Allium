@@ -816,6 +816,8 @@ global
 | request head | 32 KiB, 100 header fields | `431` |
 | request line | 8 KiB | `414` |
 | `max_body` | 1 MiB | `413` |
+| HTTP/2 and HTTP/3 fields | the request-head limits, counted as the fields would take in HTTP/1.1; a compressed field section that decodes to over 64 KiB ends the connection | `431` |
+| HTTP/2 and HTTP/3 bodies | 16 MiB, whatever `max_body` allows | `413` |
 | `header_timeout` | 60 s | the connection closes |
 | `idle_timeout` | 75 s between requests on a keep-alive connection | the connection closes |
 | `grace` | 10 s for requests in flight at a stop | Allium exits anyway |
