@@ -4,6 +4,7 @@
 #   bench/run.sh                         every row it knows, every tool, 5 runs of 30 s each
 #   bench/run.sh --rows 1,3 --tools nginx,haproxy
 #   bench/run.sh --quick                 1 run of 5 s per tool: checks the harness, not a measurement
+#   bench/run.sh --gate                  the gate: 15 runs of 30 s after a 10 s warm-up (docs/benchmarks.md)
 #   bench/run.sh --list                  the rows and their tools
 #
 # Each compared tool runs in Docker (images pinned in bench/versions.env) with host networking, pinned to the
@@ -35,8 +36,9 @@ while [ $# -gt 0 ]; do
         --label) label="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --quick) runs=1; duration=5; warmup=1; shift ;;
+        --gate) runs=15; duration=30; warmup=10; shift ;;
         --list) list=1; shift ;;
-        -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option $1 (bench/run.sh --help)" ;;
     esac
 done
