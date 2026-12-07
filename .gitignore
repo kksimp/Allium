@@ -7,3 +7,4 @@
 # An older layout kept the AIL toolchain here; it now lives in ~/.cache/allium.
 /.ail/
 .ail-test-*.ail
+__pycache__/
