@@ -1,0 +1,10 @@
+# `suggest -c FILE` with no goal reviews the configuration.
+args: suggest -c tests/cli/data/explain.conf
+exit: 0
+---
+tests/cli/data/explain.conf:5:1: consider: upstream app has 2 backends and no health check, so a backend that is down still gets requests until they fail
+    add: health /healthz every 10s
+tests/cli/data/explain.conf:13:1: consider: browsers are not told to keep to HTTPS (no hsts); after the first visit, hsts stops a downgrade to plain HTTP
+    add: hsts 365d
+tests/cli/data/explain.conf:13:1: consider: no email is set for the ACME account, so nobody is told when a certificate can't be renewed; add it to the global block
+    add: email admin@example.com

@@ -1,5 +1,5 @@
-## The Redis client of `provider redis` (server/provider.ail): one `GET`
-## over RESP (the Redis protocol), with `AUTH` and `SELECT` first when the
+## The Redis client of `provider redis` (server/provider.ail) and `storage
+## redis` (server/kvstore.ail): one command per connection over RESP (the Redis protocol), with `AUTH` and `SELECT` first when the
 ## address asks for them. The address is `HOST:PORT` or
 ## `redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]`.
 
@@ -56,14 +56,19 @@ fn resp_command(words List[str]) str
 ## The value of `key` on the Redis server at `address`; "" when it is not
 ## set.
 fn redis_value(address str, key str) str ! Fail
+    redis_cmd(address, ["GET", key])
+
+## The reply to one command on the Redis server at `address`, after `AUTH`
+## and `SELECT` when the address asks for them; a nil reply as "".
+fn redis_cmd(address str, words List[str]) str ! Fail
     a := redis_addr(address)?
     c := net.connect_within(a.host, a.port, REDIS_MS) else err
         return Fail(msg: "can't reach redis at {a.host}:{a.port}: {err}")
     c.set_timeout(REDIS_MS)
     mut reader := RespReader(conn: c)
     if a.password != ""
-        words := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
-        c.write(resp_command(words)) else err
+        auth := if a.user == "" then ["AUTH", a.password] else ["AUTH", a.user, a.password]
+        c.write(resp_command(auth)) else err
             c.close()
             return Fail(msg: "redis: {err}")
         _ := reader.reply() else err
@@ -76,12 +81,12 @@ fn redis_value(address str, key str) str ! Fail
         _ := reader.reply() else err
             c.close()
             return Fail(msg: "redis SELECT {a.db}: {err}")
-    c.write(resp_command(["GET", key])) else err
+    c.write(resp_command(words)) else err
         c.close()
         return Fail(msg: "redis: {err}")
     got := reader.reply() else err
         c.close()
-        return Fail(msg: "redis GET {key}: {err}")
+        return Fail(msg: "redis {words[0]} {if words.len() > 1 then words[1] else ""}: {err}")
     c.close()
     got
 

@@ -1,0 +1,176 @@
+## Certificate storage in a key-value store (spec 3.9): `storage redis
+## ADDRESS`, `storage consul URL` or `storage etcd URL` keeps certificates,
+## ACME accounts, renewal state and locks there instead of in a directory,
+## so the nodes of a cluster share them. Keys are the store's paths
+## (acme/store.ail) under the prefix, `allium` unless `prefix` says.
+##
+##     global
+##         storage redis redis://:secret@10.0.0.5:6379/1
+##         storage consul http://127.0.0.1:8500 prefix edge/allium
+##         storage etcd http://127.0.0.1:2379
+use acme
+use config
+
+## The certificate store of `c`: its key-value store, or its directory.
+pub fn cert_store(c config.Config) acme.Store
+    st := c.setting("storage") else return acme.open(storage_root(c))
+    kind := st.text("kind", "")
+    if kind == ""
+        return acme.open(storage_root(c))
+    acme.open_kv(st.text("prefix", "allium"), kv_of(kind, st.text("endpoint", "")))
+
+## The operations of the `kind` store at `ep`.
+fn kv_of(kind str, ep str) acme.Kv
+    if kind == "consul"
+        return acme.Kv(
+            get: |k| consul_get(ep, k),
+            put: |k,
+            v | consul_set(ep, k, v),
+            del: |k| consul_del(ep, k),
+            create: |k,
+            v | consul_put(ep, k, v, "?cas=0"),
+        )
+    if kind == "etcd"
+        return acme.Kv(
+            get: |k| etcd_get(ep, k),
+            put: |k,
+            v | etcd_put(ep, k, v),
+            del: |k| etcd_del(ep, k),
+            create: |k,
+            v | etcd_create(ep, k, v),
+        )
+    acme.Kv(
+        get: |k| redis_get(ep, k),
+        put: |k,
+        v | redis_set(ep, k, v),
+        del: |k| redis_del(ep, k),
+        create: |k,
+        v | redis_create(ep, k, v),
+    )
+
+# ---- Redis ----
+
+## Values are never empty (certificates, keys, JSON), so a nil reply is
+## an unset key.
+fn redis_get(ep str, k str) str? ! Fail
+    got := redis_cmd(ep, ["GET", k])?
+    if got == ""
+        return none
+    got
+
+fn redis_set(ep str, k str, v str) ! Fail
+    _ := redis_cmd(ep, ["SET", k, v])?
+
+fn redis_del(ep str, k str) ! Fail
+    _ := redis_cmd(ep, ["DEL", k])?
+
+fn redis_create(ep str, k str, v str) bool ! Fail
+    got := redis_cmd(ep, ["SET", k, v, "NX"])?
+    got == "OK"
+
+# ---- Consul ----
+
+fn consul_options() net.Options
+    mut o := net.options()
+    o.timeout_ms = 10000
+    o
+
+fn consul_get(ep str, k str) str? ! Fail
+    got := web_request("GET", "{no_slash(ep)}/v1/kv/{k}?raw", consul_options()) else err
+        return Fail(msg: "can't reach consul at {ep}: {err}")
+    if got.status == 404
+        return none
+    if got.status != 200
+        return Fail(msg: "consul at {ep} answered {got.status} for {k}")
+    got.body
+
+## `PUT /v1/kv/KEY`; with `?cas=0` it sets the key only when it is not set.
+## Whether it was set.
+fn consul_put(ep str, k str, v str, query str) bool ! Fail
+    mut o := consul_options()
+    o.body = v
+    got := web_request("PUT", "{no_slash(ep)}/v1/kv/{k}{query}", o) else err
+        return Fail(msg: "can't reach consul at {ep}: {err}")
+    if got.status != 200
+        return Fail(msg: "consul at {ep} answered {got.status} for {k}")
+    got.body.trim() == "true"
+
+fn consul_set(ep str, k str, v str) ! Fail
+    _ := consul_put(ep, k, v, "")?
+
+fn consul_del(ep str, k str) ! Fail
+    got := web_request("DELETE", "{no_slash(ep)}/v1/kv/{k}", consul_options()) else err
+        return Fail(msg: "can't reach consul at {ep}: {err}")
+    if got.status != 200
+        return Fail(msg: "consul at {ep} answered {got.status} for {k}")
+
+# ---- etcd (v3 JSON gateway; keys and values in base64) ----
+
+fn b64(s str) Json
+    Json.Str(s.to_bytes().base64())
+
+## POSTs `body` to the gateway's `path`; the answer as JSON.
+fn etcd_call(ep str, path str, body Json) Json ! Fail
+    mut o := net.options()
+    o.timeout_ms = 10000
+    o.headers["content-type"] = "application/json"
+    o.body = body.to_text()
+    got := web_request("POST", "{no_slash(ep)}{path}", o) else err
+        return Fail(msg: "can't reach etcd at {ep}: {err}")
+    if got.status != 200
+        return Fail(msg: "etcd at {ep} answered {got.status} to {path}")
+    parse_json(got.body) else return Fail(msg: "etcd at {ep} did not answer JSON")
+
+fn etcd_get(ep str, k str) str? ! Fail
+    mut q := Json.Obj([])
+    q.set("key", b64(k))
+    doc := etcd_call(ep, "/v3/kv/range", q)?
+    kvs := doc.arr("kvs") else return none
+    if kvs.len() == 0
+        return none
+    value := kvs[0].str("value") else return none
+    raw := bytes.from_base64(value) else return Fail(msg: "etcd at {ep}: {k} is not base64")
+    raw.to_str() else return Fail(msg: "etcd at {ep}: {k} is not UTF-8")
+
+fn etcd_put(ep str, k str, v str) ! Fail
+    mut q := Json.Obj([])
+    q.set("key", b64(k))
+    q.set("value", b64(v))
+    _ := etcd_call(ep, "/v3/kv/put", q)?
+
+fn etcd_del(ep str, k str) ! Fail
+    mut q := Json.Obj([])
+    q.set("key", b64(k))
+    _ := etcd_call(ep, "/v3/kv/deleterange", q)?
+
+## A transaction that puts the key only if it was never created.
+fn etcd_create(ep str, k str, v str) bool ! Fail
+    doc := etcd_call(ep, "/v3/kv/txn", etcd_create_txn(k, v))?
+    doc.bool("succeeded") else false
+
+fn etcd_create_txn(k str, v str) Json
+    mut cmp := Json.Obj([])
+    cmp.set("key", b64(k))
+    cmp.set("result", Json.Str("EQUAL"))
+    cmp.set("target", Json.Str("CREATE"))
+    cmp.set("create_revision", Json.Str("0"))
+    mut put := Json.Obj([])
+    put.set("key", b64(k))
+    put.set("value", b64(v))
+    mut op := Json.Obj([])
+    op.set("request_put", put)
+    mut q := Json.Obj([])
+    q.set("compare", Json.Arr([cmp]))
+    q.set("success", Json.Arr([op]))
+    q
+
+@test fn picks_the_store() !
+    c := config.parse("global\n    storage consul http://127.0.0.1:8500 prefix edge/allium\n", "t")?
+    st := cert_store(c)
+    assert_eq(st.root, "edge/allium")
+    plain := config.parse("global\n    storage /var/lib/allium\n", "t")?
+    assert_eq(cert_store(plain).root, "/var/lib/allium")
+    assert_eq(storage_root(plain), "/var/lib/allium")
+    txn := etcd_create_txn("a", "b").to_text()
+    assert(txn.contains("\"target\":\"CREATE\""))
+    assert(txn.contains("\"request_put\""))

@@ -102,7 +102,7 @@ fn obtain(l net.Listener, idx int, c config.Config, sh Shared, name str) ! Fail
         a := auto_cert_for(c, [name], cert)
         w := Certs(c: c, plan: plan, auto: auto_certs(c, plan), ls: [l], idx: [idx])
         _ := acme.ensure(
-            acme.open(root),
+            a.store,
             issuer_of(a),
             [name],
             solver_for(a, w, sh),

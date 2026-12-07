@@ -416,7 +416,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `bind` | `bind HOST` | the global block | The local address every port listens on; all IPv4 addresses (0.0.0.0) by default. |
 | `email` | `email VALUE` | the global block, a tls block | The contact address for ACME certificate accounts. |
 | `acme_ca` | `acme_ca URL` | the global block, a tls block | The ACME directory URL; Let's Encrypt by default. |
-| `storage` | `storage PATH` | the global block | The directory for certificates, ACME state and config history. |
+| `storage` | `storage redis\|consul\|etcd ENDPOINT [prefix VALUE]`<br>`storage PATH` | the global block | The directory for certificates, ACME state and config history; or a Redis, Consul or etcd store that a cluster shares certificates through. |
 | `workers` | `workers NUMBER\|auto` | the global block | How many worker threads; auto uses every core. |
 | `user` | `user NAME [GROUP]` | the global block | The user (and group) to run as after binding ports (Unix). |
 | `error_log` | `error_log off\|PATH [level debug\|info\|warn\|error]` | the global block | Where errors are logged, and the lowest level written. |
@@ -474,6 +474,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `crawlers` | `crawlers allow\|block\|pay` | a site, a route, a chain block | What AI crawlers get: allowed, blocked, or HTTP 402. |
 | `plugin` | `plugin NAME`<br>`plugin NAME ARGS...` | a site, a route, a chain block | Run middleware NAME from an extension compiled in with allium build --with, with these arguments. |
 | `use` | `use CHAINS...` | a site, a route, a chain block | Apply these middleware chains. |
+| `proxy_protocol` | `proxy_protocol on\|off`<br>`proxy_protocol v1\|v2` | a site, a stream block, a proxy block, an upstream block | Read (site or stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header. |
 | `methods` | `methods NAMES...` | a site, a route, a chain block, a cache block, a cors block | The methods allowed (others get 405), cached (cache) or allowed across origins (cors). |
 
 ### Proxy blocks
@@ -521,7 +522,6 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `sni` | `sni HOSTS... -> TARGET...` | a stream block | Pass TLS connections whose server name is one of these hosts through to these backends, undecrypted. |
 | `protocol` | `protocol tcp\|udp` | a stream block | Whether the stream relays TCP connections (the default) or UDP datagrams. |
-| `proxy_protocol` | `proxy_protocol on\|off`<br>`proxy_protocol v1\|v2` | a stream block, a proxy block, an upstream block | Read (stream, either version) or send (proxy) the PROXY protocol header: on or v1 sends the text line, v2 the binary header. |
 
 ### tls blocks
 

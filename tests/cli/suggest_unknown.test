@@ -1,0 +1,5 @@
+# A goal no recipe fits exits 6.
+args: suggest flying saucers
+exit: 6
+---
+allium suggest: no suggestion for "flying saucers"; `allium suggest` with no goal lists the goals it knows

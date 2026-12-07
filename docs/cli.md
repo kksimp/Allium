@@ -12,7 +12,10 @@ allium COMMAND [OPTIONS] [FILE]
 | `allium import NGINX_CONF` | Converts an nginx configuration to `allium.conf` on standard output (`-o FILE` to write a file), and lists what it could not convert. See [nginx-import.md](nginx-import.md). |
 | `allium reload [FILE]` | Asks the server running `FILE` to load it again, through its admin API (`POST /reload`). The new configuration is checked first; on a problem the server keeps the old one and the command prints why (exit 1). |
 | `allium stop [FILE]` | Asks the server running `FILE` to finish the requests in flight (up to `grace`) and stop, through its admin API (`POST /stop`). |
+| `allium explain [FILE]` | Says in plain language what the configuration does, block by block. With `--url URL`, says which site and route a request takes, every setting in force for it, and what answers it. See [assistant.md](assistant.md). |
+| `allium suggest GOAL...` | Proposes the settings that reach a goal described in words, such as `allium suggest rate limit the api`. With a configuration and no goal, reviews it for likely mistakes and improvements. Offline and rule-based. See [assistant.md](assistant.md). |
 | `allium hash-password` | Reads a password on standard input and prints the hash for a line `USER:HASH` of an `auth basic` file. `--rounds N` sets the PBKDF2 rounds (20,000 by default). |
+| `allium trust [FILE]` | Adds the local CA's root (the one behind `tls internal` and `localhost` certificates) to this machine's trust store, so browsers and tools accept those certificates; `--remove` takes it out. Needs administrator rights. See [automatic-https.md](automatic-https.md#the-local-ca-tls-internal). |
 | `allium version` | Prints the Allium version and the AIL commit it was built with. |
 | `allium build --with DIR [-o FILE]` | Builds an Allium binary with extensions compiled in: each `--with` names an extension directory or git URL. See [extensions.md](extensions.md). |
 | `allium service systemd\|launchd [FILE]` | Prints a systemd unit or a launchd property list that runs this binary with `FILE` (`/etc/allium/allium.conf` by default). See [Running as a service](#running-as-a-service). |
@@ -32,7 +35,14 @@ Options:
 - `fmt --check`: report the files that are not formatted (exit 5) instead of rewriting them.
 - `import -o FILE`: write the result to `FILE`; `import --all`: also list the
   directives left out because Allium needs no setting for them.
+- `explain --url URL`: explain one request instead of the whole file;
+  `--method METHOD` (GET by default), `--header NAME:VALUE` (repeat it for
+  more) and `--from IP` give what `when` routes and `allow` lines test.
+- `suggest -c FILE`: the configuration to tailor suggestions to, or to
+  review when no goal is given (`allium.conf` by default, when it exists).
 - `service --bin PATH`: the binary the service runs, instead of this one.
+- `trust --remove`: take the local CA's root out of the trust store again;
+  `trust -n`, `trust --dry-run`: print the commands instead of running them.
 - `build -w DIR`, `build --with DIR`: an extension to compile in (repeat it for more);
   `build -o FILE`: the binary to write (`allium` by default); `build --src DIR`:
   the Allium source to build (found from this binary by default); `build --ail PATH`:
@@ -94,3 +104,4 @@ Scripts and agents can rely on these:
 | 3 | The command is valid but not built yet; the message names the milestone. (`run` refuses a configuration that uses a setting not built yet with code 1, naming each line.) |
 | 4 | `import` finished, but some directives could not be converted; each is listed, and marked in the output. |
 | 5 | `fmt --check` found a file that is not formatted. |
+| 6 | `suggest` has no suggestion for the goal given. |

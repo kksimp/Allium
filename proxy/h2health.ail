@@ -12,7 +12,7 @@ GRPC_HEALTH := "/grpc.health.v1.Health/Check"
 fn probe_h2(c Check, conn net.Conn) bool
     conn.set_timeout(c.timeout_ms)
     t := c.target
-    authority := if t.port > 0 then "{t.host}:{t.port}" else t.host
+    authority := backend_host(t)
     mut up := h2_open(conn) else return false
     grpc := c.path == "grpc"
     mut fields := [

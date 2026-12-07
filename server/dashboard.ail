@@ -130,7 +130,7 @@ DASHBOARD := r"""
       if (!h) return '';
       const to = h.values && h.values.to;
       const dests = to && to.kind === 'Many' ? to.items : to ? [to] : [];
-      const t = dests.map(d => d.t ? (d.t.upstream || d.t.host + ':' + d.t.port) : (d.s || '')).filter(Boolean);
+      const t = dests.map(d => d.t ? (d.t.upstream || (d.t.socket ? d.t.scheme + '://unix:' + d.t.socket : d.t.host + ':' + d.t.port)) : (d.s || '')).filter(Boolean);
       return h.name + (t.length ? ' → ' + t.join(', ') : '');
     }
 

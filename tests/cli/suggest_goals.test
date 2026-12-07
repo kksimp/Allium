@@ -1,0 +1,59 @@
+# `suggest` with no goal and no configuration lists the goals it knows.
+args: suggest
+exit: 0
+---
+Goals allium suggest knows (ask in your own words, or give a name):
+
+  https                 Serve a site over HTTPS with automatic certificates
+  own-certificate       Use a certificate you already have
+  reverse-proxy         Put Allium in front of an application
+  load-balance          Balance requests over several backends
+  health-checks         Skip backends that are down
+  static-files          Serve a directory of static files
+  single-page-app       Serve a single-page application
+  api-route             Send one path to an application and serve the rest
+  rate-limit            Rate-limit clients
+  login-limit           Slow down password guessing on a login page
+  basic-auth            Protect a site with a user name and password
+  api-keys              Require an API key
+  jwt                   Require a signed JSON Web Token
+  single-sign-on        Require a login through single sign-on
+  ip-allow              Allow only some networks
+  block-ip              Block an address or network
+  countries             Allow or block countries
+  cors                  Let browser pages on another origin call this site
+  compression           Compress responses
+  cache                 Cache backend responses
+  browser-cache         Let browsers cache images, scripts and styles
+  websocket             Proxy WebSocket connections
+  www-redirect          Send www visitors to the bare domain
+  redirect              Redirect an old path
+  security-headers      Add security headers
+  upload-size           Accept larger uploads
+  timeouts              Give a slow backend more time
+  php                   Run PHP through PHP-FPM
+  maintenance           Take a site down for maintenance
+  error-pages           Serve your own error pages
+  access-log            Write access logs as JSON
+  metrics               Expose Prometheus metrics
+  tracing               Send OpenTelemetry traces
+  admin-api             Turn on the admin API
+  llm-quota             Limit LLM tokens per API key
+  semantic-cache        Cache identical LLM requests
+  mcp-gateway           Put an MCP server behind Allium
+  ai-crawlers           Block AI crawlers
+  llms-txt              Serve an llms.txt file
+  tcp-stream            Relay TCP connections
+  wildcard-certificate  Serve every subdomain with a wildcard certificate
+  sticky-sessions       Keep each client on one backend
+  mirror                Copy live traffic to a test backend
+  strip-prefix          Serve an application under a sub-path
+  internal-https        HTTPS for internal names
+  drop-privileges       Run without root after binding ports
+  watch                 Reload when the file changes
+  http3                 Answer HTTP/3
+  connection-limit      Cap open connections
+  grpc                  Proxy gRPC
+  docker                Configure sites from Docker labels
+  real-ip               Log the real client address behind a load balancer
+  server-sent-events    Stream responses without buffering
