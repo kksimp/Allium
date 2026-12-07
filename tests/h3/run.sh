@@ -4,7 +4,8 @@
 # a static file of 2 MB, several requests at once on one connection,
 # requests whose headers use the QPACK dynamic table, a WebSocket over
 # HTTP/3 (tests/h3/ws.py), key updates started by the client, a client
-# that moves to a new address, and Retry.
+# that moves to a new address, Retry, and a request that is still running
+# when the server stops.
 # Needs python3 with venv and network access to PyPI. Run from the
 # repository root: tests/h3/run.sh
 set -euo pipefail
@@ -24,8 +25,8 @@ head -c 2000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
 port=$(( 20000 + RANDOM % 20000 ))
 back=$((port + 1))
 retry_port=$((port + 2))
-printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
-    "$port" "$work" "$work" "$back" "$work" > "$work/allium.conf"
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n    /slow\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
+    "$port" "$work" "$work" "$back" "$back" "$work" > "$work/allium.conf"
 # The second port checks every new client's address with a Retry first.
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_retry on\n    respond 200 "after a retry"\n' \
     "$retry_port" "$work" "$work" >> "$work/allium.conf"
@@ -57,5 +58,16 @@ check "key updates" "$(client --rounds 3 --key-update /big.txt | cut -d' ' -f1,2
 check "connection migration" "$(client --rounds 3 --migrate /hello /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 13 200 2000000 200 13 200 2000000 moved 200 13 200 2000000 moved "
 # Retry: the handshake starts again with the token, and the request works.
 check "Retry" "$(client_on "$retry_port" --stats / | grep -v qpack | tr '\n' ' ')" "200 13 after a retry retries 1 "
+# Stopping: a request still running is answered, the connection closes,
+# and the server exits well within its grace period.
+client /slow > "$work/slow.out" & cpid=$!
+sleep 0.7
+kill -TERM "$pid"
+wait "$cpid" || true
+check "answered while stopping" "$(cut -d' ' -f1,3 "$work/slow.out")" "200 slow"
+for _ in $(seq 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+check "stopped" "$(kill -0 "$pid" 2>/dev/null && echo running || echo stopped)" "stopped"
+kill "$pid" 2>/dev/null || true
+pid=""
 if [ "$fail" = 1 ]; then echo "--- allium stderr"; cat "$work/allium.err"; exit 1; fi
 echo "h3: all passed"

@@ -617,12 +617,22 @@ example.com
     http3_retry on
 ```
 
-Not built yet: 0-RTT and stateless resets. WebSockets over HTTP/3 (RFC
-9220) are proxied as [proxy.md](proxy.md#over-http2-and-http3) describes.
-The packet protection is checked against RFC 9001's test vectors, Retry
-against its Retry example, and QPACK against RFC 9204's examples;
-`tests/h3/run.sh` tests the server against aioquic, a full HTTP/3 client,
-including key updates, a client that moves twice, and Retry.
+When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
+already sent are answered, then the connection closes, and the server
+waits for this within its `grace` period, as it does for HTTP/1.1 and
+HTTP/2. A client that sends packets for a connection Allium no longer has
+(after an idle timeout, for instance) gets a stateless reset at once
+instead of waiting for its own timeout (RFC 9000 10.3; at most 100 a
+second). The idle timeout is 30 seconds, or the client's own when it
+asks for less.
+
+Not built yet: 0-RTT. WebSockets over HTTP/3 (RFC 9220) are proxied as
+[proxy.md](proxy.md#over-http2-and-http3) describes. The packet
+protection is checked against RFC 9001's test vectors, Retry against its
+Retry example, and QPACK against RFC 9204's examples; `tests/h3/run.sh`
+tests the server against aioquic, a full HTTP/3 client, including key
+updates, a client that moves twice, Retry, and a request still running
+when the server stops.
 
 ## Compression
 

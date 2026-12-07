@@ -18,7 +18,11 @@
 ## new id of the client's when it has one. Probes from another address
 ## are answered there without moving.
 ##
-## Not built yet: 0-RTT, stateless resets, and a server preferred address.
+## Every id Allium gives out has a stateless reset token made from it
+## (retry.ail), so the server loop can tell a client whose connection it
+## no longer has.
+##
+## Not built yet: 0-RTT, and a server preferred address.
 use std.crypto
 
 ## The number spaces (RFC 9000 12.3), and their TLS levels.
@@ -159,6 +163,8 @@ pub struct Conn
     ## taken yet, the client's spare ones, and the sequence number of the
     ## client's id in use (`dcid`).
     our_cids List[(int, bytes)] = []
+    ## The key of the stateless reset tokens of Allium's ids.
+    tokens TokenKey
     next_cid_seq int = 1
     new_cids List[bytes] = []
     gone_cids List[bytes] = []
@@ -183,6 +189,7 @@ pub fn accept(
     peer str,
     protocols List[str],
     retried Retried?,
+    tokens TokenKey,
     now int,
 ) Conn ! QuicError
     scid := crypto.random_bytes(CID_LEN)
@@ -198,6 +205,7 @@ pub fn accept(
         max_streams_bidi: BIDI_STREAMS,
         max_streams_uni: 16,
         active_cid_limit: CID_LIMIT,
+        stateless_reset_token: reset_token(tokens, scid),
     )
     if r := retried
         p.original_dcid = r.odcid
@@ -219,6 +227,7 @@ pub fn accept(
         last_active: now,
         validated: retried != none,
         our_cids: [(0, scid)],
+        tokens: tokens,
     )
 
 ## Handles one datagram from the client at `now` (microseconds).
@@ -448,7 +457,7 @@ fn Conn.issue_cid(mut self)
         seq: seq,
         retire_prior_to: 0,
         cid: cid,
-        reset_token: crypto.random_bytes(16),
+        reset_token: reset_token(self.tokens, cid),
     ))
 
 ## Allium's connection ids issued and retired since the last call, for the
@@ -676,6 +685,15 @@ pub fn Conn.unsent(self, id int) int
     st := self.streams.get(id) else return 0
     st.out.len()
 
+## Whether everything written was sent and acknowledged: no stream data
+## or end waiting, and nothing in flight.
+pub fn Conn.quiet(self) bool
+    for id in self.streams.keys()
+        st := self.streams.get(id) else continue
+        if st.out.len() > 0 or (st.fin and not st.fin_sent)
+            return false
+    self.spaces[APP].rec.in_flight == 0
+
 ## Forgets a stream both sides are done with.
 pub fn Conn.forget(mut self, id int)
     if st := self.streams.get(id)
@@ -694,10 +712,18 @@ fn Conn.requeue(mut self, sp int, lost List[Sent])
         for f in p.frames
             self.spaces[sp].queue.push(f)
 
+## The idle timeout in microseconds: the shorter of Allium's and the
+## client's, when the client announced one (RFC 9000 10.1).
+fn Conn.idle_us(self) int
+    theirs := self.peer_params.max_idle_timeout_ms
+    if theirs > 0 and theirs < IDLE_MS
+        return theirs * 1000
+    IDLE_MS * 1000
+
 ## When something must happen next (a loss or probe timer, or the idle
 ## timeout), in microseconds; -1 for nothing.
 pub fn Conn.timeout(self) int
-    mut t := self.last_active + IDLE_MS * 1000
+    mut t := self.last_active + self.idle_us()
     for sp in 0..3
         s := self.spaces[sp]
         if s.discarded or s.tx == none
@@ -712,7 +738,7 @@ pub fn Conn.timeout(self) int
 
 ## Runs the timers that are due at `now`.
 pub fn Conn.on_timer(mut self, now int)
-    if now >= self.last_active + IDLE_MS * 1000
+    if now >= self.last_active + self.idle_us()
         self.error = "idle"
         self.closed = true
         return
