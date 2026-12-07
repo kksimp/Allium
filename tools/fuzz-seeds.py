@@ -111,6 +111,10 @@ seed("fuzz_hpack", bytes.fromhex("828684418cf1e3c2e5f23a6ba0ab90f4ff"), bytes.fr
 seed("fuzz_h3", bytes.fromhex("0000d1d75f1c0f7777772e6578616d706c652e636f6d"))
 seed("fuzz_h3", bytes.fromhex("01040000d1"))
 seed("fuzz_h3_request", bytes.fromhex("0000d1d75f1c0f7777772e6578616d706c652e636f6d"), [":path"], ["/"])
+h3hdr = bytes.fromhex("0000d1d75f1c0f7777772e6578616d706c652e636f6d")
+h3s = b"\x01" + bytes([len(h3hdr)]) + h3hdr + b"\x00\x05hello" + b"\x00\x03abc" + b"\x21\x00"
+seed("fuzz_h3_stream", h3s, [3, 1, 7, 20], 100)
+seed("fuzz_http1_head_end", reqs[1], [5, 9, 2, 15, 15, 15, 15, 15])
 seed("fuzz_h2c_upgrade", "AAMAAABkAARAAAAAAAIAAAAA", ["host", "user-agent"], ["example.com", "curl"])
 
 # QUIC: the client Initial of RFC 9001 A.2 and its transport parameters.

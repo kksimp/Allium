@@ -8,6 +8,7 @@
 ## CONNECT over HTTP/3, a QPACK dynamic table, and connection migration.
 use config
 use h3
+use http1
 use msg
 use mw
 use quic
@@ -27,9 +28,7 @@ struct H3Out
 
 ## A request stream being read.
 struct H3Req
-    buf bytes = b""
-    fields List[http2.Field]? = none
-    body bytes = b""
+    st h3.ReqStream
     sent bool = false
 
 ## One HTTP/3 connection.
@@ -177,31 +176,25 @@ fn h3_event(
     if ev.reset
         hc.reqs.remove(ev.id)
         return
-    mut r := hc.reqs.get(ev.id) else H3Req()
+    mut r := hc.reqs.get(ev.id) else H3Req(st: h3.req_stream(h3.BODY_MAX))
     if r.sent
         return
-    r.buf = r.buf.concat(ev.data)
-    while true
-        next := h3.next_frame(r.buf) else err
-            hc.q.close(err.code, err.reason)
-            return
-        f, n := next else break
-        r.buf = r.buf[n..r.buf.len()]
-        match f
-            h3.H3Frame.Headers(section) =>
-                if r.fields == none
-                    fields := h3.decode(section) else err
-                        hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
-                        return
-                    r.fields = fields
-            h3.H3Frame.Data(p) => r.body = r.body.concat(p)
-            _ => continue
+    r.st.feed(ev.data) else err
+        hc.q.close(err.code, err.reason)
+        return
+    if r.st.too_big
+        # Answered now, without the body; what more comes is dropped.
+        r.sent = true
+        hc.reqs[ev.id] = r
+        g.add(spawn h3_reply_task(out, key, ev.id, msg.error_page(413)))
+        return
     if ev.fin
-        fields := r.fields else
+        fields := r.st.fields else
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
-        g.add(spawn h3_answer(fields, r.body, key, ev.id, hc.q.peer, index, sh, out))
+        g.add(spawn h3_answer(fields, r.st.body(), key, ev.id, hc.q.peer, index, sh, out))
+        r.st = h3.req_stream(0)
     hc.reqs[ev.id] = r
 
 ## A client's unidirectional stream: its type is read and its contents
@@ -234,6 +227,9 @@ fn h3_answer(
     mut req := h3.request_of(fields) else err
         h3_reply(out, key, id, "GET", msg.error_page(400))
         return
+    if too := http1.fields_over(req.headers, live.limits)
+        h3_reply(out, key, id, req.method, msg.error_page(too.status))
+        return
     ctx := Ctx(
         plan: live.plan,
         port: port,
@@ -262,6 +258,11 @@ fn h3_answer(
     sent := h3_reply(out, key, id, req.method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
+
+## Sends an answer made without reading the request (413 for a body over
+## the limit).
+fn h3_reply_task(out Channel[H3Out], key str, id int, r msg.Reply)
+    _ := h3_reply(out, key, id, "POST", r)
 
 ## Sends `r` on stream `id` in HEADERS and DATA frames; returns the body
 ## bytes sent.

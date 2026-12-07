@@ -482,3 +482,47 @@ fn positionless(c config.Config) str
     _ := stdacme.pem_blocks(text, "CERTIFICATE")
     j := parse_json(text) else return
     _ := acme.State.from_json(j) else return
+
+## A head found by scanning as it arrives, piece by piece, ends where a
+## scan of the whole finds it.
+@test fn fuzz_http1_head_end(data bytes, cuts List[int])
+    whole := http1.head_end(data)
+    mut from := 0
+    mut at := 0
+    for c in cuts
+        at = at + c.abs() % 16
+        if at > data.len()
+            break
+        got := http1.head_end_from(data[0..at], from)
+        if end := got.0
+            assert_eq(whole, end)
+            return
+        from = got.1
+    got := http1.head_end_from(data, from)
+    assert_eq(got.0, whole)
+
+## An HTTP/3 request stream read in any pieces gives what it gives read
+## whole: the same fields, body and limit, or the same refusal.
+@test fn fuzz_h3_stream(data bytes, cuts List[int], max int)
+    limit := max.abs() % 300
+    mut whole := h3.req_stream(limit)
+    whole_ok := if _ := whole.feed(data) then true else false
+    mut parts := h3.req_stream(limit)
+    mut parts_ok := true
+    mut at := 0
+    for c in cuts
+        to := at + c.abs() % 32
+        if to > data.len() or not parts_ok
+            break
+        parts.feed(data[at..to]) else
+            parts_ok = false
+        at = to
+    if parts_ok
+        parts.feed(data[at..]) else
+            parts_ok = false
+    assert_eq(parts_ok, whole_ok)
+    if whole_ok
+        assert_eq(parts.body(), whole.body())
+        assert_eq(parts.too_big, whole.too_big)
+        assert_eq((parts.fields else []).len(), (whole.fields else []).len())
+        assert(whole.body().len() <= limit)
