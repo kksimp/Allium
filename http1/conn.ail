@@ -15,6 +15,16 @@ pub struct Reader
 pub fn reader(conn net.Conn) Reader
     Reader(conn: conn)
 
+## A reader over bytes already received, with no connection behind them:
+## reading past their end fails as if the peer had closed. For fuzzing and
+## tests of the framing code.
+pub fn reader_of(data bytes) Reader
+    Reader(conn: net.Conn(handle: -1), buf: data)
+
+## A reader whose first bytes are `early`, read from `conn` already.
+pub fn reader_with(conn net.Conn, early bytes) Reader
+    Reader(conn: conn, buf: early)
+
 ## Reads more bytes. False when the client closed its side.
 fn Reader.more(mut self) bool ! Bad
     got := self.conn.read_bytes(65536) else err
@@ -51,15 +61,19 @@ pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad
 ## lines are skipped when `skip_blank`.
 pub fn Reader.head_bytes(mut self, max int, skip_blank bool) bytes? ! Bad
     mut started := self.buf.len() > 0
+    mut from := 0
     while true
         if skip_blank
             skip := leading_blank(self.buf)
             if skip > 0
                 self.buf = self.buf[skip..]
-        if end := head_end(self.buf)
+                from = 0
+        got := head_end_from(self.buf, from)
+        if end := got.0
             h := self.buf[0..end]
             self.buf = self.buf[end..]
             return h
+        from = got.1
         if self.buf.len() > max
             if self.buf.find(b"\n") == none
                 return bad(414, "request line too long")
@@ -138,13 +152,26 @@ pub fn Reader.read_body(mut self, f Framing, max int) bytes ! Bad
         Framing.Length(n) =>
             if n > max
                 return bad(413, "request body over the limit")
-            while self.buf.len() < n
-                if not self.more()?
-                    return bad(0, "the client closed the connection inside a body")
-            body := self.buf[0..n]
-            self.buf = self.buf[n..]
-            body
+            mut out := List[u8]()
+            self.copy_into(mut out, n, "the client closed the connection inside a body")?
+            bytes.from_list(out)
         Framing.Chunked => self.read_chunked(max)?
+
+## Moves the next `n` bytes, buffered or still to come, to the end of
+## `out`. Each byte is copied once, so a large body costs no more than its
+## size (adding reads to the buffer would copy it again on every read).
+fn Reader.copy_into(mut self, mut out List[u8], n int, closed str) ! Bad
+    mut left := n
+    while true
+        take := if self.buf.len() < left then self.buf.len() else left
+        if take > 0
+            out.push_bytes(self.buf[0..take])
+            self.buf = self.buf[take..]
+            left -= take
+        if left == 0
+            return
+        if not self.more()?
+            return bad(0, closed)
 
 ## The next line of a chunked body (without its line end), at most `limit`
 ## bytes long.
@@ -179,11 +206,7 @@ fn Reader.read_chunked(mut self, max int) bytes ! Bad
             break
         if out.len() + size > max
             return bad(413, "request body over the limit")
-        while self.buf.len() < size + 1
-            if not self.more()?
-                return bad(0, "the client closed the connection inside a chunk")
-        out.push_bytes(self.buf[0..size])
-        self.buf = self.buf[size..]
+        self.copy_into(mut out, size, "the client closed the connection inside a chunk")?
         end := self.line(2)?
         if end.len() != 0
             return bad(400, "chunk data longer than its size")

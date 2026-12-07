@@ -47,6 +47,12 @@ pub fn next_secret(suite str, secret bytes) bytes
     h := suite_hash(suite)
     crypto.hkdf_expand_label(h, secret, "quic ku", b"", secret.len())
 
+## The packet keys of the next generation's `secret`, keeping the header
+## protection key of `k`, the keys being replaced.
+pub fn updated_keys(k Keys, secret bytes) Keys
+    n := keys_from(k.suite, secret)
+    Keys(suite: k.suite, key: n.key, iv: n.iv, hp: k.hp)
+
 ## The Initial keys of a connection whose client sent `dcid` as its first
 ## destination id: the client's, then the server's (RFC 9001 5.2).
 pub fn initial_keys(dcid bytes)(Keys, Keys)
@@ -73,10 +79,24 @@ pub struct Opened
     pub pn int
     pub payload bytes
 
+## A packet with its header protection removed and its payload still
+## sealed: a 1-RTT packet's key phase is known only at this point, and
+## picks the keys that open the payload (RFC 9001 6.3).
+pub struct Unmasked
+    pub first int
+    pub pn int
+    head bytes
+    sealed_at int
+
 ## Removes the protection of the packet `h` in datagram `d`, with `largest`
 ## the largest packet number received in its space so far (-1 for none).
 ## A packet that fails to decrypt is an error, to be dropped (RFC 9001 5.5).
 pub fn unprotect(d bytes, h Header, k Keys, largest int) Opened ! QuicError
+    open_packet(d, h, unmask(d, h, k, largest)?, k)
+
+## Removes the header protection of packet `h` with the header protection
+## key of `k`, which stays the same across key updates.
+pub fn unmask(d bytes, h Header, k Keys, largest int) Unmasked ! QuicError
     sample_at := h.pn_at + 4
     if sample_at + 16 > h.end
         return bad_packet("too short to sample")
@@ -94,14 +114,18 @@ pub fn unprotect(d bytes, h Header, k Keys, largest int) Opened ! QuicError
         head[at] = v.to_u8()
         truncated = (truncated << 8) | v
     pn := decode_pn(largest, truncated, pn_len * 8)
+    Unmasked(first: first, pn: pn, head: bytes.from_list(head), sealed_at: h.pn_at + pn_len)
+
+## Opens the payload of unmasked packet `m` with the packet keys of `k`.
+pub fn open_packet(d bytes, h Header, m Unmasked, k Keys) Opened ! QuicError
     payload := crypto.aead_open(
         k.suite,
         k.key,
-        nonce(k.iv, pn),
-        d[h.pn_at + pn_len..h.end],
-        bytes.from_list(head),
+        nonce(k.iv, m.pn),
+        d[m.sealed_at..h.end],
+        m.head,
     ) else return bad_packet("it does not decrypt")
-    Opened(first: first, pn: pn, payload: payload)
+    Opened(first: m.first, pn: m.pn, payload: payload)
 
 ## The full packet number from its `bits` low bits, the one nearest the
 ## next expected (RFC 9000 A.3).

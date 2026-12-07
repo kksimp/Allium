@@ -71,6 +71,9 @@ pub struct Stat
     ## The moving average of its time to a reply head, in microseconds
     ## (0 before its first answer), for `least-time`.
     pub time_us int = 0
+    ## Why the last attempt failed, as last logged ("" since a success),
+    ## so a failing backend logs each new reason once.
+    pub said str = ""
 
 ## What every connection shares: idle backend connections, backend state
 ## and the upstream blocks.
@@ -78,6 +81,8 @@ pub struct Pool
     ## Idle connections by backend key, in `IDLE_SHARDS` maps so a request
     ## locks (and copies) only the shard of its backend.
     pub idle List[Mutex[Map[str, List[net.Conn]]]]
+    ## Idle HTTP/2 connections (proxy/h2up.ail), sharded the same way.
+    pub h2idle List[Mutex[Map[str, List[H2Up]]]]
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
     pub stop Atomic[bool]
@@ -108,6 +113,7 @@ pub fn new_pool(plan route.Plan) Pool
         ups[u.name] = u
     Pool(
         idle: new_idle(),
+        h2idle: new_h2idle(),
         stats: Mutex(Map[str, Stat]()),
         upstreams: ups,
         stop: Atomic(false),
@@ -204,15 +210,21 @@ pub fn forward(
                 last = err.status
                 break
             note_failure(pool, g, b)
+            note_why(pool, b, err.message)
             last = if err.status == 504 then 504 else 502
             if not err.retry
                 break
             continue
         note_success(pool, b)
+        if said := (pool.groups.get()).get(g.name)
+            if said.said != ""
+                say_group(pool, g.name, "")
         note_time(pool, b, (time.mono_ns() - began) / 1000)
         note_outcome(pool, g, r.status >= 500)
         return sticky_reply(g.opts, b, sent, r)
     note_outcome(pool, g, true)
+    if tried.len() == 0
+        say_group(pool, g.name, "allium: proxy {g.name}: no backend is up")
     proxy_error(req, last)
 
 ## Why a backend attempt failed, and whether another backend may be tried
@@ -549,7 +561,7 @@ fn host_header(req msg.Request) str
     req.header("host") else req.host
 
 fn backend_host(t config.Target) str
-    if t.scheme == "unix"
+    if t.scheme == "unix" or t.socket != ""
         return "localhost"
     default_port := if tls_scheme(t) then 443 else 80
     if t.port == default_port or t.port == 0
@@ -597,8 +609,8 @@ fn connect(pool Pool, b Backend, opts List[config.Setting]) net.Conn ! Failed
 fn dial_backend(b Backend, opts List[config.Setting]) net.Conn ! Failed
     t := b.target
     ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
-    if t.scheme == "unix"
-        c := net.connect_unix_within(t.path, ms) else err
+    if t.scheme == "unix" or t.socket != ""
+        c := net.connect_unix_within(if t.socket != "" then t.socket else t.path, ms) else err
             return failed(502, "connect to {b.key}: {err}", true)
         return c
     port := port_of(t)
@@ -740,10 +752,40 @@ fn note_failure(pool Pool, g Group, b Backend)
 fn note_success(pool Pool, b Backend)
     with pool.stats as mut m
         mut s := m.get(b.key) else Stat()
-        if s.fails != 0
+        if s.fails != 0 or s.said != ""
             s.fails = 0
             s.down_until = 0
+            s.said = ""
             m[b.key] = s
+
+## Logs why an attempt on `b` failed, once per new reason, so a backend
+## that answers 502 every time says why without filling the log.
+fn note_why(pool Pool, b Backend, why str)
+    say_once(pool, b.key, "allium: backend {b.key}: {why}")
+
+## Logs `line` unless it is what group `name` last logged.
+fn say_group(pool Pool, name str, line str)
+    mut fresh := false
+    with pool.groups as mut m
+        mut st := m.get(name) else GroupStat()
+        if st.said != line
+            st.said = line
+            m[name] = st
+            fresh = true
+    if fresh and line != ""
+        io.eprint(line)
+
+## Logs `line` unless it is what backend `key` last logged.
+fn say_once(pool Pool, key str, line str)
+    mut fresh := false
+    with pool.stats as mut m
+        mut s := m.get(key) else Stat()
+        if s.said != line
+            s.said = line
+            m[key] = s
+            fresh = true
+    if fresh
+        io.eprint(line)
 
 ## The settings' helpers: a setting's value in `opts`, or `fallback`.
 pub fn int_opt(opts List[config.Setting], name str, slot str, fallback int) int

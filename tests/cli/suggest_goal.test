@@ -1,0 +1,12 @@
+# `suggest GOAL` finds the recipes for a goal in plain words.
+args: suggest rate limit my api
+exit: 0
+---
+1. Rate-limit clients (rate-limit)
+  Each client address may make 100 requests a minute, with bursts of 20 more;
+  requests above that get 429 Too Many Requests. Use per key to count by API key
+  instead.
+
+  Add to the site (or route) it is for:
+
+      limit 100/min per ip burst 20

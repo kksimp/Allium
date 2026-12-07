@@ -4,6 +4,7 @@
 ## the root, no symbolic link that leads out of it, and no hidden file.
 ##
 ## Bodies are sent from open descriptors, so the writer can use `sendfile`.
+## Lookups go through the open-file cache (cache.ail) when one is given.
 use msg
 use route
 
@@ -21,6 +22,8 @@ pub struct Options
     pub try List[str] = []
     ## Response headers to add (such as Cache-Control from `expires`).
     pub extra List[msg.Header] = []
+    ## The open-file cache, or none to ask the file system every time.
+    pub cache Cache? = none
 
 ## A file found for a request.
 struct Found
@@ -43,13 +46,21 @@ pub fn serve(req msg.Request, o Options, v route.Vars) msg.Reply
     serve_path(req, o, req.path, true)
 
 ## Try-files: the first entry that names an existing file wins; `=CODE`
-## ends the list with that status.
+## ends the list with that status. The last entry, unless it is a status,
+## is not looked up: the request is routed again to it (an internal
+## redirect, as nginx's `try_files`), so `/index.php?{query}` reaches the
+## route that runs PHP.
 fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
-    for t in o.try
+    last := o.try.len() - 1
+    for i, t in o.try.enumerate()
         if code := t.strip_prefix("=")
             n := code.to_int() else 404
             return msg.error_page(n)
         want := route.expand(t, v)
+        if i == last
+            if not want.starts_with("/")
+                return msg.error_page(404)
+            return msg.reroute(want)
         p := clean(want) else continue
         if p.ends_with("/")
             if found_index(o, p) != none
@@ -94,6 +105,20 @@ fn fs_path(o Options, p str) str?
             if glob(pat, s)
                 return none
     root := strip_slash(o.root)
+    if segs.len() == 0
+        return root
+    if c := o.cache
+        key := "p{root}\n{segs.join("/")}"
+        if got := c.find(key)
+            return if got.path == "" then none else got.path
+        found := linked_inside(root, segs)
+        c.keep(key, Stat(at: time.now_ms(), kind: STAT_FILE, path: found else ""))
+        return found
+    linked_inside(root, segs)
+
+## The path of `segs` under `root`, or none when a symbolic link along it
+## leads outside the root.
+fn linked_inside(root str, segs List[str]) str?
     mut at := root
     for s in segs
         at = "{at}/{s}"
@@ -102,8 +127,6 @@ fn fs_path(o Options, p str) str?
                 return none
         else err
             _ := err
-    if segs.len() == 0
-        return root
     at
 
 fn strip_slash(x str) str
@@ -124,10 +147,10 @@ fn inside(root str, link str, target str) bool
 ## A file (not a directory) at request path `p`.
 fn lookup(o Options, p str) Found?
     full := fs_path(o, p)?
-    m := fs.metadata(full) else return none
-    if m.is_dir
+    m := stat_of(o.cache, full)
+    if m.kind != STAT_FILE
         return none
-    Found(path: full, size: m.size, mtime: m.modified_ms)
+    Found(path: full, size: m.size, mtime: m.mtime)
 
 ## The index file of directory `p` (which ends in `/`).
 fn found_index(o Options, p str) Found?
@@ -136,25 +159,32 @@ fn found_index(o Options, p str) Found?
             return f
     none
 
-## Serves request path `p`. `redirect_dirs` sends `/dir` to `/dir/`.
+## Serves request path `p`. `redirect_dirs` sends `/dir` to `/dir/`. A
+## directory's index file is an internal redirect to that file, with the
+## query kept, so the route for its name serves it (`index.php` runs).
 fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
     full := fs_path(o, p) else return msg.error_page(404)
-    m := fs.metadata(full) else err
-        return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)
-    if m.is_dir
+    m := stat_of(o.cache, full)
+    if m.kind == STAT_DENIED
+        return msg.error_page(403)
+    if m.kind == STAT_MISSING
+        return msg.error_page(404)
+    if m.kind == STAT_DIR
         if not p.ends_with("/")
             if redirect_dirs
                 q := if req.query == "" then "" else "?{req.query}"
                 return msg.redirect(301, "{p}/{q}")
             return msg.error_page(404)
         if f := found_index(o, p)
-            return send(req, o, f)
+            name := f.path.slice((f.path.rfind("/") else -1) + 1, f.path.len())
+            q := if req.query == "" then "" else "?{req.query}"
+            return msg.reroute("{p}{name}{q}")
         if o.browse
             return listing(req, full, p)
         return msg.error_page(403)
     if p.ends_with("/")
         return msg.error_page(404)
-    send(req, o, Found(path: full, size: m.size, mtime: m.modified_ms))
+    send(req, o, Found(path: full, size: m.size, mtime: m.mtime))
 
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
@@ -163,7 +193,7 @@ fn send(req msg.Request, o Options, f0 Found) msg.Reply
     mut f := f0
     mut encoding := ""
     if o.precompressed
-        if pick := neighbour(req, f0)
+        if pick := neighbour(req, f0, o.cache)
             encoding = pick.0
             f = pick.1
     etag := "\"{f.mtime.to_hex()}-{f.size.to_hex()}{encoding}\""
@@ -319,16 +349,14 @@ fn digits(s str) int?
 
 ## The precompressed file to send instead of `f`, if the client accepts its
 ## encoding and it exists: `.br`, then `.zst`, then `.gz`.
-fn neighbour(req msg.Request, f Found)(str, Found)?
+fn neighbour(req msg.Request, f Found, c Cache?)(str, Found)?
     ae := req.header("accept-encoding") else return none
     for enc in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
         if accepts(ae, enc.0)
             p := "{f.path}{enc.1}"
-            if m := fs.metadata(p)
-                if not m.is_dir
-                    return (enc.0, Found(path: p, size: m.size, mtime: f.mtime))
-            else err
-                _ := err
+            m := stat_of(c, p)
+            if m.kind == STAT_FILE
+                return (enc.0, Found(path: p, size: m.size, mtime: f.mtime))
     none
 
 ## Whether an `Accept-Encoding` value accepts `coding` (a `q=0` refuses it).

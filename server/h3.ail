@@ -4,43 +4,123 @@
 ## connection on it (quic/conn.ail); each request is answered in a task of
 ## its own, which hands the reply back to the loop in pieces.
 ##
-## Not built yet: server push (never needed), WebSocket and extended
-## CONNECT over HTTP/3, a QPACK dynamic table, and connection migration.
+## Field sections are decoded with a QPACK dynamic table (h3/qpack.ail):
+## the client's encoder stream fills it, Allium's decoder stream
+## acknowledges, and a request whose headers need entries still on their
+## way waits for them.
+##
+## WebSockets ride extended CONNECT streams (RFC 9220, server/ws.ail): a
+## request task gets the backend's answer, then hands the backend
+## connection to the loop, which carries the stream both ways from then on.
+##
+## Not built yet: server push (never needed), and connection migration.
 use config
 use h3
+use http1
 use msg
 use mw
 use quic
 use route
 use std.net.http2
 
+## Stateless resets sent per second at most, so packets with forged ids
+## can't make Allium send many.
+RESETS_PER_SECOND := 100
+
+## The stateless reset budget: what is left this second, and when the
+## second began (microseconds).
+struct Resets
+    left int = 0
+    since int = 0
+
+## Handshakes that may be pending (the client's address not yet
+## validated) before every new client gets a Retry first.
+RETRY_PENDING := 64
+
 ## The longest the loop waits for a datagram before it looks at its timers
 ## and the replies of request tasks.
 H3_TICK_MS := 5
 
-## A piece of a reply, from a request task to the loop.
+## A WebSocket's queued bytes on its stream past which the loop stops
+## reading its backend until the client has taken them.
+H3_WS_BACKLOG := 262144
+## How long a write to a WebSocket backend may wait (the loop waits too).
+H3_WS_WRITE_MS := 2000
+## The most backend reads the loop makes for its WebSockets in one turn.
+H3_WS_READS := 64
+
+## A piece of a reply, from a request task to the loop; or, with `tun`, a
+## WebSocket stream for the loop to carry from now on.
 struct H3Out
     conn str
     id int
     data bytes
     fin bool
+    tun H3Tun? = none
+
+## A WebSocket stream the loop carries to its backend connection.
+struct H3Tun
+    id int
+    conn net.Conn
+    idle_ms int
+    ## When something last moved either way (monotonic milliseconds).
+    last int
+    ## The client ended its side: nothing more goes to the backend.
+    half bool = false
+    ## Bytes sent to the client, with the backend's first bytes.
+    down int
+    ## Runs once the tunnel has ended, with `down`.
+    done fn(int)
 
 ## A request stream being read.
 struct H3Req
     buf bytes = b""
     fields List[http2.Field]? = none
-    body bytes = b""
+    ## Payload bytes of the DATA frame being read that are still to come:
+    ## a DATA payload is taken as it arrives, never held whole.
+    data_left int = 0
+    ## The stream ended, and the request went to a task.
+    fin bool = false
     sent bool = false
+    ## Its HEADERS wait for QPACK entries that have not arrived.
+    blocked bool = false
+    ## An extended CONNECT: its DATA is the WebSocket's.
+    ws bool = false
+    ## The loop has carried the WebSocket (it may have ended since).
+    carried bool = false
+    ## The largest body its route takes (`max_body`), once HEADERS came.
+    limit int = -1
 
 ## One HTTP/3 connection.
 struct H3Conn
     q quic.Conn
     ## Allium's control stream, opened once the handshake is done.
     control int = -1
+    ## The QPACK decoder of the client's field sections, and Allium's
+    ## decoder stream, which carries its acknowledgements.
+    qpack h3.Decoder
+    decoder int = -1
+    ## The client's QPACK encoder stream, once it is open.
+    encoder int = -1
+    ## The client's control stream, its bytes that are not a whole frame
+    ## yet, and whether its SETTINGS came (RFC 9114 6.2.1).
+    control_in int = -1
+    control_buf bytes = b""
+    settings bool = false
     reqs Map[int, H3Req] = {}
+    ## The request bodies read so far, by stream. They are kept apart from
+    ## `reqs` and changed only in place, so a body is never copied as it
+    ## grows.
+    bodies Map[int, List[u8]] = {}
     ## The client's unidirectional streams, by type once known.
     uni Map[int, int] = {}
     uni_buf Map[int, bytes] = {}
+    ## The WebSocket streams being carried.
+    tuns List[H3Tun] = []
+    ## Requests handed to tasks whose replies have not ended, and the id
+    ## after the highest request stream seen (for GOAWAY).
+    answers int = 0
+    next_req int = 0
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -68,43 +148,105 @@ fn open_h3(c config.Config, plan route.Plan, opened List[Open]) List[(net.Udp, O
 ## listener `l` holds the certificates, until the server stops.
 fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
     mut conns := Map[str, H3Conn]()
-    # A client's retransmitted first Initial still carries the id it chose.
+    # Other ids that lead to a connection: the one a client's first Initial
+    # was sent to (a resent Initial still carries it), and the spare ids
+    # Allium gave the client.
     mut first_ids := Map[str, str]()
     out := Channel[H3Out](1024)
     g := TaskGroup()
-    while not sh.stopping.load()
+    tokens := quic.token_key()
+    retry_all := sh.live.get().plan.ports[index].http3_retry
+    mut resets := Resets()
+    # When the server stops, connections get a GOAWAY, finish the requests
+    # they have, and close; the server waits for them within its grace.
+    mut draining := false
+    while true
+        if sh.stopping.load() and not draining
+            draining = true
+            sh.inflight.add(1)
+            for key in conns.keys()
+                h3_goaway(mut conns[key])
+        if draining and conns.len() == 0
+            break
         got := u.recv(H3_TICK_MS) else err
             io.eprint("allium: http3: {err}")
             break
         now := time.mono_ns() / 1000
         if d := got
-            h3_datagram(u, l, index, sh, d, now, mut conns, mut first_ids, out, g)
+            h3_datagram(
+                u,
+                l,
+                index,
+                sh,
+                d,
+                now,
+                mut conns,
+                mut first_ids,
+                out,
+                g,
+                tokens,
+                retry_all,
+                mut resets,
+                not draining,
+            )
         # Replies from request tasks.
         while true
             piece := out.try_recv() else break
-            if got_c := conns.get(piece.conn)
-                mut hc := got_c
-                hc.q.send(piece.id, piece.data, piece.fin)
-                conns[piece.conn] = hc
+            # A connection is always changed in place, through `conns[key]`:
+            # a copy of it would copy every request body it holds.
+            if conns.contains(piece.conn)
+                h3_piece(mut conns[piece.conn], piece)
+            elif tun := piece.tun
+                ws_drop(tun)
         mut gone := List[str]()
         for key in conns.keys()
-            mut hc := conns.get(key) else continue
-            if hc.q.timeout() <= now
-                hc.q.on_timer(now)
-            for dg in hc.q.poll(now)
-                u.send_to(hc.q.peer, dg) else break
-            if hc.q.closed
+            if h3_tick(mut conns[key], u, now, draining)
                 gone.push(key)
-                e := hc.q.error
-                if e != "" and e != "idle" and not e.starts_with("the client closed")
-                    io.eprint("allium: http3: {hc.q.peer}: {e}")
-            conns[key] = hc
         for key in gone
             if hc := conns.get(key)
                 first_ids.remove(hc.q.odcid.hex())
+                for cid in hc.q.cids()
+                    first_ids.remove(cid.hex())
             conns.remove(key)
+    for key in conns.keys()
+        if hc := conns.get(key)
+            for tun in hc.tuns
+                ws_drop(tun)
+    if draining
+        sh.inflight.add(-1)
     u.close()
     g.wait_all() else return
+
+## Sends a request task's reply `piece` on its stream.
+fn h3_piece(mut hc H3Conn, piece H3Out)
+    hc.q.send(piece.id, piece.data, piece.fin)
+    if piece.fin
+        hc.answers -= 1
+    if tun := piece.tun
+        hc.answers -= 1
+        ws_begin(mut hc, tun)
+
+## Runs `hc`'s timers and sends what it has to send; while `draining`, an
+## idle connection is closed. True once it has closed.
+fn h3_tick(mut hc H3Conn, u net.Udp, now int, draining bool) bool
+    if hc.tuns.len() > 0
+        ws_pump(mut hc)
+    if hc.q.timeout() <= now
+        hc.q.on_timer(now)
+    if draining and hc.answers <= 0 and hc.tuns.len() == 0 and hc.q.quiet()
+        hc.q.close(h3.H3_NO_ERROR, "")
+    for dg in hc.q.poll(now)
+        u.send_to(hc.q.peer, dg) else break
+    for pr in hc.q.take_probes()
+        u.send_to(pr.0, pr.1) else break
+    if not hc.q.closed
+        return false
+    while hc.tuns.len() > 0
+        ws_drop(hc.tuns.remove_at(0))
+    e := hc.q.error
+    if e != "" and e != "idle" and not e.starts_with("the client closed")
+        io.eprint("allium: http3: {hc.q.peer}: {e}")
+    true
 
 ## Handles one datagram: to its connection, or a new connection for a
 ## client's first Initial.
@@ -119,6 +261,10 @@ fn h3_datagram(
     mut first_ids Map[str, str],
     out Channel[H3Out],
     g TaskGroup,
+    tokens quic.TokenKey,
+    retry_all bool,
+    mut resets Resets,
+    accepting bool,
 )
     hs := quic.split_datagram(d.data, quic.CID_LEN) else return
     if hs.len() == 0
@@ -134,18 +280,64 @@ fn h3_datagram(
             if d.data.len() >= 1200
                 u.send_to(d.from, quic.version_negotiation(h.dcid, h.scid)) else return
             return
-        # Only a client's first Initial, padded to 1200 bytes, opens one.
-        if h.kind != quic.Kind.Initial or d.data.len() < 1200
+        if h.kind == quic.Kind.OneRtt
+            # A packet for a connection Allium no longer has: a Stateless
+            # Reset tells the client at once (RFC 9000 10.3).
+            if now - resets.since >= 1000000
+                resets.since = now
+                resets.left = RESETS_PER_SECOND
+            r := quic.stateless_reset(tokens, h.dcid, d.data.len())
+            if r.len() > 0 and resets.left > 0
+                resets.left -= 1
+                u.send_to(d.from, r) else return
             return
-        q := quic.accept(l, h, d.from, ["h3"], now) else err
+        # Only a client's first Initial, padded to 1200 bytes, opens one,
+        # and none while the server stops.
+        if h.kind != quic.Kind.Initial or d.data.len() < 1200 or not accepting
+            return
+        # Retry (RFC 9000 8.1.2): an Initial with a token Allium made for
+        # this address is validated; without one, the client gets a Retry
+        # first when the port asks for it or many handshakes are pending.
+        retried := quic.check_token(tokens, h, d.from, now / 1000)
+        if retried == none and (retry_all or pending(conns) >= RETRY_PENDING)
+            pkt := quic.retry_packet(
+                tokens,
+                h,
+                d.from,
+                crypto.random_bytes(quic.CID_LEN),
+                now / 1000,
+            )
+            u.send_to(d.from, pkt) else return
+            return
+        q := quic.accept(l, h, d.from, ["h3"], retried, tokens, now) else err
             io.eprint("allium: http3: {err.reason}")
             return
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
-        conns[key] = H3Conn(q: q)
-    mut hc := conns.get(key) else return
+        conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))
+    if conns.contains(key)
+        h3_conn_datagram(mut conns[key], mut first_ids, d, now, key, index, sh, out, g)
+
+## The work of h3_datagram on connection `hc`.
+fn h3_conn_datagram(
+    mut hc H3Conn,
+    mut first_ids Map[str, str],
+    d net.Datagram,
+    now int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
     was_done := hc.q.done
-    hc.q.on_datagram(d.data, now)
+    hc.q.on_datagram_from(d.data, d.from, now)
+    # The connection's other ids route its packets too (RFC 9000 5.1).
+    new_ids, old_ids := hc.q.take_cids()
+    for cid in new_ids
+        first_ids[cid.hex()] = key
+    for cid in old_ids
+        first_ids.remove(cid.hex())
     if hc.q.done and not was_done
         # Every endpoint opens a control stream and sends SETTINGS first
         # (RFC 9114 6.2.1).
@@ -154,14 +346,32 @@ fn h3_datagram(
         quic.put_varint(mut first, h3.STREAM_CONTROL)
         first.push_bytes(h3.frame_bytes(h3.our_settings()))
         hc.q.send(hc.control, bytes.from_list(first), false)
+        hc.decoder = hc.q.open_uni()
+        hc.q.send(hc.decoder, quic.varint_bytes(h3.STREAM_QPACK_DECODER), false)
     for ev in hc.q.take_events()
         h3_event(mut hc, ev, key, index, sh, out, g)
-    conns[key] = hc
+    if hc.decoder >= 0
+        acks := hc.qpack.take_out()
+        if acks.len() > 0
+            hc.q.send(hc.decoder, acks, false)
+
+## Tells the client that Allium is stopping (RFC 9114 5.2): requests on
+## streams below the GOAWAY id are answered, and no new ones are taken.
+fn h3_goaway(mut hc H3Conn)
+    if hc.control >= 0
+        hc.q.send(hc.control, h3.frame_bytes(h3.H3Frame.Goaway(hc.next_req)), false)
+
+## Connections whose client's address is not validated yet.
+fn pending(conns Map[str, H3Conn]) int
+    mut n := 0
+    for key in conns.keys()
+        if c := conns.get(key)
+            if not c.q.validated
+                n += 1
+    n
 
 ## Stream data for HTTP/3: a request stream's frames, or a client's
-## unidirectional stream (control, QPACK), whose contents need no answer
-## with no dynamic table.
-@allow("expr.match.3")
+## unidirectional stream (control, QPACK encoder).
 fn h3_event(
     mut hc H3Conn,
     ev quic.Event,
@@ -172,51 +382,461 @@ fn h3_event(
     g TaskGroup,
 )
     if (ev.id & 2) == 2
-        h3_uni(mut hc, ev)
+        h3_uni(mut hc, ev, key, index, sh, out, g)
         return
+    if ev.id + 4 > hc.next_req
+        hc.next_req = ev.id + 4
     if ev.reset
+        r := hc.reqs.get(ev.id) else H3Req()
+        if r.fields == none
+            # Its field section will never be read (RFC 9204 4.4.2).
+            hc.qpack.cancel(ev.id)
         hc.reqs.remove(ev.id)
+        hc.bodies.remove(ev.id)
+        ws_end(mut hc, ev.id, false)
         return
-    mut r := hc.reqs.get(ev.id) else H3Req()
-    if r.sent
+    mut r := hc.reqs.remove(ev.id) else H3Req()
+    if r.sent and not r.ws
+        hc.reqs[ev.id] = r
         return
     r.buf = r.buf.concat(ev.data)
+    r.fin = ev.fin
+    h3_read(mut hc, mut r, ev.id, key, index, sh, out, g)
+
+## Reads the frames of request stream `id` that have arrived, and hands
+## the request to a task once the stream ends. HEADERS that need QPACK
+## entries still on their way stay unread until they come.
+fn h3_progress(
+    mut hc H3Conn,
+    id int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    mut r := hc.reqs.remove(id) else return
+    h3_read(mut hc, mut r, id, key, index, sh, out, g)
+
+## The work of h3_progress on request `r`, out of the map; it puts `r`
+## back unless the connection is closed or the stream is done with.
+@allow("expr.match.3")
+fn h3_read(
+    mut hc H3Conn,
+    mut r H3Req,
+    id int,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    if r.sent and not r.ws
+        hc.reqs[id] = r
+        return
     while true
+        if r.data_left > 0 and r.buf.len() > 0
+            n := if r.buf.len() < r.data_left then r.buf.len() else r.data_left
+            p := r.buf[0..n]
+            r.buf = r.buf[n..r.buf.len()]
+            r.data_left -= n
+            if r.ws
+                ws_up(mut hc, mut r, id, p)
+            elif not keep_body(mut hc, id, r.limit, p)
+                # Too large: 413 now, without reading the rest
+                # (RFC 9114 4.1.1), and nothing more is kept.
+                r.sent = true
+                r.buf = b""
+                hc.reqs[id] = r
+                hc.q.stop_sending(id, h3.H3_NO_ERROR)
+                hc.answers += 1
+                g.add(spawn h3_too_large(key, id, out))
+                return
+            continue
+        if r.data_left > 0
+            break
+        if dn := h3.data_start(r.buf)
+            if r.fields == none
+                hc.q.close(h3.H3_FRAME_UNEXPECTED, "DATA before HEADERS")
+                return
+            used, size := dn
+            r.buf = r.buf[used..r.buf.len()]
+            r.data_left = size
+            continue
         next := h3.next_frame(r.buf) else err
             hc.q.close(err.code, err.reason)
             return
         f, n := next else break
+        whole := r.buf
         r.buf = r.buf[n..r.buf.len()]
         match f
             h3.H3Frame.Headers(section) =>
                 if r.fields == none
-                    fields := h3.decode(section) else err
+                    got := hc.qpack.decode(id, section) else err
                         hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
                         return
+                    fields := got else
+                        r.buf = whole
+                        if not r.blocked
+                            r.blocked = true
+                            hc.reqs[id] = r
+                            if blocked_count(hc) > h3.BLOCKED_STREAMS
+                                hc.q.close(
+                                    h3.QPACK_DECOMPRESSION_FAILED,
+                                    "too many blocked streams",
+                                )
+                        return
+                    r.blocked = false
                     r.fields = fields
-            h3.H3Frame.Data(p) => r.body = r.body.concat(p)
+                    if not is_ws(fields)
+                        r.limit = h3_limit(fields, hc.q.peer, index, sh)
             _ => continue
-    if ev.fin
+    if r.ws
+        if r.fin
+            ws_half(mut hc, id)
+        if not r.carried or ws_at(hc, id) >= 0
+            hc.reqs[id] = r
+        else
+            hc.reqs.remove(id)
+            hc.bodies.remove(id)
+        return
+    if fields := r.fields
+        if is_ws(fields)
+            # An extended CONNECT is answered at once: its stream stays open.
+            r.sent = true
+            r.ws = true
+            hc.answers += 1
+            g.add(spawn h3_ws(fields, key, id, hc.q.peer, index, sh, out))
+            hc.reqs[id] = r
+            return
+    if r.fin
         fields := r.fields else
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
-        g.add(spawn h3_answer(fields, r.body, key, ev.id, hc.q.peer, index, sh, out))
-    hc.reqs[ev.id] = r
+        hc.answers += 1
+        body := hc.bodies.remove(id) else List[u8]()
+        g.add(spawn h3_answer(fields, bytes.from_list(body), key, id, hc.q.peer, index, sh, out))
+    hc.reqs[id] = r
 
-## A client's unidirectional stream: its type is read and its contents
-## are not needed (SETTINGS with no dynamic table, QPACK instructions that
-## can't refer to one).
-fn h3_uni(mut hc H3Conn, ev quic.Event)
-    if hc.uni.contains(ev.id)
+## Adds DATA payload `p` to the body of stream `id`; false once the body
+## would grow past its route's `limit` (-1 when unknown) or h3.BODY_MAX, and
+## the body is dropped.
+fn keep_body(mut hc H3Conn, id int, limit int, p bytes) bool
+    if not hc.bodies.contains(id)
+        hc.bodies[id] = List[u8]()
+    most := if limit >= 0 and limit < h3.BODY_MAX then limit else h3.BODY_MAX
+    if hc.bodies[id].len() + p.len() > most
+        hc.bodies.remove(id)
+        return false
+    hc.bodies[id].push_bytes(p)
+    true
+
+fn blocked_count(hc H3Conn) int
+    mut n := 0
+    for id in hc.reqs.keys()
+        if r := hc.reqs.get(id)
+            if r.blocked
+                n += 1
+    n
+
+## A client's unidirectional stream: its type, then for the QPACK encoder
+## stream the instructions that fill the dynamic table, after which the
+## requests that waited for them are read again. The control stream's
+## SETTINGS need nothing from Allium, and other types are ignored.
+fn h3_uni(
+    mut hc H3Conn,
+    ev quic.Event,
+    key str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+    g TaskGroup,
+)
+    mut data := ev.data
+    if not hc.uni.contains(ev.id)
+        buf := (hc.uni_buf.get(ev.id) else b"").concat(ev.data)
+        mut c := quic.cursor(buf)
+        kind := c.varint() else
+            hc.uni_buf[ev.id] = buf
+            return
+        hc.uni[ev.id] = kind
+        hc.uni_buf.remove(ev.id)
+        if kind == h3.STREAM_QPACK_ENCODER
+            if hc.encoder >= 0
+                hc.q.close(h3.H3_STREAM_CREATION_ERROR, "a second QPACK encoder stream")
+                return
+            hc.encoder = ev.id
+        if kind == h3.STREAM_CONTROL
+            if hc.control_in >= 0
+                hc.q.close(h3.H3_STREAM_CREATION_ERROR, "a second control stream")
+                return
+            hc.control_in = ev.id
+        if kind == h3.STREAM_PUSH
+            hc.q.close(h3.H3_STREAM_CREATION_ERROR, "a push stream from a client")
+            return
+        data = buf[c.at..buf.len()]
+    if ev.id == hc.control_in and data.len() > 0
+        h3_control(mut hc, data)
+    if (ev.id == hc.control_in or ev.id == hc.encoder) and (ev.fin or ev.reset)
+        # The control and QPACK streams last as long as the connection
+        # (RFC 9114 6.2.1, RFC 9204 4.2).
+        hc.q.close(h3.H3_CLOSED_CRITICAL_STREAM, "the client closed a critical stream")
         return
-    buf := (hc.uni_buf.get(ev.id) else b"").concat(ev.data)
-    mut c := quic.cursor(buf)
-    kind := c.varint() else
-        hc.uni_buf[ev.id] = buf
+    if ev.id != hc.encoder or data.len() == 0
         return
-    hc.uni[ev.id] = kind
-    hc.uni_buf.remove(ev.id)
+    hc.qpack.feed_encoder(data) else err
+        hc.q.close(h3.QPACK_ENCODER_STREAM_ERROR, err.reason)
+        return
+    for id in hc.reqs.keys()
+        if r := hc.reqs.get(id)
+            if r.blocked
+                h3_progress(mut hc, id, key, index, sh, out, g)
+
+## The frames of the client's control stream (RFC 9114 6.2.1, 7.2): SETTINGS
+## first and only once, then no HEADERS, DATA or PUSH_PROMISE. What the
+## settings say needs nothing from Allium: it encodes with the static
+## table, and a GOAWAY from a client changes nothing (it never pushes).
+@allow("expr.match.3") fn h3_control(mut hc H3Conn, data bytes)
+    hc.control_buf = hc.control_buf.concat(data)
+    while true
+        next := h3.next_frame(hc.control_buf) else err
+            hc.q.close(err.code, err.reason)
+            return
+        f, n := next else return
+        hc.control_buf = hc.control_buf[n..hc.control_buf.len()]
+        if not hc.settings and not is_settings(f)
+            hc.q.close(h3.H3_MISSING_SETTINGS, "the control stream did not open with SETTINGS")
+            return
+        match f
+            h3.H3Frame.Settings(_) =>
+                if hc.settings
+                    hc.q.close(h3.H3_FRAME_UNEXPECTED, "a second SETTINGS")
+                    return
+                hc.settings = true
+            h3.H3Frame.Data(_) | h3.H3Frame.Headers(_) | h3.H3Frame.PushPromise(_, _) =>
+                hc.q.close(h3.H3_FRAME_UNEXPECTED, "a request frame on the control stream")
+                return
+            _ => continue
+
+@allow("expr.match.3") fn is_settings(f h3.H3Frame) bool
+    match f
+        h3.H3Frame.Settings(_) => true
+        _ => false
+
+## Whether a request's fields are an extended CONNECT (RFC 9220 3).
+fn is_ws(fields List[http2.Field]) bool
+    fields.any(|f| f.name == ":protocol")
+
+## Answers an extended CONNECT for a WebSocket: with a tunnel, `200`, and
+## the backend connection goes to the loop; else the reply as it is.
+fn h3_ws(
+    fields List[http2.Field],
+    key str,
+    id int,
+    peer str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+)
+    live := sh.live.get()
+    port := live.plan.ports[index]
+    mut req := h3.request_of(fields) else err
+        h3_reply(out, key, id, "GET", msg.error_page(400))
+        return
+    if req.protocol != "websocket"
+        h3_reply(out, key, id, "GET", msg.error_page(501))
+        return
+    ctx := Ctx(
+        plan: live.plan,
+        port: port,
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+        ai: sh.ai,
+        files: sh.files,
+    )
+    req.peer = peer
+    req.tls = true
+    req.port = port.port
+    req.tls_version = "TLSv1.3"
+    req.local = "{live.bind}:{port.port}"
+    req.start_ns = time.mono_ns()
+    ws_connect(mut req)
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    begin_trace(mut req, live.plan.global)
+    t := target_of(ctx, req)
+    sh.inflight.add(1)
+    reply := ws_reply(answer(ctx, req, t))
+    sh.inflight.add(-1)
+    tun := reply.tunnel else
+        sent := h3_reply(out, key, id, req.method, reply)
+        log_one(sh, live, t, req, reply, sent)
+        return
+    mut hs := [
+        msg.Header(name: "server", value: "allium"),
+        msg.Header(name: "date", value: msg.http_date(time.now_ms())),
+    ]
+    for h in reply.headers
+        if h.name != "server" and h.name != "date"
+            hs.push(h)
+    out.send(H3Out(conn: key, id: id, data: h3.reply_head(200, hs), fin: false))
+    h3_data(out, key, id, tun.early)
+    tun.conn.set_timeout(H3_WS_WRITE_MS)
+    carried := H3Tun(
+        id: id,
+        conn: tun.conn,
+        idle_ms: tun.idle_ms,
+        last: time.mono_ns() / 1000000,
+        down: tun.early.len(),
+        done: |down| ws_ended(sh, live, t, req, reply, tun, down),
+    )
+    out.send(H3Out(conn: key, id: id, data: b"", fin: false, tun: carried))
+
+## The loop takes WebSocket `tun` over; what the client sent meanwhile
+## goes to the backend first.
+fn ws_begin(mut hc H3Conn, tun H3Tun)
+    hc.tuns.push(tun)
+    mut r := hc.reqs.get(tun.id) else
+        ws_end(mut hc, tun.id, true)
+        return
+    early := bytes.from_list(hc.bodies.remove(tun.id) else List[u8]())
+    r.carried = true
+    hc.reqs[tun.id] = r
+    if early.len() > 0
+        ws_up(mut hc, mut r, tun.id, early)
+    if r.fin
+        ws_half(mut hc, tun.id)
+
+fn ws_at(hc H3Conn, id int) int
+    for i in 0..hc.tuns.len()
+        if hc.tuns[i].id == id
+            return i
+    -1
+
+## The client's WebSocket bytes `p` on stream `id`: to the backend once the
+## loop carries it, else kept until then.
+fn ws_up(mut hc H3Conn, mut r H3Req, id int, p bytes)
+    i := ws_at(hc, id)
+    if i < 0
+        if not hc.bodies.contains(id)
+            hc.bodies[id] = List[u8]()
+        hc.bodies[id].push_bytes(p)
+        return
+    if hc.tuns[i].half or p.len() == 0
+        return
+    c := hc.tuns[i].conn
+    c.write_bytes(p) else
+        ws_end(mut hc, id, true)
+        return
+    hc.tuns[i].last = time.mono_ns() / 1000000
+
+## The client ended its side of WebSocket stream `id`: the backend's
+## remaining bytes still go to the client.
+fn ws_half(mut hc H3Conn, id int)
+    i := ws_at(hc, id)
+    if i >= 0
+        hc.tuns[i].half = true
+
+## Ends WebSocket stream `id`: the stream's end is sent (`fin`), the
+## backend closed and the request logged.
+fn ws_end(mut hc H3Conn, id int, fin bool)
+    i := ws_at(hc, id)
+    if i < 0
+        return
+    tun := hc.tuns.remove_at(i)
+    if fin
+        hc.q.send(id, b"", true)
+    hc.reqs.remove(id)
+    hc.bodies.remove(id)
+    ws_drop(tun)
+
+fn ws_drop(tun H3Tun)
+    tun.conn.close()
+    done := tun.done
+    done(tun.down)
+
+## Carries the WebSockets of `hc` from their backends to the client: what
+## is ready now, without waiting (std.net.117), and the idle ones end.
+fn ws_pump(mut hc H3Conn)
+    now := time.mono_ns() / 1000000
+    mut stale := List[int]()
+    for tun in hc.tuns
+        if tun.last + tun.idle_ms <= now
+            stale.push(tun.id)
+    for id in stale
+        ws_end(mut hc, id, true)
+    mut read := Set[int]()
+    for _ in 0..H3_WS_READS
+        mut conns := List[net.Conn]()
+        mut ids := List[int]()
+        for tun in hc.tuns
+            if not read.contains(tun.id) and hc.q.unsent(tun.id) < H3_WS_BACKLOG
+                conns.push(tun.conn)
+                ids.push(tun.id)
+        if conns.len() == 0
+            return
+        got := net.wait_readable(conns, 0) else return
+        if got < 0
+            return
+        id := ids[got]
+        read.add(id)
+        i := ws_at(hc, id)
+        c := hc.tuns[i].conn
+        piece := c.read_bytes(65536) else
+            ws_end(mut hc, id, true)
+            continue
+        if piece.len() == 0
+            ws_end(mut hc, id, true)
+            continue
+        hc.q.send(id, h3.frame_bytes(h3.H3Frame.Data(piece)), false)
+        hc.tuns[i].down += piece.len()
+        hc.tuns[i].last = now
+
+## The context and request of a client's field section on port `index`,
+## as the handlers see them.
+fn h3_prepare(
+    live Live,
+    fields List[http2.Field],
+    peer str,
+    index int,
+    sh Shared,
+)(Ctx, msg.Request) ! h3.H3Error
+    port := live.plan.ports[index]
+    mut req := h3.request_of(fields)?
+    ctx := Ctx(
+        plan: live.plan,
+        port: port,
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+        ai: sh.ai,
+        files: sh.files,
+    )
+    req.peer = peer
+    req.tls = true
+    req.port = port.port
+    req.tls_version = "TLSv1.3"
+    req.local = "{live.bind}:{port.port}"
+    req.start_ns = time.mono_ns()
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    (ctx, req)
+
+## The largest body the route of a request takes, read as soon as its
+## HEADERS arrive so a body is never kept past it; -1 for a request the
+## task will refuse anyway.
+fn h3_limit(fields List[http2.Field], peer str, index int, sh Shared) int
+    live := sh.live.get()
+    prepared := h3_prepare(live, fields, peer, index, sh) else return -1
+    max_body(target_of(prepared.0, prepared.1))
+
+## Answers a request whose body is over its route's `max_body`.
+fn h3_too_large(key str, id int, out Channel[H3Out])
+    h3_reply(out, key, id, "POST", msg.error_page(413))
 
 ## Answers one request and hands the reply to the loop.
 fn h3_answer(
@@ -230,27 +850,14 @@ fn h3_answer(
     out Channel[H3Out],
 )
     live := sh.live.get()
-    port := live.plan.ports[index]
-    mut req := h3.request_of(fields) else err
+    prepared := h3_prepare(live, fields, peer, index, sh) else err
         h3_reply(out, key, id, "GET", msg.error_page(400))
         return
-    ctx := Ctx(
-        plan: live.plan,
-        port: port,
-        ups: live.pool,
-        lim: sh.lim,
-        auth: sh.auth,
-        cache: sh.cache,
-        ai: sh.ai,
-    )
-    req.peer = peer
-    req.tls = true
-    req.port = port.port
-    req.tls_version = "TLSv1.3"
-    req.local = "{live.bind}:{port.port}"
-    req.start_ns = time.mono_ns()
-    real_client(mut req, live.plan.global)
-    req.country = mw.country_of(live.geo, req.remote_ip())
+    ctx := prepared.0
+    mut req := prepared.1
+    if too := http1.fields_over(req.headers, live.limits)
+        h3_reply(out, key, id, req.method, msg.error_page(too.status))
+        return
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
     if body.len() > max_body(t)

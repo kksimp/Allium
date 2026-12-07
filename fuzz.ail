@@ -4,11 +4,20 @@
 ## fuzzer (`ail test --fuzz NAME`) and keeps a corpus. A trap is a bug.
 use config
 use std.net.http2
+use std.net.sse
+use std.jwt
 use mw
 use proxy
 use quic
 use h3
 use server
+use http1
+use msg
+use files
+use route
+use ai
+use acme
+use std.net.acme as stdacme
 
 ## Parsing never traps, whatever the input: it gives a config or problems.
 @test fn fuzz_parse(text str)
@@ -126,6 +135,33 @@ fn positionless(c config.Config) str
     if pair := got
         assert(pair.1 <= section.len())
 
+## The QPACK dynamic table: any encoder stream bytes, fed in two pieces,
+## then any field section against the table they built: neither
+## crashes, and a section that decodes re-encodes to one that decodes the
+## same.
+@test fn fuzz_qpack_dynamic(encoder bytes, cut int, section bytes)
+    mut d := h3.decoder(h3.TABLE_CAPACITY)
+    at := if encoder.len() == 0 then 0 else (cut & 0xffff) % (encoder.len() + 1)
+    d.feed_encoder(encoder[0..at]) else return
+    d.feed_encoder(encoder[at..encoder.len()]) else return
+    got := d.decode(4, section) else return
+    fields := got else return
+    again := h3.decode(h3.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+
+## Retry tokens: bytes Allium did not seal are never a valid token.
+@test fn fuzz_quic_retry_token(token bytes, dcid bytes)
+    h := quic.Header(
+        kind: quic.Kind.Initial,
+        version: quic.VERSION_1,
+        dcid: dcid,
+        token: token,
+        pn_at: 0,
+        end: 0,
+    )
+    assert(quic.check_token(quic.token_key(), h, "192.0.2.1:443", 1000) == none)
+
 ## QUIC stream reassembly: pieces of a stream, overlapping and in any
 ## order, come out whole and in order; and the packet-number ranges hold
 ## each number once.
@@ -150,3 +186,359 @@ fn positionless(c config.Config) str
     for p in pns
         n := p.abs() % 1000
         assert_eq(r.add(n), seen.add(n) or r.ranges.len() >= quic.ACK_RANGES_MAX)
+
+## HTTP/1.1 request heads and bodies (http1/): reading a request off the
+## wire never traps; what is accepted keeps to the limits, has a target, and
+## a body framed one way; a body read back is no larger than allowed.
+@test fn fuzz_http1_request(data bytes)
+    lim := http1.Limits(max_head: 4096, max_line: 1024, max_headers: 20)
+    mut rd := http1.reader_of(data)
+    for _ in 0..4
+        got := rd.next_head(lim) else err
+            assert(err.status == 0 or (err.status >= 400 and err.status <= 505))
+            return
+        h := got else return
+        assert(h.req.method != "")
+        assert(h.req.headers.len() <= lim.max_headers)
+        body := rd.read_body(h.framing, 1000) else err
+            assert(err.status == 0 or err.status == 400 or err.status == 413 or err.status == 431)
+            return
+        assert(body.len() <= 1000)
+
+## The same bytes read as a streamed request body, piece by piece.
+@test fn fuzz_http1_body_stream(data bytes, chunked bool, n int)
+    f := if chunked then http1.Framing.Chunked else http1.Framing.Length(n.abs() % 5000)
+    mut s := http1.body_stream(http1.reader_of(data), f, 2000)
+    mut total := 0
+    for _ in 0..200
+        p := s.next() else return
+        if p.len() == 0
+            assert(s.done)
+            return
+        total += p.len()
+        assert(total <= 2000)
+
+## A backend's response head (HTTP proxy, SCGI and uwsgi replies), read
+## off the wire as the proxy does, and its body by the framing it names.
+@test fn fuzz_http1_response(data bytes, head_method bool)
+    mut rd := http1.reader_of(data)
+    hb := rd.head_bytes(8192, false) else return
+    head := hb else return
+    method := if head_method then "HEAD" else "GET"
+    r := http1.parse_response(head, method) else err
+        assert(err.status == 502)
+        _ := proxy.cgi_reply(head)
+        return
+    assert(r.status >= 100 and r.status <= 999)
+    if r.framing == http1.Framing.Chunked
+        _ := rd.read_body(http1.Framing.Chunked, 4000) else return
+
+## A request path: percent-decoding and dot-segment removal never trap, and
+## an accepted path is absolute with no `.` or `..` segment left.
+@test fn fuzz_http1_path(raw str)
+    _ := http1.percent_decode(raw)
+    p := http1.normalize(raw) else return
+    assert(p.starts_with("/"))
+    for seg in p.split("/")
+        assert(seg != "." and seg != "..")
+    _ := http1.host_name(raw) else return
+
+## FastCGI reply records from a backend never trap the reader.
+@test fn fuzz_fastcgi_records(data bytes)
+    mut rd := http1.reader_of(data)
+    mut out := List[u8]()
+    for _ in 0..64
+        r := proxy.read_record(mut rd) else return
+        if r.kind == 6
+            out.push_bytes(r.content)
+        if r.kind == 3
+            break
+    end := proxy.blank_line(out)
+    if end >= 0
+        r := proxy.cgi_reply(bytes.from_list(out)[0..end])
+        assert(r.status >= 100 and r.status <= 999)
+
+## A `Range` header against a file of any size: each range lies inside the
+## file, first byte before last.
+@test fn fuzz_ranges(h str, size int)
+    n := size.abs() % 100000
+    rs := files.parse_ranges(h, n) else return
+    for r in rs
+        assert(r.0 >= 0 and r.0 <= r.1 and r.1 < n)
+
+## `If-Modified-Since` and other HTTP dates, and addresses and CIDR ranges
+## (allow and deny lists, trusted proxies, forwarding headers).
+@test fn fuzz_dates_and_addresses(s str, t str)
+    _ := msg.parse_http_date(s)
+    if ip := route.parse_ip(s)
+        assert(ip.len() == 4 or ip.len() == 16)
+    if c := route.parse_cidr(t)
+        _ := c.contains(route.parse_ip(s) else [127.to_u8(), 0.to_u8(), 0.to_u8(), 1.to_u8()])
+    ranges := route.ranges_of([t, "10.0.0.0/8"])
+    _ := server.client_from([s, t], ranges)
+
+## HPACK (HTTP/2 header compression): decoding never traps, and decoded
+## fields encode to a block that decodes the same.
+@test fn fuzz_hpack(block bytes, second bytes)
+    mut d := http2.decoder()
+    fields := d.decode(block) else return
+    _ := d.decode(second) else List[http2.Field]()
+    mut d2 := http2.decoder()
+    again := d2.decode(http2.encode(fields)) else err
+        unreachable("re-encoded fields don't decode: {err}")
+    assert_eq(again.len(), fields.len())
+
+## An HTTP/3 request's field section turned into a request never traps,
+## and an accepted request has a method.
+@test fn fuzz_h3_request(section bytes, names List[str], values List[str])
+    mut fields := h3.decode(section) else List[http2.Field]()
+    for i, n in names.enumerate()
+        fields.push(http2.Field(name: n, value: if i < values.len() then values[i] else ""))
+    req := h3.request_of(fields) else return
+    assert(req.method != "")
+
+## JSON Web Tokens (auth `jwt`): decoding and verifying any text never
+## traps, and a token that verifies decodes the same.
+@test fn fuzz_jwt(token str)
+    if t := jwt.decode_unverified(token)
+        assert(t.alg != "")
+    else err
+        assert(err.why != "")
+    mut o := jwt.options()
+    o.leeway = 60
+    o.now = 1700000000
+    t := jwt.verify(token, b"fuzz-key", [jwt.Alg.HS256], o) else return
+    assert_eq(t.alg, "HS256")
+
+## Server-Sent Events (streamed model replies, MCP over SSE): the decoder
+## never traps however the stream is cut, and gives the same events for
+## one piece as for many.
+@test fn fuzz_sse(data bytes, cuts List[int])
+    mut whole := sse.decoder()
+    mut a := whole.feed(data)
+    for e in whole.finish()
+        a.push(e)
+    mut parts := sse.decoder()
+    mut b := List[sse.Event]()
+    mut at := 0
+    for c in cuts
+        to := at + c.abs() % 64
+        if to > data.len()
+            break
+        for e in parts.feed(data[at..to])
+            b.push(e)
+        at = to
+    for e in parts.feed(data[at..])
+        b.push(e)
+    for e in parts.finish()
+        b.push(e)
+    assert_eq(a.len(), b.len())
+    for i in 0..a.len()
+        assert_eq(a[i].data, b[i].data)
+
+## Token counts in model replies (quotas and usage logs), whole, streamed
+## as events, or as JSON lines.
+@test fn fuzz_ai_usage(body bytes, kind int)
+    ctype := [
+        "application/json",
+        "text/event-stream",
+        "application/x-ndjson",
+        "text/plain",
+    ][kind.abs() % 4]
+    u := ai.usage_of(ctype, body)
+    assert(u.input >= 0 or not u.found)
+    if text := body.to_str()
+        _ := ai.of_text(text)
+
+## MCP JSON-RPC messages through the gateway: reading the calls, filtering
+## tool lists and rewriting events never trap.
+@test fn fuzz_mcp(text str, name str)
+    doc := parse_json(text) else return
+    _ := ai.calls_of(doc)
+    tools := ai.tools_of([])
+    _ := ai.filter_doc(doc, tools)
+    ev := sse.Event(name: name, data: text, id: "", retry: -1)
+    _ := ai.rewrite_event(ev, tools, "/mcp", ai.new_sessions(), "")
+
+## AI crawler controls: user agents and published IP range files.
+@test fn fuzz_crawlers(ua str, ranges str)
+    _ := ai.crawler_of(ua)
+    for r in ai.parse_ranges(ranges)
+        assert(r.0 != "")
+
+## h2c by `Upgrade`: any `HTTP2-Settings` value and request headers turn
+## into settings bytes or none, and into HTTP/2 fields, without trapping.
+@test fn fuzz_h2c_upgrade(settings str, names List[str], values List[str])
+    mut hs := [
+        msg.Header(name: "upgrade", value: "h2c"),
+        msg.Header(name: "connection", value: "Upgrade, HTTP2-Settings"),
+        msg.Header(name: "http2-settings", value: settings),
+    ]
+    for i, n in names.enumerate()
+        hs.push(msg.Header(name: n.to_lower(), value: if i < values.len() then values[i] else ""))
+    req := msg.Request(
+        method: "GET",
+        target: "/",
+        path: "/",
+        query: "",
+        version: "HTTP/1.1",
+        headers: hs,
+    )
+    if got := server.h2c_settings(req)
+        assert(got.len() % 6 == 0)
+    _ := server.h2_fields(req)
+
+## Redis replies (`provider redis`): any bytes read as a reply never trap.
+@test fn fuzz_redis_reply(data bytes)
+    _ := server.resp_reply(data) else return
+
+## Container labels (`provider docker`): the configuration made from any
+## labels is empty or a file that parses, so one container can't break
+## the routes of the others.
+@test fn fuzz_docker_labels(host str, path str, port str, ip str, state str)
+    mut labels := Json.Obj([])
+    labels.set("allium.host", Json.Str(host))
+    if path != ""
+        labels.set("allium.path", Json.Str(path))
+    labels.set("allium.port", Json.Str(port))
+    mut net := Json.Obj([])
+    net.set("IPAddress", Json.Str(ip))
+    mut nets := Json.Obj([])
+    nets.set("bridge", net)
+    mut ns := Json.Obj([])
+    ns.set("Networks", nets)
+    mut c := Json.Obj([])
+    c.set("Labels", labels)
+    c.set("State", Json.Str(state))
+    c.set("NetworkSettings", ns)
+    text := server.docker_config([c])
+    if text != ""
+        _ := config.parse(text, "docker") else err
+            unreachable("labels made a configuration that does not parse:\n{text}\n{err}")
+
+## Kubernetes Ingresses (`provider kubernetes`): the same for any rule.
+@test fn fuzz_kube_ingress(ns str, host str, path str, svc str, port int, kind str)
+    mut svcj := Json.Obj([])
+    svcj.set("name", Json.Str(svc))
+    mut portj := Json.Obj([])
+    portj.set("number", Json.Num(port.to_float()))
+    svcj.set("port", portj)
+    mut backend := Json.Obj([])
+    backend.set("service", svcj)
+    mut p := Json.Obj([])
+    p.set("path", Json.Str(path))
+    p.set("pathType", Json.Str(kind))
+    p.set("backend", backend)
+    mut http := Json.Obj([])
+    http.set("paths", Json.Arr([p]))
+    mut rule := Json.Obj([])
+    rule.set("host", Json.Str(host))
+    rule.set("http", http)
+    mut spec := Json.Obj([])
+    spec.set("rules", Json.Arr([rule]))
+    mut meta := Json.Obj([])
+    meta.set("namespace", Json.Str(ns))
+    meta.set("name", Json.Str("web"))
+    mut ing := Json.Obj([])
+    ing.set("metadata", meta)
+    ing.set("spec", spec)
+    text := server.kube_config([ing])
+    if text != ""
+        _ := config.parse(text, "kubernetes") else err
+            unreachable("an ingress made a configuration that does not parse:\n{text}\n{err}")
+
+## The admin API's `POST /config` body and an HTTP provider's answer, JSON
+## or text: read or refused, never trapped on.
+@test fn fuzz_admin_body(body str)
+    if got := server.config_of_body(body, "admin")
+        assert(got.0.sites.len() >= 0)
+    else err
+        assert(err != "")
+    _ := server.provided_from(body, "http://provider") else return
+
+## PEM certificate chains and the DER read for OCSP stapling never trap.
+@test fn fuzz_ocsp_der(der bytes, pem str)
+    _ := server.leaf_info(der)
+    _ := server.issuer_key(der)
+    for c in server.pem_certs(pem)
+        _ := server.leaf_info(c)
+
+## QUIC Initial packets: any datagram's header protection and payload
+## decryption fail cleanly or give frames that are read without trapping;
+## and an Initial this server protects is split, opened and read back the
+## same.
+@test fn fuzz_quic_initial(d bytes, payload bytes, dcid bytes, pn int)
+    for h in quic.split_datagram(d, 8) else List[quic.Header]()
+        if h.kind != quic.Kind.Initial
+            continue
+        keys, _ := quic.initial_keys(h.dcid)
+        o := quic.unprotect(d, h, keys, -1) else continue
+        _ := quic.parse_frames(o.payload) else continue
+    id := if dcid.len() > 20 then dcid[0..20] else dcid
+    body := if payload.len() < 4 then payload + b"\x00\x00\x00\x00" else payload
+    n := pn.abs() % 1073741824
+    mut head := [0xc3.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), 1.to_u8(), id.len().to_u8()]
+    head.push_bytes(id)
+    head.push(0)
+    head.push(0)
+    quic.put_varint(mut head, 4 + body.len() + 16)
+    for i in 0..4
+        head.push(((n >> (8 * (3 - i))) & 255).to_u8())
+    keys, _ := quic.initial_keys(id)
+    pkt := quic.protect(bytes.from_list(head), 4, n, body, keys)
+    hs := quic.split_datagram(pkt, 8) else err
+        unreachable("our own Initial does not split: {err}")
+    assert_eq(hs.len(), 1)
+    o := quic.unprotect(pkt, hs[0], keys, n - 1) else err
+        unreachable("our own Initial does not open: {err}")
+    assert_eq(o.pn, n)
+    assert_eq(o.payload, body)
+
+## Automatic HTTPS: certificates and keys from a CA or the disk, and the
+## renewal state Allium keeps beside them, read or refused.
+@test fn fuzz_acme_files(der bytes, text str)
+    if info := stdacme.cert_info_der(der)
+        _ := acme.renewal_time(info, none, 0.5)
+    else err
+        assert("{err}" != "")
+    if c := stdacme.cert_info(text)
+        assert(c.not_after >= 0 or c.not_after < 0)
+    else err
+        assert("{err}" != "")
+    _ := stdacme.key_from_pem(text) else b""
+    _ := stdacme.pem_blocks(text, "CERTIFICATE")
+    j := parse_json(text) else return
+    _ := acme.State.from_json(j) else return
+
+## A head found by scanning as it arrives, piece by piece, ends where a
+## scan of the whole finds it.
+@test fn fuzz_http1_head_end(data bytes, cuts List[int])
+    whole := http1.head_end(data)
+    mut from := 0
+    mut at := 0
+    for c in cuts
+        at = at + c.abs() % 16
+        if at > data.len()
+            break
+        got := http1.head_end_from(data[0..at], from)
+        if end := got.0
+            assert_eq(whole, end)
+            return
+        from = got.1
+    got := http1.head_end_from(data, from)
+    assert_eq(got.0, whole)
+
+## A DATA frame's start, read before its payload has arrived, agrees with
+## the whole frame: the same header length and payload length.
+@allow("expr.match.3") @test fn fuzz_h3_data_start(data bytes)
+    start := h3.data_start(data) else return
+    used, n := start
+    assert(used >= 2 and n >= 0)
+    if data.len() < used + n
+        return
+    next := h3.next_frame(data) else return
+    f, took := next else return
+    assert_eq(took, used + n)
+    match f
+        h3.H3Frame.Data(p) => assert_eq(p.len(), n)
+        _ => assert(false)

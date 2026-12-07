@@ -1,0 +1,1 @@
+=example.com\n    proxy_protocol on\n    respond 200 "secure"\n\n:8081\n    proxy_protocol on\n    respond 200 "a"\n\nhttp://b.example:8081\n    respond 200 "b"\n

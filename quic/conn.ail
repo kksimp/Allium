@@ -6,8 +6,23 @@
 ## carries stream data both ways within flow control. The application
 ## reads what arrives with `take_events` and writes with `send`.
 ##
-## Not built yet: connection migration and more than one connection id,
-## key updates by the client, Retry, 0-RTT and stateless resets.
+## Key updates (RFC 9001 6): Allium follows a client's update to the next
+## generation of 1-RTT keys, and starts one itself after
+## `KEY_UPDATE_PACKETS` packets in a key phase, well within AES-GCM's
+## confidentiality limit (RFC 9001 6.6).
+##
+## Connection migration (RFC 9000 9): Allium gives the client spare
+## connection ids, and when the client's packets come from a new address
+## it follows them there, checks the new path with PATH_CHALLENGE (sending
+## at most three times what arrived until the answer comes), and uses a
+## new id of the client's when it has one. Probes from another address
+## are answered there without moving.
+##
+## Every id Allium gives out has a stateless reset token made from it
+## (retry.ail), so the server loop can tell a client whose connection it
+## no longer has.
+##
+## Not built yet: 0-RTT, and a server preferred address.
 use std.crypto
 
 ## The number spaces (RFC 9000 12.3), and their TLS levels.
@@ -27,8 +42,37 @@ BIDI_STREAMS := 100
 ## The idle timeout Allium announces (RFC 9000 10.1).
 IDLE_MS := 30000
 
+## The handshake bytes Allium buffers from a client in one number space:
+## enough for a ClientHello and a client certificate chain, and no more,
+## so a client can't make it hold much (RFC 9000 7.5).
+CRYPTO_MAX := 65536
+
+## The QUIC error for CRYPTO data past that (RFC 9000 20.1).
+pub CRYPTO_BUFFER_EXCEEDED := 13
+
+## The datagram size a path MTU probe tries (RFC 9000 14.3, RFC 8899):
+## what fits a 1500-byte Ethernet MTU under IPv6 and UDP headers.
+pub PROBE_SIZE := 1452
+
+## Probes of one size sent before Allium keeps the smaller size.
+PROBE_TRIES := 3
+
 ## Datagrams sent per `poll` at most.
 POLL_MAX := 64
+
+## Packets Allium sends in one key phase before it updates the keys (RFC
+## 9001 6.6: AES-GCM's limit is 2^23).
+pub KEY_UPDATE_PACKETS := 4194304
+
+## The QUIC error for a key update that breaks the rules (RFC 9001 6).
+pub KEY_UPDATE_ERROR := 14
+
+## How many connection ids of the client's Allium keeps, and gives the
+## client of its own at most (active_connection_id_limit, RFC 9000 5.1.1).
+CID_LIMIT := 4
+
+## The QUIC error for more connection ids than the limit (RFC 9000 20.1).
+pub CONNECTION_ID_LIMIT_ERROR := 9
 
 ## One number space.
 struct Space
@@ -47,7 +91,7 @@ struct Space
     discarded bool = false
 
 fn space() Space
-    Space(recv: Received(), rec: recovery(), crypto_in: reassembly(16777216))
+    Space(recv: Received(), rec: recovery(), crypto_in: reassembly(CRYPTO_MAX))
 
 ## One stream.
 struct Stream
@@ -103,7 +147,7 @@ pub struct Conn
     next_uni int = 3
     ## Anti-amplification (RFC 9000 8.1): until the client's address is
     ## validated, at most three times what it sent.
-    validated bool = false
+    pub validated bool = false
     bytes_in int = 0
     bytes_out int = 0
     ## The handshake finished (Finished verified), and HANDSHAKE_DONE sent.
@@ -114,13 +158,63 @@ pub struct Conn
     last_active int = 0
     ## Why the connection failed, for the log.
     pub error str = ""
+    ## 1-RTT key updates (RFC 9001 6): the suite, the current key phase and
+    ## the traffic secrets of its keys; the receive keys of the phase
+    ## before (for packets sent before the update) and of the next one; the
+    ## first packet number received in this phase (-1 while Allium started
+    ## the update and the client has not answered yet), and the first sent.
+    suite str = ""
+    phase int = 0
+    rx_secret bytes = b""
+    tx_secret bytes = b""
+    prev_rx Keys? = none
+    next_rx Keys? = none
+    phase_pn int = 0
+    phase_tx_pn int = 0
+    ## Key updates so far, from either side.
+    pub key_updates int = 0
+    ## Connection ids (RFC 9000 5.1): Allium's (sequence number and id; the
+    ## first is `scid`), new ones and retired ones the server loop has not
+    ## taken yet, the client's spare ones, and the sequence number of the
+    ## client's id in use (`dcid`).
+    our_cids List[(int, bytes)] = []
+    ## The key of the stateless reset tokens of Allium's ids.
+    tokens TokenKey
+    next_cid_seq int = 1
+    new_cids List[bytes] = []
+    gone_cids List[bytes] = []
+    peer_cids List[(int, bytes)] = []
+    dcid_seq int = 0
+    ## Path validation (RFC 9000 8.2): the PATH_CHALLENGE data sent on the
+    ## client's new path until its PATH_RESPONSE comes, and datagrams for
+    ## addresses other than `peer` (answers to probes).
+    challenge bytes = b""
+    probes List[(str, bytes)] = []
+    ## The client moved to a new address this many times.
+    pub migrations int = 0
+    ## Path MTU discovery (RFC 8899, packetization layer): the largest
+    ## datagram Allium sends on this path, the packet number of the probe
+    ## in flight (-1 for none), and how many probes were lost.
+    pub mtu int = 1200
+    probe_pn int = -1
+    probe_tries int = 0
 
 ## A connection for the client whose first Initial is `h`, from `peer`,
 ## answered with the certificates of TLS listener `l` and offering the
-## application `protocols` (`["h3"]`).
-pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) Conn ! QuicError
+## application `protocols` (`["h3"]`). `retried` is what the Initial's
+## Retry token said, when it came after a Retry: the client's address is
+## then validated, and the handshake names both ids (RFC 9000 7.3).
+pub fn accept(
+    l net.Listener,
+    h Header,
+    peer str,
+    protocols List[str],
+    retried Retried?,
+    tokens TokenKey,
+    now int,
+) Conn ! QuicError
     scid := crypto.random_bytes(CID_LEN)
-    p := Params(
+    mut p := Params(
         original_dcid: h.dcid,
         initial_scid: scid,
         max_idle_timeout_ms: IDLE_MS,
@@ -131,8 +225,12 @@ pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) 
         stream_data_uni: STREAM_WINDOW,
         max_streams_bidi: BIDI_STREAMS,
         max_streams_uni: 16,
-        disable_migration: true,
+        active_cid_limit: CID_LIMIT,
+        stateless_reset_token: reset_token(tokens, scid),
     )
+    if r := retried
+        p.original_dcid = r.odcid
+        p.retry_scid = r.retry_scid
     tls := net.quic_tls(l, protocols, params_bytes(p)) else err
         return qerr(INTERNAL_ERROR, "{err}")
     mut spaces := [space(), space(), space()]
@@ -148,10 +246,17 @@ pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) 
         spaces: spaces,
         peer_params: Params(),
         last_active: now,
+        validated: retried != none,
+        our_cids: [(0, scid)],
+        tokens: tokens,
     )
 
 ## Handles one datagram from the client at `now` (microseconds).
-@allow("expr.match.3") pub fn Conn.on_datagram(mut self, d bytes, now int)
+pub fn Conn.on_datagram(mut self, d bytes, now int)
+    self.on_datagram_from(d, self.peer, now)
+
+## Handles one datagram from address `from` at `now` (microseconds).
+@allow("expr.match.3") pub fn Conn.on_datagram_from(mut self, d bytes, from str, now int)
     if self.closed
         return
     self.bytes_in += d.len()
@@ -163,7 +268,11 @@ pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) 
         if self.spaces[sp].discarded
             continue
         keys := self.spaces[sp].rx else continue
-        o := unprotect(d, h, keys, self.spaces[sp].recv.largest()) else continue
+        mut o := Opened(first: 0, pn: 0, payload: b"")
+        if sp == APP
+            o = self.open_app(d, h, keys) else continue
+        else
+            o = unprotect(d, h, keys, self.spaces[sp].recv.largest()) else continue
         if not self.spaces[sp].recv.add(o.pn)
             continue
         self.last_active = now
@@ -175,6 +284,15 @@ pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) 
         frames := parse_frames(o.payload) else err
             self.fail(err)
             return
+        if from != self.peer
+            if sp != APP or not self.done
+                continue
+            if frames.all(|f| probing(f))
+                # A probe of another path: answered there (RFC 9000 9.1).
+                self.answer_probe(from, frames, now)
+                continue
+            if o.pn == self.spaces[APP].recv.largest()
+                self.migrate(from, d.len(), now)
         mut eliciting := false
         for f in frames
             match f
@@ -190,6 +308,230 @@ pub fn accept(l net.Listener, h Header, peer str, protocols List[str], now int) 
                 return
             if self.closed
                 return
+
+## Opens 1-RTT packet `h` (current receive keys `k`) by its key phase: the
+## current keys, the keys before the last update for a packet sent before
+## it, or the next keys, which means the client updated its keys and
+## Allium follows (RFC 9001 6.2, 6.3). A packet no keys open is dropped.
+fn Conn.open_app(mut self, d bytes, h Header, k Keys) Opened ! QuicError
+    m := unmask(d, h, k, self.spaces[APP].recv.largest())?
+    if ((m.first >> 2) & 1) == self.phase
+        o := open_packet(d, h, m, k)?
+        if self.phase_pn < 0
+            self.phase_pn = m.pn
+        return o
+    if self.phase_pn < 0 or m.pn < self.phase_pn
+        old := self.prev_rx else return bad_packet("a key phase with no keys")
+        return open_packet(d, h, m, old)
+    next := self.next_rx else return bad_packet("a key update before the handshake is done")
+    if not self.done
+        return bad_packet("a key update before the handshake is done")
+    o := open_packet(d, h, m, next)?
+    self.update_keys(m.pn)
+    o
+
+## Moves to the next generation of 1-RTT keys, both ways. `first_pn` is
+## the first packet number received in the new phase, or -1 when Allium
+## starts the update.
+fn Conn.update_keys(mut self, first_pn int)
+    rx := self.spaces[APP].rx else return
+    tx := self.spaces[APP].tx else return
+    next := self.next_rx else return
+    self.prev_rx = rx
+    self.spaces[APP].rx = next
+    self.rx_secret = next_secret(self.suite, self.rx_secret)
+    self.next_rx = updated_keys(next, next_secret(self.suite, self.rx_secret))
+    self.tx_secret = next_secret(self.suite, self.tx_secret)
+    self.spaces[APP].tx = updated_keys(tx, self.tx_secret)
+    self.phase = 1 - self.phase
+    self.phase_pn = first_pn
+    self.phase_tx_pn = self.spaces[APP].next_pn
+    self.key_updates += 1
+
+## The datagram size to probe for: `PROBE_SIZE`, or the client's
+## max_udp_payload_size when that is smaller.
+fn Conn.probe_target(self) int
+    theirs := self.peer_params.max_udp_payload
+    if theirs < PROBE_SIZE
+        return theirs
+    PROBE_SIZE
+
+## A PING padded to the probe size (RFC 9000 14.4), when the handshake is
+## done, the path is validated, no probe is in flight, a larger size is
+## worth trying and the congestion window has room; none otherwise.
+fn Conn.mtu_probe(mut self, now int) bytes?
+    target := self.probe_target()
+    if not self.done or not self.validated or self.closing != none
+        return none
+    if self.probe_pn >= 0 or self.probe_tries >= PROBE_TRIES or target <= self.mtu
+        return none
+    if not self.spaces[APP].rec.can_send(target)
+        return none
+    pad := target - self.overhead(APP) - 1
+    pn := self.spaces[APP].next_pn
+    pkt := self.packet(APP, [Frame.Ping, Frame.Padding(pad)], 0, now)
+    last := self.spaces[APP].rec.sent.len() - 1
+    if last >= 0 and self.spaces[APP].rec.sent[last].pn == pn
+        mut s := self.spaces[APP].rec.sent[last]
+        s.probe = true
+        self.spaces[APP].rec.sent[last] = s
+    self.probe_pn = pn
+    pkt
+
+## Starts a key update once `KEY_UPDATE_PACKETS` went out in this phase,
+## and only after the client acknowledged one of them (RFC 9001 6.1).
+fn Conn.maybe_update_keys(mut self)
+    if not self.done or self.phase_pn < 0
+        return
+    if self.spaces[APP].next_pn - self.phase_tx_pn < KEY_UPDATE_PACKETS
+        return
+    if self.spaces[APP].rec.largest_acked < self.phase_tx_pn
+        return
+    self.update_keys(-1)
+
+## Frames that may probe a path without moving the connection to it
+## (RFC 9000 9.1).
+@allow("expr.match.3") fn probing(f Frame) bool
+    match f
+        Frame.PathChallenge(_) => true
+        Frame.PathResponse(_) => true
+        Frame.NewConnectionId(_, _, _, _) => true
+        Frame.Padding(_) => true
+        _ => false
+
+## Answers the PATH_CHALLENGEs of a probe from `from`, on that path, in a
+## datagram padded to 1200 bytes (RFC 9000 8.2.2).
+@allow("expr.match.3") fn Conn.answer_probe(mut self, from str, frames List[Frame], now int)
+    mut out := List[Frame]()
+    for f in frames
+        match f
+            Frame.PathChallenge(data) => out.push(Frame.PathResponse(data))
+            Frame.NewConnectionId(seq, prior, cid, _) =>
+                self.on_new_cid(seq, prior, cid) else err
+                    self.fail(err)
+                    return
+            _ => continue
+    if out.len() == 0
+        return
+    pad := MAX_DATAGRAM - self.overhead(APP) - frames_bytes(out).len()
+    if pad > 0
+        out.push(Frame.Padding(pad))
+    self.probes.push((from, self.packet(APP, out, 0, now)))
+
+## Moves the connection to the client's new address `from` (RFC 9000 9.3):
+## until the new path is validated Allium sends at most three times what
+## arrived on it, and it starts congestion control again unless only the
+## port changed (a NAT rebinding, 9.4). The client's next id is used on the
+## new path when there is one (9.5).
+fn Conn.migrate(mut self, from str, size int, now int)
+    if host_of(from) != host_of(self.peer)
+        rtt := Rtt()
+        self.spaces[APP].rec.rtt = rtt
+        self.spaces[APP].rec.cwnd = 12000
+        self.spaces[APP].rec.ssthresh = VARINT_MAX
+        self.spaces[APP].rec.recovery_start = -1
+    self.peer = from
+    self.migrations += 1
+    # A new path: its MTU is found again.
+    self.mtu = MAX_DATAGRAM
+    self.probe_pn = -1
+    self.probe_tries = 0
+    self.validated = false
+    self.bytes_in = size
+    self.bytes_out = 0
+    self.challenge = crypto.random_bytes(8)
+    self.spaces[APP].queue.push(Frame.PathChallenge(self.challenge))
+    if self.peer_cids.len() > 0
+        next := self.peer_cids[0]
+        self.peer_cids.remove_at(0)
+        self.spaces[APP].queue.push(Frame.RetireConnectionId(self.dcid_seq))
+        self.dcid = next.1
+        self.dcid_seq = next.0
+
+## The host part of an address `host:port` or `[v6]:port`.
+fn host_of(addr str) str
+    i := addr.rfind(":") else return addr
+    addr.slice(0, i)
+
+## A NEW_CONNECTION_ID from the client (RFC 9000 19.15): kept as a spare,
+## and the ids before `prior` retired, the one in use included.
+fn Conn.on_new_cid(mut self, seq int, prior int, cid bytes) ! QuicError
+    if prior > seq
+        return qerr(FRAME_ENCODING_ERROR, "retire_prior_to past the sequence number")
+    if seq < self.dcid_seq or self.peer_cids.any(|p| p.0 == seq)
+        # Already seen, or already retired.
+        if seq < self.dcid_seq
+            self.spaces[APP].queue.push(Frame.RetireConnectionId(seq))
+        return
+    if seq == self.dcid_seq
+        return
+    self.peer_cids.push((seq, cid))
+    mut keep := List[(int, bytes)]()
+    for p in self.peer_cids
+        if p.0 < prior
+            self.spaces[APP].queue.push(Frame.RetireConnectionId(p.0))
+        else
+            keep.push(p)
+    self.peer_cids = keep
+    if self.dcid_seq < prior
+        if self.peer_cids.len() == 0
+            return qerr(PROTOCOL_VIOLATION, "every connection id retired")
+        self.spaces[APP].queue.push(Frame.RetireConnectionId(self.dcid_seq))
+        next := self.peer_cids[0]
+        self.peer_cids.remove_at(0)
+        self.dcid = next.1
+        self.dcid_seq = next.0
+    if self.peer_cids.len() + 1 > CID_LIMIT
+        return qerr(CONNECTION_ID_LIMIT_ERROR, "more than {CID_LIMIT} connection ids")
+
+## A RETIRE_CONNECTION_ID from the client: that id of Allium's goes, and a
+## new one takes its place (RFC 9000 19.16).
+fn Conn.on_retire_cid(mut self, seq int) ! QuicError
+    if seq >= self.next_cid_seq
+        return qerr(PROTOCOL_VIOLATION, "retiring connection id {seq}, never issued")
+    mut keep := List[(int, bytes)]()
+    mut found := false
+    for p in self.our_cids
+        if p.0 == seq
+            self.gone_cids.push(p.1)
+            found = true
+        else
+            keep.push(p)
+    self.our_cids = keep
+    if found
+        self.issue_cid()
+
+## Gives the client a new connection id of Allium's.
+fn Conn.issue_cid(mut self)
+    cid := crypto.random_bytes(CID_LEN)
+    seq := self.next_cid_seq
+    self.next_cid_seq += 1
+    self.our_cids.push((seq, cid))
+    self.new_cids.push(cid)
+    self.spaces[APP].queue.push(Frame.NewConnectionId(
+        seq: seq,
+        retire_prior_to: 0,
+        cid: cid,
+        reset_token: reset_token(self.tokens, cid),
+    ))
+
+## Allium's connection ids issued and retired since the last call, for the
+## server loop to route packets by.
+pub fn Conn.take_cids(mut self)(List[bytes], List[bytes])
+    out := (self.new_cids, self.gone_cids)
+    self.new_cids = []
+    self.gone_cids = []
+    out
+
+## Every connection id of Allium's still in use.
+pub fn Conn.cids(self) List[bytes]
+    self.our_cids.map(|p| p.1)
+
+## Datagrams for addresses other than `peer`: (address, datagram).
+pub fn Conn.take_probes(mut self) List[(str, bytes)]
+    out := self.probes
+    self.probes = []
+    out
 
 @allow("expr.match.3") fn space_of(k Kind) int
     match k
@@ -231,11 +573,18 @@ pub fn Conn.close(mut self, code int, reason str)
                 self.done,
                 now,
             )
+            if self.probe_pn >= 0 and sp == APP and r.acked.any(|p| p.pn == self.probe_pn)
+                # The probe arrived: the path carries datagrams that large.
+                self.mtu = self.probe_target()
+                self.probe_pn = -1
             self.requeue(sp, r.lost)
         Frame.Crypto(off, data) =>
             if sp == APP
                 return true
-            got := self.spaces[sp].crypto_in.add(off, data, false)?
+            got := self.spaces[sp].crypto_in.add(off, data, false) else err
+                if off + data.len() > CRYPTO_MAX
+                    return qerr(CRYPTO_BUFFER_EXCEEDED, "more than {CRYPTO_MAX} bytes of handshake")
+                return err
             if got.len() > 0
                 self.feed(sp, got)?
         Frame.Stream(id, off, data, fin) => self.on_stream(sp, id, off, data, fin)?
@@ -268,6 +617,13 @@ pub fn Conn.close(mut self, code int, reason str)
                     st.max_send = n
                     self.streams[id] = st
         Frame.PathChallenge(data) => self.spaces[sp].queue.push(Frame.PathResponse(data))
+        Frame.PathResponse(data) =>
+            if self.challenge.len() > 0 and data == self.challenge
+                # The client answered on its new path: it is validated.
+                self.challenge = b""
+                self.validated = true
+        Frame.NewConnectionId(seq, prior, cid, _) => self.on_new_cid(seq, prior, cid)?
+        Frame.RetireConnectionId(seq) => self.on_retire_cid(seq)?
         Frame.ConnectionClose(_, _, _, reason) =>
             self.error = "the client closed the connection: {reason}"
             self.closed = true
@@ -296,15 +652,28 @@ fn Conn.feed(mut self, sp int, data bytes) ! QuicError
             w := q.secret(pair.0, true)
             if w.len() > 0
                 self.spaces[s].tx = keys_from(suite, w)
+                if s == APP
+                    self.suite = suite
+                    self.tx_secret = w
         if self.spaces[s].rx == none
             r := q.secret(pair.0, false)
             if r.len() > 0
-                self.spaces[s].rx = keys_from(suite, r)
+                k := keys_from(suite, r)
+                self.spaces[s].rx = k
+                if s == APP
+                    self.rx_secret = r
+                    self.next_rx = updated_keys(k, next_secret(suite, r))
     if q.done() and not self.done
         self.done = true
         self.peer_params = parse_client_params(q.peer_params())?
         self.max_data_peer = self.peer_params.initial_max_data
         self.spaces[APP].queue.push(Frame.HandshakeDone)
+        # Spare connection ids, for the client to move with (RFC 9000 5.1.1).
+        mut n := self.peer_params.active_cid_limit
+        if n > CID_LIMIT
+            n = CID_LIMIT
+        for _ in 1..n
+            self.issue_cid()
         # The handshake is confirmed: Handshake keys go (RFC 9001 4.9.2).
         self.discard(HANDSHAKE)
 
@@ -378,6 +747,20 @@ pub fn Conn.unsent(self, id int) int
     st := self.streams.get(id) else return 0
     st.out.len()
 
+## Whether everything written was sent and acknowledged: no stream data
+## or end waiting, and nothing in flight.
+pub fn Conn.quiet(self) bool
+    for id in self.streams.keys()
+        st := self.streams.get(id) else continue
+        if st.out.len() > 0 or (st.fin and not st.fin_sent)
+            return false
+    self.spaces[APP].rec.in_flight == 0
+
+## Asks the client to stop sending on stream `id` (STOP_SENDING with
+## `code`): Allium answered without the rest of the request.
+pub fn Conn.stop_sending(mut self, id int, code int)
+    self.spaces[APP].queue.push(Frame.StopSending(id: id, code: code))
+
 ## Forgets a stream both sides are done with.
 pub fn Conn.forget(mut self, id int)
     if st := self.streams.get(id)
@@ -393,13 +776,26 @@ pub fn Conn.take_events(mut self) List[Event]
 ## Puts the frames of lost packets back to be sent again.
 fn Conn.requeue(mut self, sp int, lost List[Sent])
     for p in lost
+        if p.probe
+            # The path did not carry a datagram that large.
+            self.probe_pn = -1
+            self.probe_tries += 1
+            continue
         for f in p.frames
             self.spaces[sp].queue.push(f)
+
+## The idle timeout in microseconds: the shorter of Allium's and the
+## client's, when the client announced one (RFC 9000 10.1).
+fn Conn.idle_us(self) int
+    theirs := self.peer_params.max_idle_timeout_ms
+    if theirs > 0 and theirs < IDLE_MS
+        return theirs * 1000
+    IDLE_MS * 1000
 
 ## When something must happen next (a loss or probe timer, or the idle
 ## timeout), in microseconds; -1 for nothing.
 pub fn Conn.timeout(self) int
-    mut t := self.last_active + IDLE_MS * 1000
+    mut t := self.last_active + self.idle_us()
     for sp in 0..3
         s := self.spaces[sp]
         if s.discarded or s.tx == none
@@ -414,7 +810,7 @@ pub fn Conn.timeout(self) int
 
 ## Runs the timers that are due at `now`.
 pub fn Conn.on_timer(mut self, now int)
-    if now >= self.last_active + IDLE_MS * 1000
+    if now >= self.last_active + self.idle_us()
         self.error = "idle"
         self.closed = true
         return
@@ -432,7 +828,7 @@ pub fn Conn.on_timer(mut self, now int)
             self.spaces[sp].rec.pto_count += 1
             mut again := List[Frame]()
             for p in self.spaces[sp].rec.sent
-                if p.ack_eliciting
+                if p.ack_eliciting and not p.probe
                     again.extend(p.frames)
             if again.len() == 0
                 again.push(Frame.Ping)
@@ -447,6 +843,10 @@ pub fn Conn.poll(mut self, now int) List[bytes]
         out.push(self.close_datagram(close, now))
         self.closed = true
         return out
+    self.maybe_update_keys()
+    if probe := self.mtu_probe(now)
+        out.push(probe)
+        self.bytes_out += probe.len()
     while out.len() < POLL_MAX
         d := self.datagram(now)
         if d.len() == 0
@@ -478,7 +878,7 @@ fn Conn.close_datagram(mut self, close Frame, now int) bytes
 ## The next datagram: a packet from each space that has something to send,
 ## coalesced (RFC 9000 12.2). Empty when nothing is due.
 fn Conn.datagram(mut self, now int) bytes
-    mut room := MAX_DATAGRAM
+    mut room := self.mtu
     if not self.validated
         allowed := 3 * self.bytes_in - self.bytes_out
         if allowed < room
@@ -550,7 +950,7 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
                 out.push(a)
                 size += n
                 self.spaces[sp].ack_due = false
-    if not self.spaces[sp].rec.can_send(MAX_DATAGRAM) and self.spaces[sp].rec.pto_count == 0
+    if not self.spaces[sp].rec.can_send(self.mtu) and self.spaces[sp].rec.pto_count == 0
         return out
     mut rest := List[Frame]()
     for f in self.spaces[sp].queue
@@ -631,7 +1031,7 @@ fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
     payload := frames_bytes(frames)
     mut head := List[u8]()
     if sp == APP
-        head.push((64 | 3).to_u8())
+        head.push((64 | (self.phase << 2) | 3).to_u8())
         head.push_bytes(self.dcid)
     else
         t := if sp == INITIAL then 0 else 2

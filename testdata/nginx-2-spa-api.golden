@@ -7,6 +7,7 @@ http://app.example.com
     root /srv/app/dist
     max_body 10mb
     try {path}, {path}/, /index.html
+    files
     /api/*
         proxy -> api
             strip_prefix /api/
@@ -17,6 +18,11 @@ http://app.example.com
         # nginx checks this regex location before the prefix /api/; copied here to keep that order
         ~* \.(js|css|png|svg|woff2)$
             expires 365d
+            files
+            try off
     ~* \.(js|css|png|svg|woff2)$
         expires 365d
-    files
+        try off
+    # nginx redirects /api to /api/, the location that passes it on
+    /api
+        redirect -> /api/{query_suffix} 301

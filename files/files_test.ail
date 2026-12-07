@@ -30,8 +30,20 @@ fn site(dir str) !
 fn opts(dir str) Options
     Options(root: dir, hide: ["*.bak"])
 
+## Serves `r`, following internal redirects back to the same options (as
+## when one route serves the whole site).
 fn go(o Options, r msg.Request) msg.Reply
-    reply := serve(r, o, route.Vars(req: r))
+    mut at := r
+    mut reply := serve(at, o, route.Vars(req: at))
+    mut hops := 0
+    while reply.reroute != "" and hops < 10
+        to := reply.reroute
+        q := to.find("?") else -1
+        at.path = if q >= 0 then to.slice(0, q) else to
+        at.query = if q >= 0 then to.slice(q + 1, to.len()) else ""
+        at.target = to
+        reply = serve(at, o, route.Vars(req: at))
+        hops += 1
     _ := match reply.body
         msg.Body.File(fd, p, off, n) =>
             fs.fd_close(fd)
@@ -134,6 +146,23 @@ fn go(o Options, r msg.Request) msg.Reply
     o.try = ["\{path}", "=418"]
     assert_eq(go(o, req("/nope", [])).status, 418)
 
+@needs(fs) @test fn indexes_and_the_last_try_are_internal_redirects()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    assert_eq(
+        serve(req("/sub/", []), o, route.Vars(req: req("/sub/", []))).reroute,
+        "/sub/index.html",
+    )
+    mut q := req("/sub/", [])
+    q.query = "a=1"
+    assert_eq(serve(q, o, route.Vars(req: q)).reroute, "/sub/index.html?a=1")
+    o.try = ["\{path}", "/index.php?\{query}"]
+    mut p := req("/pretty/url", [])
+    p.query = "x=2"
+    assert_eq(serve(p, o, route.Vars(req: p)).reroute, "/index.php?x=2")
+    assert_eq(serve(req("/a.txt", []), o, route.Vars(req: req("/a.txt", []))).reroute, "")
+
 @test fn range_headers_parse()
     assert_eq(parse_ranges("bytes=0-0", 5), [(0, 0)])
     assert_eq(parse_ranges("bytes=3-", 5), [(3, 4)])
@@ -152,3 +181,28 @@ fn go(o Options, r msg.Request) msg.Reply
     assert(not accepts("gzip;q=0", "gzip"))
     assert(accepts("*", "zstd"))
     assert_eq(esc("<a href='x'>&"), "&lt;a href=&#39;x&#39;&gt;&amp;")
+
+@needs(fs) @test fn the_open_file_cache_never_serves_a_stale_size()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    c := new_cache()
+    # Trusted for a minute, so a slow machine does not see entries expire.
+    c.valid.store(60000)
+    o.cache = c
+    assert_eq(go(o, req("/a.txt", [])).length, 10)
+    # A deploy replaces the file: its new size is sent at once.
+    fs.write_text("{dir}/a.new", "01234")?
+    fs.rename("{dir}/a.new", "{dir}/a.txt")?
+    assert_eq(go(o, req("/a.txt", [])).length, 5)
+    # A missing file stays missing while its entry is trusted...
+    assert_eq(go(o, req("/late.txt", [])).status, 404)
+    fs.write_text("{dir}/late.txt", "here")?
+    assert_eq(go(o, req("/late.txt", [])).status, 404)
+    # ...and is found at once without the cache.
+    o.cache = none
+    assert_eq(go(o, req("/late.txt", [])).status, 200)
+    # Hidden files are refused before the cache is asked.
+    o.cache = new_cache()
+    assert_eq(go(o, req("/.env", [])).status, 404)
+    assert_eq(go(o, req("/b.bak", [])).status, 404)

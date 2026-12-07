@@ -1,0 +1,118 @@
+## `allium trust` (Caddy's `caddy trust`): adds the local CA's root
+## certificate (`tls internal`, `localhost`) to this machine's trust store,
+## so browsers and command-line clients accept the certificates Allium
+## issues itself; `--remove` takes it out again. It runs the system's own
+## tool, which needs administrator rights:
+##
+## | System | How |
+## |---|---|
+## | macOS | `security add-trusted-cert` into the System keychain |
+## | Windows | `certutil -addstore Root` |
+## | Debian, Ubuntu, Alpine | a file in /usr/local/share/ca-certificates, then `update-ca-certificates` |
+## | Fedora, RHEL, Arch, SUSE | `trust anchor` (p11-kit) |
+##
+## Firefox keeps its own store on Linux; import the root there by hand.
+use config
+use server
+
+## The file name the root is installed under where a directory holds them.
+ANCHOR := "allium-local-ca.crt"
+
+## The kinds of system this command knows.
+enum Sys
+    Mac
+    Windows
+    Debian
+    P11
+
+fn trust(a args.Args) int
+    path := config_path(a)
+    mut c := config.Config()
+    if fs.exists(path)
+        c = config.load(path) else err
+            io.eprint("{err}")
+            return BAD_CONFIG
+    crt := server.ca_root_file(server.storage_root(c)) else err
+        io.eprint("allium trust: {err.msg}")
+        return BAD_CONFIG
+    remove := a.flag("remove")
+    sys := this_system() else
+        io.eprint("allium trust: no trust store tool found (update-ca-certificates or trust); add {crt} to your system's trust store by hand")
+        return NOT_YET
+    steps := trust_steps(sys, crt, remove)
+    if a.flag("dry-run")
+        for s in steps
+            print(s.join(" "))
+        return OK
+    for s in steps
+        got := proc.run(s[0], s.slice(1, s.len()), none, 120000) else err
+            io.eprint("allium trust: {s[0]}: {err}")
+            return BAD_CONFIG
+        if got.status != 0
+            io.eprint("allium trust: `{s.join(" ")}` failed ({got.status}): {got.err.trim()}")
+            io.eprint("allium trust: run it as an administrator (sudo allium trust)")
+            return BAD_CONFIG
+    if remove
+        print("allium: the local CA's root ({crt}) is no longer trusted")
+    else
+        print("allium: the local CA's root ({crt}) is now trusted by this machine")
+    OK
+
+## The system this runs on, by what it has.
+fn this_system() Sys?
+    if env.get("SystemRoot") != none or env.get("windir") != none
+        return Sys.Windows
+    if fs.exists("/System/Library/CoreServices")
+        return Sys.Mac
+    if proc.which("update-ca-certificates") != none
+        and fs.exists("/usr/local/share/ca-certificates")
+        return Sys.Debian
+    if proc.which("trust") != none
+        return Sys.P11
+    none
+
+## The commands that add (or remove) the root certificate file `crt`.
+fn trust_steps(sys Sys, crt str, remove bool) List[List[str]]
+    match sys
+        Sys.Mac =>
+            if remove
+                return [["security", "remove-trusted-cert", "-d", crt]]
+            [[
+                "security",
+                "add-trusted-cert",
+                "-d",
+                "-r",
+                "trustRoot",
+                "-k",
+                "/Library/Keychains/System.keychain",
+                crt,
+            ]]
+        Sys.Windows =>
+            if remove
+                return [["certutil", "-delstore", "Root", server.CA_NAME]]
+            [["certutil", "-addstore", "-f", "Root", crt]]
+        Sys.Debian =>
+            anchor := "/usr/local/share/ca-certificates/{ANCHOR}"
+            if remove
+                return [["rm", "-f", anchor], ["update-ca-certificates", "--fresh"]]
+            [["cp", crt, anchor], ["update-ca-certificates"]]
+        Sys.P11 =>
+            if remove
+                return [["trust", "anchor", "--remove", crt]]
+            [["trust", "anchor", "--store", crt]]
+
+@test fn trust_commands()
+    mac := trust_steps(Sys.Mac, "/s/root.crt", false)
+    assert_eq(mac[0][0..2], ["security", "add-trusted-cert"])
+    assert_eq(mac[0][mac[0].len() - 1], "/s/root.crt")
+    deb := trust_steps(Sys.Debian, "/s/root.crt", false)
+    assert_eq(deb, [
+        ["cp", "/s/root.crt", "/usr/local/share/ca-certificates/allium-local-ca.crt"],
+        ["update-ca-certificates"],
+    ])
+    assert_eq(
+        trust_steps(Sys.P11, "/s/root.crt", true),
+        [["trust", "anchor", "--remove", "/s/root.crt"]],
+    )
+    win := trust_steps(Sys.Windows, "C:/s/root.crt", false)
+    assert_eq(win[0], ["certutil", "-addstore", "-f", "Root", "C:/s/root.crt"])

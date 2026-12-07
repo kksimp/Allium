@@ -43,7 +43,7 @@ fn docker_value(base str) str ! Fail
 
 ## The configuration text for the containers in `list` (the API's
 ## answer to `GET /containers/json`).
-fn docker_config(list List[Json]) str
+pub fn docker_config(list List[Json]) str
     mut routes := List[DockerRoute]()
     for c in list
         if r := docker_route(c)
@@ -96,8 +96,9 @@ fn docker_route(c Json) DockerRoute?
         io.eprint("allium: docker {name}: allium.host {hosts} is not a list of site addresses")
         return none
     path := labels.str("allium.path") else ""
-    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]*$") else return none
-    if path != "" and not path_re.is_match(path)
+    path_re := regex.compile(r"^/[A-Za-z0-9._~!$&'()*+;=:@%/{}-]*$") else return none
+    path_ok := if _ := config.read_path_match(path) then true else false
+    if path != "" and (not path_re.is_match(path) or not path_ok)
         io.eprint("allium: docker {name}: allium.path {path} is not a route pattern")
         return none
     port := docker_port(c, labels) else
@@ -154,6 +155,8 @@ fn docker_ip(c Json, network str) str?
          "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.3"}}}},
         {"Names":["/api"],"State":"running","Labels":{"allium.host":"app.test:8080","allium.path":"/api/*","allium.port":"9000"},
          "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.4"}}}},
+        {"Names":["/star"],"State":"running","Labels":{"allium.host":"app.test:8080","allium.path":"/*a","allium.port":"9000"},
+         "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.5"}}}},
         {"Names":["/off"],"State":"running","Labels":{"allium.host":"off.test","allium.enable":"false"}},
         {"Names":["/evil"],"State":"running","Labels":{"allium.host":"x.test\n    root /etc"},
          "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.9"}}}}

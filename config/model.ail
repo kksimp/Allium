@@ -139,6 +139,9 @@ pub struct Target
     pub port int = 0
     pub path str = ""
     pub upstream str = ""
+    ## The Unix socket of an `h2c://unix:/path` or `grpc://unix:/path`
+    ## backend, else "".
+    pub socket str = ""
 
 impl ToJson for Target
 impl FromJson for Target
@@ -149,6 +152,8 @@ pub fn Target.text(self) str
         return self.upstream
     if self.scheme == "unix"
         return "unix:{self.path}"
+    if self.socket != ""
+        return "{self.scheme}://unix:{self.socket}"
     host := if self.host.contains(":") then "[{self.host}]" else self.host
     "{self.scheme}://{host}:{self.port}{self.path}"
 

@@ -1,0 +1,211 @@
+## How the Kubernetes provider (server/kube.ail) reaches the API server
+## (spec 3.8).
+##
+## - `provider kubernetes`, with no address, is Allium running in a pod: the
+##   API server at `KUBERNETES_SERVICE_HOST:KUBERNETES_SERVICE_PORT` over
+##   HTTPS, with the pod's service-account token and CA
+##   (`/var/run/secrets/kubernetes.io/serviceaccount`). The certificate is
+##   checked for `kubernetes.default.svc`, a name every API server
+##   certificate carries.
+## - `provider kubernetes https://HOST[:PORT]` is the API server over HTTPS;
+##   the service-account token and CA are used when the files exist.
+## - `provider kubernetes http://...` (or `unix:...`) is a plain endpoint,
+##   such as `kubectl proxy` beside Allium.
+##
+## The provider block's `token_file` names another bearer token file, and
+## its `tls_*` settings (as for backends) another CA, name or client
+## certificate. The token is read again at every poll, so a projected token
+## that the kubelet rotates is followed.
+use config
+use http1
+use proxy
+
+## Where a pod's service account is mounted.
+SA_DIR := "/var/run/secrets/kubernetes.io/serviceaccount"
+
+## The name the in-cluster API server certificate is checked for.
+IN_CLUSTER_NAME := "kubernetes.default.svc"
+
+KUBE_MS := 10000
+
+## The cluster domain when neither `cluster_domain` nor resolv.conf names
+## one.
+CLUSTER_DOMAIN := "cluster.local"
+
+## How to reach one API server.
+struct KubeApi
+    ## How it is named in messages.
+    name str
+    ## A plain endpoint's URL, without a trailing `/`; "" over HTTPS.
+    base str = ""
+    host str = ""
+    port int = 443
+    ## The bearer token, or "".
+    token str = ""
+    ## The provider block's settings (`tls_*`, `token_file`).
+    opts List[config.Setting] = []
+    ## The CA file to trust when the block names none: the service
+    ## account's, when mounted.
+    ca str = ""
+    ## The name to check when the block names none ("" for the host).
+    server_name str = ""
+    ## The cluster domain: services are `SERVICE.NAMESPACE.svc.DOMAIN`.
+    domain str = "cluster.local"
+
+## The API server that a `provider kubernetes` line names.
+fn kube_api(endpoint str, opts List[config.Setting]) KubeApi ! Fail
+    return kube_api_in(endpoint, opts, SA_DIR)
+
+fn kube_api_in(endpoint str, opts List[config.Setting], sa str) KubeApi ! Fail
+    mut api := KubeApi(name: "kubernetes {endpoint}", opts: opts)
+    api.domain = cluster_domain(opts, fs.read_text("/etc/resolv.conf") else "")
+    if endpoint == ""
+        host := env.get("KUBERNETES_SERVICE_HOST") else return Fail(msg: "kubernetes: no address is given and Allium is not running in a pod (KUBERNETES_SERVICE_HOST is not set)")
+        api.name = "kubernetes in-cluster"
+        api.host = host
+        api.port = (env.get("KUBERNETES_SERVICE_PORT") else "443").to_int() else 443
+        api.server_name = IN_CLUSTER_NAME
+    elif rest := endpoint.strip_prefix("https://")
+        hp := rest.split("/")[0]
+        if hp.starts_with("[")
+            end := hp.find("]") else return Fail(msg: "kubernetes address {endpoint}: unclosed [")
+            api.host = hp.slice(1, end)
+            if p := hp.slice(end + 1).strip_prefix(":")
+                api.port = p.to_int() else return Fail(msg: "kubernetes address {endpoint}: bad port")
+        elif colon := hp.rfind(":")
+            api.host = hp.slice(0, colon)
+            api.port = hp.slice(colon + 1).to_int() else return Fail(msg: "kubernetes address {endpoint}: bad port")
+        else
+            api.host = hp
+        if api.host == ""
+            return Fail(msg: "kubernetes address {endpoint}: no host")
+    else
+        api.base = endpoint.strip_suffix("/") else endpoint
+    secure := api.base == ""
+    if tf := config.find(opts, "token_file")
+        path := tf.text("path", "")
+        tok := fs.read_text(path) else err
+            return Fail(msg: "kubernetes token_file {path}: {err.kind}")
+        api.token = tok.trim()
+    elif secure and fs.exists("{sa}/token")
+        tok := fs.read_text("{sa}/token") else err
+            return Fail(msg: "kubernetes: the service account token can't be read: {err.kind}")
+        api.token = tok.trim()
+    if secure and fs.exists("{sa}/ca.crt")
+        api.ca = "{sa}/ca.crt"
+    api
+
+## The cluster domain: the block's `cluster_domain`, else the one a pod's
+## resolv.conf searches (`search NS.svc.DOMAIN svc.DOMAIN DOMAIN`), else
+## `cluster.local`. Backends get full names, as Allium's resolver does not
+## use resolv.conf's search list.
+fn cluster_domain(opts List[config.Setting], resolv str) str
+    if cd := config.find(opts, "cluster_domain")
+        return (cd.text("name", CLUSTER_DOMAIN).strip_suffix(".") else CLUSTER_DOMAIN)
+    for line in resolv.lines()
+        words := line.replace("\t", " ").split(" ").filter(|w| w != "")
+        if words.len() == 0 or words[0] != "search"
+            continue
+        for w in words[1..]
+            if d := w.strip_prefix("svc.")
+                if d != ""
+                    return d.strip_suffix(".") else d
+    CLUSTER_DOMAIN
+
+## The TLS options for `api`: the block's settings, then the service
+## account's CA and the in-cluster name where the block sets neither.
+fn kube_tls(api KubeApi) net.TlsOptions ! Fail
+    mut o := proxy.tls_options(api.opts, ["http/1.1"]) else err
+        return Fail(msg: "kubernetes: {err}")
+    if config.find(api.opts, "tls_ca") == none and api.ca != ""
+        o.roots = fs.read_text(api.ca) else err
+            return Fail(msg: "kubernetes: the service account CA can't be read: {err.kind}")
+    if config.find(api.opts, "tls_server_name") == none and api.server_name != ""
+        o.server_name = api.server_name
+    o
+
+## `GET path` (such as `/apis/networking.k8s.io/v1/ingresses`) on `api`.
+fn kube_get(api KubeApi, path str) net.Response ! Fail
+    mut o := net.options()
+    o.timeout_ms = KUBE_MS
+    o.headers["accept"] = "application/json"
+    if api.token != ""
+        o.headers["authorization"] = "Bearer {api.token}"
+    if api.base != ""
+        got := web_request("GET", "{api.base}{path}", o) else err
+            return Fail(msg: "can't reach {api.name}: {err}")
+        return got
+    t := kube_tls(api)?
+    conn := net.connect_tls_with(api.host, api.port, KUBE_MS, t) else err
+        return Fail(msg: "can't reach {api.name}: {err}")
+    defer conn.close()
+    host := if api.host.contains(":") then "[{api.host}]:{api.port}" else "{api.host}:{api.port}"
+    conn_request(conn, "GET", path, host, o) else err
+        return Fail(msg: "{api.name}: {err.msg}")
+
+@test fn finds_the_cluster_domain()
+    resolv := "nameserver 10.96.0.10\nsearch app.svc.k8s.internal svc.k8s.internal k8s.internal\noptions ndots:5\n"
+    assert_eq(cluster_domain([], resolv), "k8s.internal")
+    assert_eq(cluster_domain([], "nameserver 1.1.1.1\n"), "cluster.local")
+
+@needs(fs) @test fn reads_kubernetes_addresses()
+    dir := test.temp_dir()
+    fs.write_text("{dir}/token", "tok-1\n") else err
+        unreachable("{err}")
+    fs.write_text("{dir}/ca.crt", "") else err
+        unreachable("{err}")
+    a := kube_api_in("https://10.0.0.1:6443/", [], dir) else err
+        unreachable(err.msg)
+    assert_eq(
+        (a.host, a.port, a.base, a.token, a.ca),
+        ("10.0.0.1", 6443, "", "tok-1", "{dir}/ca.crt"),
+    )
+    b := kube_api_in("http://127.0.0.1:8001/", [], dir) else err
+        unreachable(err.msg)
+    assert_eq((b.base, b.token, b.ca), ("http://127.0.0.1:8001", "", ""))
+    v6 := kube_api_in("https://[fd00::1]", [], "{dir}/none") else err
+        unreachable(err.msg)
+    assert_eq((v6.host, v6.port, v6.token), ("fd00::1", 443, ""))
+
+@needs(fs, net, net.serve) @test fn reads_the_api_server_over_tls()
+    root := test.temp_dir()
+    pair := internal_cert(root, [IN_CLUSTER_NAME]) else err
+        unreachable(err)
+    fs.write_text("{root}/token", "tok-2\n") else err
+        unreachable("{err}")
+    l := net.listen_tls_certs("127.0.0.1:0", [pair], ["http/1.1"]) else err
+        unreachable("{err}")
+    defer l.close()
+    port := (l.addr().split(":")[1]).to_int() else 0
+    g := TaskGroup()
+    g.add(spawn fake_api_server(l))
+    st := config.parse(
+        "global\n    provider kubernetes https://127.0.0.1:{port}\n        tls_ca {ca_dir(root)}/root.crt\n        tls_server_name {IN_CLUSTER_NAME}\n        token_file {root}/token\n",
+        "t",
+    ) else err
+        unreachable("{err}")
+    p := config.find(st.global, "provider") else unreachable("no provider line")
+    api := kube_api_in("https://127.0.0.1:{port}", p.children, "{root}/no-sa") else err
+        unreachable(err.msg)
+    got := kube_get(api, "/api/v1/namespaces/shop/secrets/shop-tls") else err
+        unreachable(err.msg)
+    assert_eq(got.status, 200)
+    assert_eq(got.body, "Bearer tok-2 /api/v1/namespaces/shop/secrets/shop-tls")
+    g.wait_all() else return
+
+## Answers one request with its Authorization header and path.
+fn fake_api_server(l net.Listener)
+    c := l.accept() else return
+    defer c.close()
+    c.set_timeout(5000)
+    mut rd := http1.reader(c)
+    got := rd.head_bytes(65536, true) else return
+    head := got else return
+    text := head.text()
+    path := text.split(" ")[1]
+    mut auth := ""
+    for line in text.split("\r\n")
+        if v := line.strip_prefix("authorization: ")
+            auth = v
+    body := "{auth} {path}"
+    c.write("HTTP/1.1 200 OK\r\ncontent-length: {body.byte_len()}\r\nconnection: close\r\n\r\n{body}") else return

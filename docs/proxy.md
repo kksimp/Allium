@@ -130,7 +130,12 @@ can have several `mirror` lines.
 A backend fails a request when it can't be reached within `connect_timeout`
 (5 seconds by default), closes the connection before replying, doesn't send
 its reply head within `read_timeout` (60 seconds), or sends a malformed one.
-The client then gets `502`, or `504` for a timeout.
+The client then gets `502`, or `504` for a timeout, and the error log says
+why: `allium: backend HOST:PORT: connect to HOST:PORT: ...`. Each backend logs
+a reason once, until it answers again or fails for another reason, so a
+backend that is down does not fill the log. When every backend of a group is
+marked down, so none is tried, the log says `allium: proxy NAME: no backend
+is up`, again once.
 
 The first two kinds are retried on another backend, up to `retries` more
 times (one fewer than the number of backends by default), because the
@@ -187,7 +192,9 @@ A backend may be a Unix socket: `server unix:/run/app.sock` in an upstream,
 or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
 `Host` as the client gave it (or `localhost` with `pass_host off`), and
 checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
-TCP stream backends may be Unix sockets the same way.
+TCP stream backends may be Unix sockets the same way. For HTTP/2 (gRPC)
+over a socket, as nginx's `grpc_pass` takes it, write
+`grpc://unix:/run/app.sock` or `h2c://unix:/run/app.sock`.
 
 A backend may be reached over TLS: `https://` speaks HTTP/1.1 and
 `grpcs://` speaks HTTP/2 (gRPC) after agreeing on it by ALPN. The
@@ -278,7 +285,31 @@ headers, so the backend sees a plain request.
 
 One task carries both directions of a tunnel, plain or TLS, and passes
 bytes on as soon as they arrive. A tunnel is logged once it closes, with every byte sent
-to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
+to the client.
+
+### Over HTTP/2 and HTTP/3
+
+Browsers that reach a site over HTTP/2 or HTTP/3 can open their WebSockets
+on the same connection instead of a new HTTP/1.1 one. Allium announces
+extended CONNECT on every HTTP/2 connection (RFC 8441) and on every HTTP/3
+connection (RFC 9220), so a client sends `CONNECT` with `:protocol
+websocket` on a stream of its own. Nothing needs configuring: such a request
+goes through the same site, routes and middleware as the HTTP/1.1 handshake,
+and the backend receives that handshake, a `GET` with `Upgrade: websocket`
+and a fresh `Sec-WebSocket-Key`. Its `101` becomes a `200` on the client's
+stream, and from then on the stream carries the WebSocket's frames both ways,
+unchanged, under the same `read_timeout` and logging as an HTTP/1.1 tunnel.
+A route that does not proxy answers `501`, as does a `:protocol` other than
+`websocket`. Backends are reached over HTTP/1.1; an HTTP/2 backend refuses
+WebSockets with `502`.
+
+Each WebSocket is one stream, so the connection goes on serving the page's
+other requests beside it. Over HTTP/2 the connection's task carries every
+tunnel on the connection, waiting on the client and all their backends at
+once; while it answers one of the connection's ordinary requests the
+tunnels pause until that answer is under way. Over HTTP/3 the task that
+owns the UDP socket carries them, and backend bytes reach the client on its
+next turn, within 5 ms.
 
 ## LLM backends and the MCP gateway
 
@@ -312,7 +343,26 @@ header. `proxy_protocol v2` sends the binary version 2 header instead
 read. Such a connection carries that one client's requests, so it is
 never put back in the pool. Allium's own address in the header is the one
 the client reached, even when Allium listens on every address.
-Stream blocks can also read it from their clients (below).
+
+Allium can also read the header from a load balancer in front of it.
+`proxy_protocol on` in a site makes its port expect a PROXY protocol header
+(version 1 or 2, whichever arrives) at the start of every connection, and
+the address it names becomes the client's: `{remote_ip}`, the access log,
+`allow` and `deny`, rate limits and the headers sent to backends all use
+it. A connection that starts without a header is closed. The header comes
+before the request names a site, so every site on that port must say
+`proxy_protocol on`; `allium run` names the ones that don't. HTTP/1.1 and
+cleartext HTTP/2 (`http2 on`) work this way:
+
+```
+:8080
+    proxy_protocol on
+    proxy -> 127.0.0.1:3000
+```
+
+A site on a TLS port can't read the header yet, since the TLS handshake
+happens first ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)).
+Stream blocks read it from their clients too (below).
 
 ## Stream blocks (TCP and UDP)
 
@@ -342,7 +392,7 @@ connection, and the balancing policy skips backends that fail.
 or v2) from each client, as sent by a load balancer in front, and uses its
 address for `allow`, `deny` and balancing; in the `proxy` block it sends one
 to the backend (version 2 with `proxy_protocol v2`). A stream with `tls` can't read one yet, since the TLS
-handshake happens first. A stream listens on all addresses (or the `bind`
+handshake happens first ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)). A stream listens on all addresses (or the `bind`
 address) unless its address names a host. Changing stream blocks needs a
 restart; a reload that changes them is refused.
 
@@ -488,8 +538,12 @@ a connect fails, a breaker is open), it answers the way gRPC clients
 understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 `grpc-message`, instead of an HTML error page.
 
-- Each request opens its own backend connection; connections are not yet
-  pooled or multiplexed.
+- Connections are reused as for HTTP/1.1 backends: after a reply has been
+  read to its end, the connection goes back to the pool (up to `keepalive`
+  idle connections per backend) and carries the next request on its next
+  stream. A connection carries one request at a time; requests are not yet
+  multiplexed onto one connection. A pooled connection the backend has
+  closed, or sent `GOAWAY` on, is replaced without failing the request.
 - The request body is read whole before it is sent, so a bidirectional
   call whose client waits for a reply before it finishes sending does not
   work yet; unary, server-streaming and client-streaming calls do.
@@ -504,5 +558,4 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
 
 `allium run` refuses backends with a scheme other than `http`, `https`,
 `h2c`, `grpc`, `grpcs` or `unix` (`ws://` and the like) that is not an
-extension's protocol ([extensions.md](extensions.md#backend-protocols)). HTTP/2 to a backend on a Unix
-socket is not built: `unix:` backends speak HTTP/1.1.
+extension's protocol ([extensions.md](extensions.md#backend-protocols)).

@@ -35,13 +35,14 @@ mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
 "$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
+"$ail" build tests/e2e/h2ws.ail -o "$work/h2ws" || { echo "e2e: the HTTP/2 WebSocket client does not build"; exit 1; }
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 "$ail" build tests/e2e/grpc.ail -o "$work/grpc" || { echo "e2e: the gRPC server does not build"; exit 1; }
 
 # Below the kernel's ephemeral ports (32768 and up on Linux), so an outgoing
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
@@ -97,6 +98,9 @@ global
     provider consul http://127.0.0.1:$http key allium/consul every 1s
     provider etcd http://127.0.0.1:$b1 key $work/etcd.conf every 1s
     provider redis redis://:pw@127.0.0.1:$rds/1 key allium/redis every 1s
+    provider redis rediss://:pw@127.0.0.1:$rdst/1 key allium/rediss every 1s
+        tls_ca $work/cert.pem
+        tls_server_name localhost
     provider docker http://127.0.0.1:$http/docker every 1s
     watch on
     tracing http://127.0.0.1:$b2 sample 1
@@ -216,6 +220,8 @@ chain tiny_limit
         errors 404 -> /tpl.html template
     /echo.Echo/*
         proxy -> grpc://127.0.0.1:$gr
+    /unix.Echo/*
+        proxy -> grpc://unix:$work/grpc.sock
     /h2up/*
         proxy -> h2c://127.0.0.1:$gr
     /rfc7239/*
@@ -252,6 +258,11 @@ chain tiny_limit
 
 stream :$st1
     proxy -> 127.0.0.1:$b1
+
+:$ppp
+    proxy_protocol on
+    http2 on
+    respond 200 "{remote_ip}"
 
 stream :$st2
     proxy_protocol on
@@ -323,13 +334,18 @@ CONF
 "$work/backend" two "127.0.0.1:$b2" "$work/traces.jsonl" & pids+=($!)
 "$work/fcgi" "127.0.0.1:$fc" "127.0.0.1:$scg" "127.0.0.1:$uwg" & pids+=($!)
 "$work/grpc" serve "127.0.0.1:$gr" & pids+=($!)
+"$work/grpc" serve "unix:$work/grpc.sock" & pids+=($!)
 openssl ocsp -index "$work/ocsp-index.txt" -port "$ocp" -rsigner "$work/ca.pem" -rkey "$work/ca.key" \
     -CA "$work/ca.pem" -nmin 60 > /dev/null 2>&1 & pids+=($!)
 # Redis, for the redis provider, when it is installed.
 if command -v redis-server > /dev/null; then
-    redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw > /dev/null & pids+=($!)
+    # The same server answers TLS (rediss://) on a second port.
+    redis-server --port "$rds" --bind 127.0.0.1 --save '' --appendonly no --requirepass pw \
+        --tls-port "$rdst" --tls-cert-file "$work/cert.pem" --tls-key-file "$work/key.pem" \
+        --tls-ca-cert-file "$work/cert.pem" --tls-auth-clients no > /dev/null & pids+=($!)
     for _ in $(seq 50); do redis-cli -p "$rds" -a pw --no-auth-warning ping > /dev/null 2>&1 && break; sleep 0.1; done
     printf 'http://redis.test:%s\n    respond 200 "from redis"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/redis > /dev/null
+    printf 'http://rediss.test:%s\n    respond 200 "from redis over TLS"\n' "$http" | redis-cli -p "$rds" -a pw --no-auth-warning -n 1 -x set allium/rediss > /dev/null
 fi
 .build/allium run "$work/allium.conf" 2> "$work/allium.err" & apid=$!; pids+=($apid)
 for _ in $(seq 50); do curl_ -o /dev/null "http://127.0.0.1:$http/" && break; sleep 0.1; done
@@ -469,6 +485,7 @@ expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
 expect "docker provider" "$(curl_ -H 'Host: docker.test' "$H/x" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
 if command -v redis-server > /dev/null; then
     expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
+    expect "redis provider over TLS" "$(curl_ -H 'Host: rediss.test' "$H/")" "from redis over TLS"
 fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "
@@ -495,7 +512,17 @@ expect "oidc forged session" "$(code -H 'Cookie: allium_session=AAAA' "$H/sso/ot
 expect "oidc callback without login" "$(code "$H/sso/.callback?code=x&state=y")" "400"
 expect "grpc unary" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc server streaming" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Count x)" "1 | 2 | 3 | status OK"
+expect "grpc over a unix socket" "$("$work/grpc" call "127.0.0.1:$http" /unix.Echo/Say hi)" "echo: hi | status OK | x-note said"
 expect "grpc error status" "$("$work/grpc" call "127.0.0.1:$http" /echo.Echo/Fail x)" "status NOT_FOUND: no such thing"
+# The three calls above went over one pooled HTTP/2 connection to the
+# backend, which stays open for the next request (Linux only: it counts
+# the backend's established sockets in /proc/net/tcp).
+if [ -r /proc/net/tcp ]; then
+    grp="$(printf ':%04X' "$gr")"
+    expect "grpc backend connection reused" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+    "$work/grpc" call "127.0.0.1:$http" /echo.Echo/Say again > /dev/null
+    expect "grpc backend connection still one" "$(awk -v p="$grp" '$2 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l | tr -d ' ')" "1"
+fi
 if command -v python3 >/dev/null; then
     # gRPC-Web: a browser-style call over HTTP/1.1 becomes gRPC to the backend,
     # and the trailers come back as the body's last frame.
@@ -553,6 +580,10 @@ expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":
 expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
 expect "websocket off" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$H/nows")" "200"
 expect "websocket then http" "$(code "$H/")" "200"
+# WebSocket over HTTP/2 (RFC 8441): extended CONNECT on an h2c connection,
+# with a plain request answered beside it.
+expect "websocket over h2" "$("$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
+expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
@@ -560,6 +591,8 @@ expect "h2" "$(curl_ -k --http2 -o /dev/null -w '%{http_version} %{http_code}' "
 expect "h1 over tls" "$(curl_ -k --http1.1 -o /dev/null -w '%{http_version} %{http_code}' "$S/")" "1.1 200"
 expect "h2 big" "$(curl_ -k --http2 "$S/big.txt" | wc -c | tr -d ' ')" "200000"
 expect "h2 proxy" "$(curl_ -k --http2 "$S/api/z" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+# Two streams on one connection: the quick one is answered while the slow one waits on its backend.
+expect "h2 streams side by side" "$(curl_ -k --http2 --parallel --parallel-max 2 -o /dev/null -o /dev/null -w '%{url_effective} %{num_connects}\n' "$S/api/slow" "$S/api/z" | awk '{ sub(/.*\//, "", $1); printf "%s ", $1; n += $2 } END { print n }')" "z slow 1"
 for _ in $(seq 50); do echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -q 'Cert Status: good' && break; sleep 0.1; done
 expect "ocsp stapling" "$(echo | openssl s_client -connect "127.0.0.1:$https" -servername ocsp.test -status 2> /dev/null | grep -o 'Cert Status: good')" "Cert Status: good"
 expect "sni" "$(curl_ -k --resolve "other.test:$https:127.0.0.1" "https://other.test:$https/sub/")" "sub"
@@ -619,6 +652,8 @@ expect "uwsgi post" "$(curl_ -d hello "$UG/u?x=2" | grep -E '^(REQUEST_METHOD|QU
 expect "uwsgi status" "$(curl_ -w ' %{http_code}' "$UG/missing.php")" "no such page 404"
 expect "breaker closed" "$(curl_ -o /dev/null -w '%{http_code} ' "http://127.0.0.1:$php/broken/1"; curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/2")" "502 502"
 expect "breaker open" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$php/broken/3")" "503"
+expect "502 reason logged" "$(grep -cE "allium: (backend .*:$dead: |proxy .*no backend is up)" "$work/allium.err" | sed 's/^[1-9][0-9]*$/yes/')" "yes"
+expect "502 reason logged once" "$(grep "allium: backend .*:$dead: " "$work/allium.err" | sort | uniq -d | wc -l | tr -d ' ')" "0"
 expect "breaker retry-after" "$(curl_ -D - -o /dev/null "http://127.0.0.1:$php/broken/4" | grep -ic '^retry-after: [0-9]')" "1"
 expect "uwsgi big" "$(curl_ "$UG/big.php" | wc -c | tr -d ' ')" "100000"
 
@@ -660,6 +695,19 @@ expect "stream" "$(curl_ "http://127.0.0.1:$st1/x" | grep -o '"name":"[a-z]*"')"
 # no `timeout` command).
 got="$(exec 3<>"/dev/tcp/127.0.0.1/$st2"; printf 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 5432\r\nGET /proxied HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3; last=""; while IFS= read -r -t 5 line <&3 || { [ -n "$line" ] && last="$line"; false; }; do last="$line"; done; printf '%s\n' "$last")"
 expect "stream proxy protocol" "$(echo "$got" | cut -d' ' -f1-3,5)" "PROXY TCP4 198.51.100.7 40000"
+# A site that reads PROXY headers takes the client's address from them,
+# version 1 or 2, and drops a connection that starts without one.
+pp_get() { # HEADER-PRINTF-FORMAT
+    exec 3<>"/dev/tcp/127.0.0.1/$ppp"
+    printf "$1"'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' >&3
+    last=""; while IFS= read -r -t 5 line <&3 || { [ -n "$line" ] && last="$line"; false; }; do last="$line"; done
+    exec 3<&-
+    printf '%s\n' "$last"
+}
+expect "site proxy protocol v1" "$(pp_get 'PROXY TCP4 198.51.100.7 10.0.0.1 40000 80\r\n')" "198.51.100.7"
+expect "site proxy protocol v2" "$(pp_get '\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\xcb\x00\x71\x09\x0a\x00\x00\x01\x9c\x40\x00\x50')" "203.0.113.9"
+expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
+expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
@@ -707,7 +755,7 @@ expect "admin rolled back" "$(curl_ "$H/teapot")" "short and stout"
 # The configuration as JSON: the whole model, sent back as a dry run, is
 # written out and read again without a problem.
 curl_ "$A/config" > "$work/model.json"
-expect "admin json config" "$(curl_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
+expect "admin json config" "$(admin_ -X POST --data-binary @"$work/model.json" "$A/config?dry_run=1" | grep -o '"ok":true')" '"ok":true'
 # One block at a time: a site added, read back, changed and removed.
 expect "admin put site" "$(printf 'http://patched.test:%s\n    respond 200 "patched"\n' "$http" | admin_ -X PUT --data-binary @- "$A/config/sites/patched.test" | grep -o '"applied":true')" '"applied":true'
 expect "admin put served" "$(curl_ -H 'Host: patched.test' "$H/")" "patched"
@@ -939,6 +987,25 @@ curl -sk --max-time 2 --resolve "evil.test:$od:127.0.0.1" "https://evil.test:$od
 for _ in $(seq 30); do grep -q 'evil.test' "$work/od.err" && break; sleep 0.1; done
 expect "on-demand ask refuses" "$(grep -c 'evil.test: .*refused it (403)' "$work/od.err")" "1"
 kill "$opid"
+
+# Certificates in a key-value store (storage redis): a certificate put in
+# Redis by another node is served at once, and the renewal attempt (the CA
+# is down) takes its cluster lock in Redis and gives it back.
+if command -v redis-server > /dev/null; then
+    kvp=$((base + 42))
+    rc() { redis-cli -p "$rds" -a pw --no-auth-warning -n 2 "$@"; }
+    kdir="edge/certs/127.0.0.1_$dead-dir/other.test"
+    rc -x set "$kdir/cert.pem" < "$work/cert.pem" > /dev/null
+    rc -x set "$kdir/key.pem" < "$work/key.pem" > /dev/null
+    printf 'global\n    storage redis redis://:pw@127.0.0.1:%s/2 prefix edge\n    acme_ca http://127.0.0.1:%s/dir\n\nother.test:%s\n    respond 200 "from the shared store"\n' "$rds" "$dead" "$kvp" > "$work/kv.conf"
+    .build/allium run "$work/kv.conf" 2>"$work/kv.err" & kpid=$!; pids+=($kpid)
+    for _ in $(seq 100); do code -k --resolve "other.test:$kvp:127.0.0.1" "https://other.test:$kvp/" | grep -q 200 && break; sleep 0.1; done
+    expect "certificate from redis" "$(curl_ -k --resolve "other.test:$kvp:127.0.0.1" "https://other.test:$kvp/")" "from the shared store"
+    for _ in $(seq 100); do grep -q 'certificate for other.test' "$work/kv.err" && break; sleep 0.1; done
+    expect "redis storage lock given back" "$(rc --scan --pattern 'edge/locks/*' | wc -l | tr -d ' ')" "0"
+    expect "redis storage account kept" "$(rc --scan --pattern 'edge/accounts/*' | grep -c account.key)" "1"
+    kill "$kpid"
+fi
 
 # reuse_port: two servers open the same port, and both start.
 alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in ""|Z*) echo stopped;; *) echo running;; esac; }

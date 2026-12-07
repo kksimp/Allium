@@ -12,7 +12,7 @@ use route
 use std.net.acme as stdacme
 
 ## The root's common name.
-CA_NAME := "Allium Local CA"
+pub CA_NAME := "Allium Local CA"
 CA_DAYS := 3650
 LEAF_DAYS := 7
 ## A server certificate is issued again when less than this is left.
@@ -87,6 +87,13 @@ fn read_leaf(base str, names List[str]) Leaf?
 struct Leaf
     tls net.TlsCert
     ends int
+
+## The local CA's root certificate file under storage root `root`, made
+## the first time (`allium trust`).
+pub fn ca_root_file(root str) str ! Fail
+    dir := ca_dir(root)
+    _ := ensure_ca(dir, time.now_ms() / 1000)?
+    "{dir}/root.crt"
 
 ## The root's key and certificate (PEM), made the first time.
 fn ensure_ca(dir str, now int)(bytes, str) ! str

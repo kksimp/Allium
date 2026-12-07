@@ -28,6 +28,10 @@ struct Source
     endpoint str
     key str
     every int
+    ## The settings of its block (TLS for `rediss://` and Kubernetes).
+    opts List[config.Setting] = []
+    ## The storage directory (Kubernetes TLS secrets are written there).
+    root str = ""
 
 ## The built `provider` lines of a global block.
 fn http_providers(g List[config.Setting]) List[Source]
@@ -41,11 +45,15 @@ fn http_providers(g List[config.Setting]) List[Source]
                     # An extension's provider is named where a key would be.
                     key: if kind == "plugin" then p.text("name", "") else p.text("key", "allium/config"),
                     every: p.duration("every", PROVIDER_EVERY_MS),
+                    opts: p.children,
+                    root: storage_root(config.Config(global: g)),
                 ))
     out
 
 ## How a source is named in messages.
 fn Source.name(self) str
+    if self.endpoint == ""
+        return if self.kind == "kubernetes" then "kubernetes in-cluster" else self.kind
     match self.kind
         "http" => self.endpoint
         "docker" | "kubernetes" => "{self.kind} {self.endpoint}"
@@ -64,9 +72,9 @@ fn provider_value(p Source) str ! Fail
     match p.kind
         "consul" => consul_value(p.endpoint, p.key)
         "etcd" => etcd_value(p.endpoint, p.key)
-        "redis" => redis_value(p.endpoint, p.key)
+        "redis" => redis_value(p.endpoint, p.key, p.opts)
         "docker" => docker_value(p.endpoint)
-        "kubernetes" => kube_value(p.endpoint)
+        "kubernetes" => kube_value(p.endpoint, p.opts, p.root)
         "plugin" => plugin_value(p.key, p.endpoint)
         _ => http_value(p.endpoint)
 
@@ -118,7 +126,7 @@ fn no_slash(u str) str
     u.strip_suffix("/") else u
 
 ## Reads an endpoint's answer: JSON (the model) or `allium.conf` text.
-fn provided_from(body str, url str) config.Config ! str
+pub fn provided_from(body str, url str) config.Config ! str
     if body.trim_start().starts_with("\{")
         doc := parse_json(body) else err
             return "{url}: the answer is not JSON: {err}"
@@ -197,4 +205,8 @@ fn poll(i int, p Source, last str, sh Shared, started route.Plan) str?
         unreachable("{err}")
     assert_eq(j.sites.len(), 1)
     m := merged(config.Config(), [c, j])
+    assert_eq(
+        Source(kind: "kubernetes", endpoint: "", key: "", every: 1).name(),
+        "kubernetes in-cluster",
+    )
     assert_eq(m.sites.len(), 2)
