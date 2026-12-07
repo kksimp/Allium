@@ -101,10 +101,12 @@ tests/e2e/            end-to-end tests: run.sh drives curl against `allium run`,
                       tests the AI gateway against model.ail, a mock model and MCP server
 tests/acme/           automatic HTTPS end to end: a wildcard certificate from Pebble through DNS-01 (run.sh, not in test.sh)
 tests/nginx/          the five reference nginx configurations (v1 spec, section 8)
+tests/fuzz-seeds/     starting inputs for each fuzz property, and inputs that once failed (found-*)
 tools/
   ail.sh              sets up the pinned AIL toolchain
   test.sh             the test suite
-  fuzz.sh             runs every fuzz property with a kept corpus
+  fuzz.sh             runs every fuzz property with a kept corpus, one per core
+  fuzz-seeds.py       writes tests/fuzz-seeds/, the inputs each fuzz property starts from
   gen-docs.sh         regenerates the settings tables in docs/config.md
   clitest/            runs tests/cli against a built binary
 bench/
@@ -146,15 +148,19 @@ clients such as curl and h2load.
   such as each reference nginx configuration converted by `allium import`.
   After a deliberate change, `AIL_UPDATE_GOLDEN=1 $(tools/ail.sh --path) test .`
   rewrites them; review the diff before committing.
-- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`:
-  the configuration, `fmt` and nginx parsers, and the readers of untrusted
-  bytes (PROXY protocol headers, ClientHello server names, FastCGI reply
-  heads, `traceparent`, QUIC frames, packet headers and transport
-  parameters, QPACK field sections and HTTP/3 frames).
-  `ail test .` runs each on generated inputs; `tools/fuzz.sh [SECONDS]` runs
-  each as a coverage-guided fuzzer and keeps its corpus in `.fuzz-corpus/`, so
-  a crash found once is replayed first on every later run. Every parser gets
-  one (v1 spec, section 3.10).
+- **Fuzz properties** are `@test` functions with parameters in `fuzz.ail`,
+  one or more for every parser of input Allium does not control (the table
+  in [SECURITY.md](../SECURITY.md#fuzzing) lists them). `ail test .` runs
+  each on 100 generated inputs. `tools/fuzz.sh [SECONDS] [WORD...]` runs each
+  as a coverage-guided fuzzer, one per core (`FUZZ_JOBS=N` to change that),
+  keeps its corpus in `.fuzz-corpus/NAME/`, and stops a run that hangs. Each
+  run starts from `tests/fuzz-seeds/NAME/`: real inputs of the format written
+  by `tools/fuzz-seeds.py`, and `found-*` files, inputs that once failed,
+  copied from a `crash-*` file so they are replayed first on every run. To
+  fuzz a module's private function, make it `pub` with a line saying it is
+  for fuzzing, and call it from `fuzz.ail`: properties only run from there.
+  A new parser gets a property and seeds in the same change (v1 spec,
+  section 3.10).
 
 ### Adding a configuration setting
 
