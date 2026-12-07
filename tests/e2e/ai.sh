@@ -14,6 +14,9 @@ set -uo pipefail
 windows=""
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
 pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
+# Paths are E:/... already, so Git Bash must not rewrite arguments such as
+# `-subj /CN=localhost` or `/ws` into Windows paths.
+[ -n "$windows" ] && export MSYS_NO_PATHCONV=1
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"

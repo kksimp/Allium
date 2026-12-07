@@ -15,6 +15,9 @@ set -uo pipefail
 windows=""
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; esac
 pwd_() { if [ -n "$windows" ]; then pwd -W; else pwd; fi; }
+# Paths are E:/... already, so Git Bash must not rewrite arguments such as
+# `-subj /CN=localhost` or `/ws` into Windows paths.
+[ -n "$windows" ] && export MSYS_NO_PATHCONV=1
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd_)"
 cd "$root"
 ail="$(tools/ail.sh --path)"
@@ -629,8 +632,8 @@ expect "websocket off" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' 
 expect "websocket then http" "$(code "$H/")" "200"
 # WebSocket over HTTP/2 (RFC 8441): extended CONNECT on an h2c connection,
 # with a plain request answered beside it.
-expect "websocket over h2" "$(MSYS_NO_PATHCONV=1 "$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
-expect "websocket over h2, no proxy" "$(MSYS_NO_PATHCONV=1 "$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
+expect "websocket over h2" "$("$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
+expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"
