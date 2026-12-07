@@ -11,6 +11,7 @@ pub error struct H3Error "{self.reason} (HTTP/3 error {self.code})"
     pub code int
     pub reason str
 
+pub H3_NO_ERROR := 256
 pub H3_GENERAL_PROTOCOL_ERROR := 257
 pub H3_FRAME_UNEXPECTED := 261
 pub H3_FRAME_ERROR := 262
