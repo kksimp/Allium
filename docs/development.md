@@ -5,8 +5,11 @@ the code is laid out, and the rules every change follows.
 
 ## Build and test
 
-You need Linux or macOS (ARM64) with `git`, `bash` and `curl`. On Windows, use
-WSL2 for the scripts.
+You need Linux or macOS (ARM64) with `git`, `bash` and `curl`. On Windows,
+`powershell -ExecutionPolicy Bypass -File tools\test.ps1` runs the same steps
+up to the CLI tests (it sets up the pinned AIL with `tools\ail.ps1`); the
+shell step and the end-to-end tests need bash, so run `tools/test.sh` from Git
+Bash or WSL2 for those.
 
 `.gitattributes` checks every text file out with LF line endings, whatever
 `core.autocrlf` says, because the formatter, the golden files and the CLI tests
