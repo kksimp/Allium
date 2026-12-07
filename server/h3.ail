@@ -4,8 +4,12 @@
 ## connection on it (quic/conn.ail); each request is answered in a task of
 ## its own, which hands the reply back to the loop in pieces.
 ##
-## Not built yet: server push (never needed), WebSocket and extended
-## CONNECT over HTTP/3, a QPACK dynamic table, and connection migration.
+## WebSockets ride extended CONNECT streams (RFC 9220, server/ws.ail): a
+## request task gets the backend's answer, then hands the backend
+## connection to the loop, which carries the stream both ways from then on.
+##
+## Not built yet: server push (never needed), a QPACK dynamic table, and
+## connection migration.
 use config
 use h3
 use msg
@@ -18,12 +22,36 @@ use std.net.http2
 ## and the replies of request tasks.
 H3_TICK_MS := 5
 
-## A piece of a reply, from a request task to the loop.
+## A WebSocket's queued bytes on its stream past which the loop stops
+## reading its backend until the client has taken them.
+H3_WS_BACKLOG := 262144
+## How long a write to a WebSocket backend may wait (the loop waits too).
+H3_WS_WRITE_MS := 2000
+## The most backend reads the loop makes for its WebSockets in one turn.
+H3_WS_READS := 64
+
+## A piece of a reply, from a request task to the loop; or, with `tun`, a
+## WebSocket stream for the loop to carry from now on.
 struct H3Out
     conn str
     id int
     data bytes
     fin bool
+    tun H3Tun? = none
+
+## A WebSocket stream the loop carries to its backend connection.
+struct H3Tun
+    id int
+    conn net.Conn
+    idle_ms int
+    ## When something last moved either way (monotonic milliseconds).
+    last int
+    ## The client ended its side: nothing more goes to the backend.
+    half bool = false
+    ## Bytes sent to the client, with the backend's first bytes.
+    down int
+    ## Runs once the tunnel has ended, with `down`.
+    done fn(int)
 
 ## A request stream being read.
 struct H3Req
@@ -31,6 +59,12 @@ struct H3Req
     fields List[http2.Field]? = none
     body bytes = b""
     sent bool = false
+    ## An extended CONNECT: its DATA is the WebSocket's.
+    ws bool = false
+    ## The client ended the stream.
+    fin bool = false
+    ## The loop has carried the WebSocket (it may have ended since).
+    carried bool = false
 
 ## One HTTP/3 connection.
 struct H3Conn
@@ -41,6 +75,8 @@ struct H3Conn
     ## The client's unidirectional streams, by type once known.
     uni Map[int, int] = {}
     uni_buf Map[int, bytes] = {}
+    ## The WebSocket streams being carried.
+    tuns List[H3Tun] = []
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -85,16 +121,24 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
             if got_c := conns.get(piece.conn)
                 mut hc := got_c
                 hc.q.send(piece.id, piece.data, piece.fin)
+                if tun := piece.tun
+                    ws_begin(mut hc, tun)
                 conns[piece.conn] = hc
+            elif tun := piece.tun
+                ws_drop(tun)
         mut gone := List[str]()
         for key in conns.keys()
             mut hc := conns.get(key) else continue
+            if hc.tuns.len() > 0
+                ws_pump(mut hc)
             if hc.q.timeout() <= now
                 hc.q.on_timer(now)
             for dg in hc.q.poll(now)
                 u.send_to(hc.q.peer, dg) else break
             if hc.q.closed
                 gone.push(key)
+                while hc.tuns.len() > 0
+                    ws_drop(hc.tuns.remove_at(0))
                 e := hc.q.error
                 if e != "" and e != "idle" and not e.starts_with("the client closed")
                     io.eprint("allium: http3: {hc.q.peer}: {e}")
@@ -103,6 +147,10 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
             if hc := conns.get(key)
                 first_ids.remove(hc.q.odcid.hex())
             conns.remove(key)
+    for key in conns.keys()
+        if hc := conns.get(key)
+            for tun in hc.tuns
+                ws_drop(tun)
     u.close()
     g.wait_all() else return
 
@@ -176,9 +224,10 @@ fn h3_event(
         return
     if ev.reset
         hc.reqs.remove(ev.id)
+        ws_end(mut hc, ev.id, false)
         return
     mut r := hc.reqs.get(ev.id) else H3Req()
-    if r.sent
+    if r.sent and not r.ws
         return
     r.buf = r.buf.concat(ev.data)
     while true
@@ -194,8 +243,28 @@ fn h3_event(
                         hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
                         return
                     r.fields = fields
-            h3.H3Frame.Data(p) => r.body = r.body.concat(p)
+            h3.H3Frame.Data(p) =>
+                if r.ws
+                    ws_up(mut hc, mut r, ev.id, p)
+                else
+                    r.body = r.body.concat(p)
             _ => continue
+    if r.ws
+        if ev.fin
+            r.fin = true
+            ws_half(mut hc, ev.id)
+        if not r.carried or ws_at(hc, ev.id) >= 0
+            hc.reqs[ev.id] = r
+        return
+    if fields := r.fields
+        if is_ws(fields)
+            # An extended CONNECT is answered at once: its stream stays open.
+            r.sent = true
+            r.ws = true
+            r.fin = ev.fin
+            g.add(spawn h3_ws(fields, key, ev.id, hc.q.peer, index, sh, out))
+            hc.reqs[ev.id] = r
+            return
     if ev.fin
         fields := r.fields else
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
@@ -217,6 +286,174 @@ fn h3_uni(mut hc H3Conn, ev quic.Event)
         return
     hc.uni[ev.id] = kind
     hc.uni_buf.remove(ev.id)
+
+## Whether a request's fields are an extended CONNECT (RFC 9220 3).
+fn is_ws(fields List[http2.Field]) bool
+    fields.any(|f| f.name == ":protocol")
+
+## Answers an extended CONNECT for a WebSocket: with a tunnel, `200`, and
+## the backend connection goes to the loop; else the reply as it is.
+fn h3_ws(
+    fields List[http2.Field],
+    key str,
+    id int,
+    peer str,
+    index int,
+    sh Shared,
+    out Channel[H3Out],
+)
+    live := sh.live.get()
+    port := live.plan.ports[index]
+    mut req := h3.request_of(fields) else err
+        h3_reply(out, key, id, "GET", msg.error_page(400))
+        return
+    if req.protocol != "websocket"
+        h3_reply(out, key, id, "GET", msg.error_page(501))
+        return
+    ctx := Ctx(
+        plan: live.plan,
+        port: port,
+        ups: live.pool,
+        lim: sh.lim,
+        auth: sh.auth,
+        cache: sh.cache,
+        ai: sh.ai,
+    )
+    req.peer = peer
+    req.tls = true
+    req.port = port.port
+    req.tls_version = "TLSv1.3"
+    req.local = "{live.bind}:{port.port}"
+    req.start_ns = time.mono_ns()
+    ws_connect(mut req)
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    begin_trace(mut req, live.plan.global)
+    t := target_of(ctx, req)
+    sh.inflight.add(1)
+    reply := ws_reply(answer(ctx, req, t))
+    sh.inflight.add(-1)
+    tun := reply.tunnel else
+        sent := h3_reply(out, key, id, req.method, reply)
+        log_one(sh, live, t, req, reply, sent)
+        return
+    mut hs := [
+        msg.Header(name: "server", value: "allium"),
+        msg.Header(name: "date", value: msg.http_date(time.now_ms())),
+    ]
+    for h in reply.headers
+        if h.name != "server" and h.name != "date"
+            hs.push(h)
+    out.send(H3Out(conn: key, id: id, data: h3.reply_head(200, hs), fin: false))
+    h3_data(out, key, id, tun.early)
+    tun.conn.set_timeout(H3_WS_WRITE_MS)
+    carried := H3Tun(
+        id: id,
+        conn: tun.conn,
+        idle_ms: tun.idle_ms,
+        last: time.mono_ns() / 1000000,
+        down: tun.early.len(),
+        done: |down| ws_ended(sh, live, t, req, reply, tun, down),
+    )
+    out.send(H3Out(conn: key, id: id, data: b"", fin: false, tun: carried))
+
+## The loop takes WebSocket `tun` over; what the client sent meanwhile
+## goes to the backend first.
+fn ws_begin(mut hc H3Conn, tun H3Tun)
+    hc.tuns.push(tun)
+    mut r := hc.reqs.get(tun.id) else
+        ws_end(mut hc, tun.id, true)
+        return
+    early := r.body
+    r.body = b""
+    r.carried = true
+    hc.reqs[tun.id] = r
+    if early.len() > 0
+        ws_up(mut hc, mut r, tun.id, early)
+    if r.fin
+        ws_half(mut hc, tun.id)
+
+fn ws_at(hc H3Conn, id int) int
+    for i in 0..hc.tuns.len()
+        if hc.tuns[i].id == id
+            return i
+    -1
+
+## The client's WebSocket bytes `p` on stream `id`: to the backend once the
+## loop carries it, else kept until then.
+fn ws_up(mut hc H3Conn, mut r H3Req, id int, p bytes)
+    i := ws_at(hc, id)
+    if i < 0
+        r.body = r.body.concat(p)
+        return
+    if hc.tuns[i].half or p.len() == 0
+        return
+    c := hc.tuns[i].conn
+    c.write_bytes(p) else
+        ws_end(mut hc, id, true)
+        return
+    hc.tuns[i].last = time.mono_ns() / 1000000
+
+## The client ended its side of WebSocket stream `id`: the backend's
+## remaining bytes still go to the client.
+fn ws_half(mut hc H3Conn, id int)
+    i := ws_at(hc, id)
+    if i >= 0
+        hc.tuns[i].half = true
+
+## Ends WebSocket stream `id`: the stream's end is sent (`fin`), the
+## backend closed and the request logged.
+fn ws_end(mut hc H3Conn, id int, fin bool)
+    i := ws_at(hc, id)
+    if i < 0
+        return
+    tun := hc.tuns.remove_at(i)
+    if fin
+        hc.q.send(id, b"", true)
+    hc.reqs.remove(id)
+    ws_drop(tun)
+
+fn ws_drop(tun H3Tun)
+    tun.conn.close()
+    done := tun.done
+    done(tun.down)
+
+## Carries the WebSockets of `hc` from their backends to the client: what
+## is ready now, without waiting (std.net.117), and the idle ones end.
+fn ws_pump(mut hc H3Conn)
+    now := time.mono_ns() / 1000000
+    mut stale := List[int]()
+    for tun in hc.tuns
+        if tun.last + tun.idle_ms <= now
+            stale.push(tun.id)
+    for id in stale
+        ws_end(mut hc, id, true)
+    mut read := Set[int]()
+    for _ in 0..H3_WS_READS
+        mut conns := List[net.Conn]()
+        mut ids := List[int]()
+        for tun in hc.tuns
+            if not read.contains(tun.id) and hc.q.unsent(tun.id) < H3_WS_BACKLOG
+                conns.push(tun.conn)
+                ids.push(tun.id)
+        if conns.len() == 0
+            return
+        got := net.wait_readable(conns, 0) else return
+        if got < 0
+            return
+        id := ids[got]
+        read.add(id)
+        i := ws_at(hc, id)
+        c := hc.tuns[i].conn
+        piece := c.read_bytes(65536) else
+            ws_end(mut hc, id, true)
+            continue
+        if piece.len() == 0
+            ws_end(mut hc, id, true)
+            continue
+        hc.q.send(id, h3.frame_bytes(h3.H3Frame.Data(piece)), false)
+        hc.tuns[i].down += piece.len()
+        hc.tuns[i].last = now
 
 ## Answers one request and hands the reply to the loop.
 fn h3_answer(

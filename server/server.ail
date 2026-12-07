@@ -1141,7 +1141,9 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes)
     tls_ver := conn.tls_version()
     client := if tls_ver == "" then "" else conn.client_name()
     here := conn.local()
-    http2.serve_streams_after(conn, early, |s| h2_stream(
+    # Extended CONNECT carries WebSockets over HTTP/2 (RFC 8441, server/ws.ail).
+    opts := http2.ServeOpts(early: early, extended_connect: true)
+    http2.serve_streams_with(conn, opts, |s| h2_stream(
         s,
         index,
         sh,
@@ -1175,6 +1177,9 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
     mut target := "/"
     mut authority := ""
     mut headers := List[msg.Header]()
+    if s.protocol != "" and s.protocol != "websocket"
+        h2_send(s, method, msg.error_page(501))
+        return
     for f in s.fields
         if f.name == ":method"
             method = f.value
@@ -1210,10 +1215,20 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         local: local_addr(here, live.bind, port.port),
         start_ns: time.mono_ns(),
     )
+    if s.protocol == "websocket"
+        ws_connect(mut req)
     real_client(mut req, live.plan.global)
     req.country = mw.country_of(live.geo, req.remote_ip())
     begin_trace(mut req, live.plan.global)
     t := target_of(ctx, req)
+    if req.protocol != ""
+        # The stream's DATA is the WebSocket's, carried once the backend
+        # has answered (server/ws.ail).
+        sh.inflight.add(1)
+        reply := ws_reply(answer(ctx, req, t))
+        sh.inflight.add(-1)
+        h2_websocket(s, sh, live, t, req, reply)
+        return
     body := s.read_all() else err
         return
     if body.len() > max_body(t)
@@ -1226,6 +1241,57 @@ fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client
         reply.headers.push(alt)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
+    log_one(sh, live, t, req, reply, sent)
+
+## Answers an extended CONNECT for a WebSocket: with a tunnel, `200` and
+## then the stream carried to the backend (std.net.http2.18) while the
+## connection serves its other streams; logged when the tunnel ends.
+fn h2_websocket(s http2.Stream, sh Shared, live Live, t Target, req msg.Request, reply msg.Reply)
+    tun := reply.tunnel else
+        sent := h2_send(s, req.method, reply)
+        log_one(sh, live, t, req, reply, sent)
+        return
+    mut hs := Map[str, str]()
+    hs["server"] = "allium"
+    hs["date"] = msg.http_date(time.now_ms())
+    for h in reply.headers
+        if prior := hs.get(h.name)
+            hs[h.name] = "{prior}, {h.value}"
+        else
+            hs[h.name] = h.value
+    s.respond(200, hs) else
+        drop_tunnel(tun)
+        log_one(sh, live, t, req, reply, 0)
+        return
+    if tun.early.len() > 0
+        s.write(tun.early) else
+            drop_tunnel(tun)
+            log_one(sh, live, t, req, reply, 0)
+            return
+    tun.conn.set_timeout(WRITE_MS)
+    early := tun.early.len()
+    s.tunnel(
+        tun.conn,
+        tun.idle_ms,
+        |up,
+        down | ws_ended(sh, live, t, req, reply, tun, early + down),
+    ) else
+        drop_tunnel(tun)
+        log_one(sh, live, t, req, reply, 0)
+
+## A WebSocket tunnel over HTTP/2 or HTTP/3 has ended: the backend is let
+## go and the request logged with every byte sent to the client.
+fn ws_ended(
+    sh Shared,
+    live Live,
+    t Target,
+    req msg.Request,
+    reply msg.Reply,
+    tun msg.Tunnel,
+    sent int,
+)
+    done := tun.done
+    done()
     log_one(sh, live, t, req, reply, sent)
 
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.

@@ -31,7 +31,7 @@ fi
 
 # The seed chain: the GitHub seed, then the commit each later seed was cut from. Only used when fetch-seed fails.
 CHAIN_SEED=seed-2026.11.21a
-CHAIN_COMMITS="b0f34391 94c2607b f084d30a cdb9660a 5eff19eb c4a731875^ 555977a9 eae20bf9"
+CHAIN_COMMITS="b0f34391 94c2607b f084d30a cdb9660a 5eff19eb c4a731875^ 555977a9 eae20bf9 266f882b 04f4f2a2 96bce25a"
 
 seed_chain() {
     local want_tag work prev n c wt out asset id

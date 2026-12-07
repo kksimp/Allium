@@ -278,7 +278,31 @@ headers, so the backend sees a plain request.
 
 One task carries both directions of a tunnel, plain or TLS, and passes
 bytes on as soon as they arrive. A tunnel is logged once it closes, with every byte sent
-to the client. WebSockets over HTTP/2 (RFC 8441) are not offered yet.
+to the client.
+
+### Over HTTP/2 and HTTP/3
+
+Browsers that reach a site over HTTP/2 or HTTP/3 can open their WebSockets
+on the same connection instead of a new HTTP/1.1 one. Allium announces
+extended CONNECT on every HTTP/2 connection (RFC 8441) and on every HTTP/3
+connection (RFC 9220), so a client sends `CONNECT` with `:protocol
+websocket` on a stream of its own. Nothing needs configuring: such a request
+goes through the same site, routes and middleware as the HTTP/1.1 handshake,
+and the backend receives that handshake, a `GET` with `Upgrade: websocket`
+and a fresh `Sec-WebSocket-Key`. Its `101` becomes a `200` on the client's
+stream, and from then on the stream carries the WebSocket's frames both ways,
+unchanged, under the same `read_timeout` and logging as an HTTP/1.1 tunnel.
+A route that does not proxy answers `501`, as does a `:protocol` other than
+`websocket`. Backends are reached over HTTP/1.1; an HTTP/2 backend refuses
+WebSockets with `502`.
+
+Each WebSocket is one stream, so the connection goes on serving the page's
+other requests beside it. Over HTTP/2 the connection's task carries every
+tunnel on the connection, waiting on the client and all their backends at
+once; while it answers one of the connection's ordinary requests the
+tunnels pause until that answer is under way. Over HTTP/3 the task that
+owns the UDP socket carries them, and backend bytes reach the client on its
+next turn, within 5 ms.
 
 ## LLM backends and the MCP gateway
 

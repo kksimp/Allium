@@ -58,9 +58,9 @@ fn serve_upgraded(conn net.Conn, early bytes, index int, sh Shared, req msg.Requ
         return
     peer := conn.peer()
     here := conn.local()
-    http2.serve_streams_upgraded(
+    http2.serve_streams_upgraded_with(
         conn,
-        early,
+        http2.ServeOpts(early: early, extended_connect: true),
         h2_fields(req),
         req.body,
         settings,

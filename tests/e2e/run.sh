@@ -35,6 +35,7 @@ mkdir -p .build
 "$ail" build . -o .build/allium || { echo "e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/backend.ail -o "$work/backend" || { echo "e2e: the backend does not build"; exit 1; }
 "$ail" build tests/e2e/wsclient.ail -o "$work/wsclient" || { echo "e2e: the WebSocket client does not build"; exit 1; }
+"$ail" build tests/e2e/h2ws.ail -o "$work/h2ws" || { echo "e2e: the HTTP/2 WebSocket client does not build"; exit 1; }
 "$ail" build tests/e2e/fcgi.ail -o "$work/fcgi" || { echo "e2e: the FastCGI responder does not build"; exit 1; }
 "$ail" build tests/e2e/grpc.ail -o "$work/grpc" || { echo "e2e: the gRPC server does not build"; exit 1; }
 
@@ -553,6 +554,10 @@ expect "h2c upgrade post" "$(curl_ --http2 -d 'abc' "$H/one/y" | grep -o '"got":
 expect "websocket" "$("$work/wsclient" "ws://127.0.0.1:$http/ws" 3 2>&1 | tr '\n' ' ')" "one: m0 one: m1 one: m2 "
 expect "websocket off" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$H/nows")" "200"
 expect "websocket then http" "$(code "$H/")" "200"
+# WebSocket over HTTP/2 (RFC 8441): extended CONNECT on an h2c connection,
+# with a plain request answered beside it.
+expect "websocket over h2" "$("$work/h2ws" "$http" /ws 3 2>&1 | sort | tr '\n' ' ')" "extended connect 1 one: m0 one: m1 one: m2 stream 1 status 200 stream 3 status 200 "
+expect "websocket over h2, no proxy" "$("$work/h2ws" "$http" /nows 1 2>&1 | grep status | head -1)" "stream 1 status 501"
 
 # TLS, SNI and HTTP/2.
 S="https://localhost:$https"

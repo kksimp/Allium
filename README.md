@@ -28,11 +28,11 @@ and none of them is a release.
 | M1 Config | grammar, parser, validation, `check`, `fmt`, `import` | built |
 | M2 Static server | HTTP/1.1, static files, sendfile, logs, graceful reload | built |
 | M3 TLS and HTTP/2 | TLS 1.3 and 1.2, SNI, HTTP/2 | built |
-| M4 Proxy | load balancing, health checks, retries, connection reuse | built, with DNS service discovery (SRV, A and AAAA), WebSocket, FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, backends over TLS (with their own CA, name and client certificate) and on Unix sockets, and TCP and UDP streams |
+| M4 Proxy | load balancing, health checks, retries, connection reuse | built, with DNS service discovery (SRV, A and AAAA), WebSocket (over HTTP/1.1, HTTP/2 and HTTP/3), FastCGI (PHP-FPM), SCGI, uwsgi, h2c, gRPC and gRPC-Web backends, backends over TLS (with their own CA, name and client certificate) and on Unix sockets, and TCP and UDP streams |
 | M5 Middleware | authentication, rate limits, CORS, error pages, compression | built: basic, API key, JWT, forward and OpenID Connect login; IP and country rules; rate and connection limits; templated error pages; the AI gateway (token streams, token quotas, semantic cache, MCP gateway, AI crawlers) |
 | M6 Automatic HTTPS | ACME (HTTP-01, DNS-01 for wildcards), renewal, a local CA | built, with cluster storage locks and DNS-01 through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command, and on-demand certificates guarded by an `ask` URL |
 | M7 Dynamic config | admin API, metrics | built: the admin API (dry run, rollback, status, purge), the dashboard, file watch, Prometheus metrics and OpenTelemetry tracing, and the HTTP, Consul, etcd, Redis, Docker and Kubernetes (Ingress and Gateway API) providers |
-| M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | built, off by default while it is new (`http3 on`): the QUIC handshake, packet protection, loss recovery and flow control, HTTP/3 with QPACK's static table, and Alt-Svc; not yet tested against a full HTTP/3 client |
+| M8 HTTP/3 | QUIC, HTTP/3, Alt-Svc | built, off by default while it is new (`http3 on`): the QUIC handshake, packet protection, loss recovery and flow control, HTTP/3 with QPACK's static table, Alt-Svc, and WebSockets over HTTP/3; tested against aioquic (`tests/h3/run.sh`) |
 | M9 Migration and ops | `allium import`, services, binary upgrade, extensions | partly built: `allium import`, `allium service` (systemd, launchd), extensions (`allium build --with`); binary upgrade waits on kksimp/ail#2314 |
 | M10 Gate | every benchmark row, the nginx acceptance suite, docs | not started |
 

@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), HTTP/3 (`http3 on`, new) | WebSocket over HTTP/2 and HTTP/3, QUIC connection migration |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | QUIC connection migration |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -566,9 +566,10 @@ handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno
 congestion control, flow control, and HTTP/3 requests and replies with
 QPACK's static table. Not built yet: connection migration, Retry, 0-RTT,
-key updates started by the client, a QPACK dynamic table, and WebSocket
-over HTTP/3. The packet protection is checked against RFC 9001's test
-vectors; the server has not yet been tested against a full HTTP/3 client.
+key updates started by the client, and a QPACK dynamic table. WebSockets
+over HTTP/3 (RFC 9220) are proxied as [proxy.md](proxy.md#over-http2-and-http3)
+describes. The packet protection is checked against RFC 9001's test
+vectors, and `tests/h3/run.sh` checks the server against the aioquic client.
 
 ## Compression
 

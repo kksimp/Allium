@@ -122,10 +122,12 @@ fn put_frame(mut out List[u8], kind int, body bytes)
 ## field section it reads.
 pub fn our_settings() H3Frame
     H3Frame.Settings([
-        (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
-        (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
-        (SETTINGS_MAX_FIELD_SECTION_SIZE, FIELDS_MAX),
-    ])
+            (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, FIELDS_MAX),
+            # WebSocket over HTTP/3 (RFC 9220 3).
+            (SETTINGS_ENABLE_CONNECT_PROTOCOL, 1),
+        ])
 
 @test fn h3_frames_round_trip()
     for f in [

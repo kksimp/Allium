@@ -1,0 +1,134 @@
+## A WebSocket client over cleartext HTTP/2 (RFC 8441) for the end-to-end
+## tests (tests/e2e/run.sh): `h2ws.ail PORT PATH N` opens the WebSocket at
+## PATH on 127.0.0.1:PORT with extended CONNECT, sends N text messages and
+## prints each reply on a line; a plain request on the same connection
+## while the WebSocket is open is answered too.
+use std.net.http2
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn fields(method str, path str, protocol str) bytes
+    mut fs := [http2.Field(name: ":method", value: method)]
+    if protocol != ""
+        fs.push(http2.Field(name: ":protocol", value: protocol))
+    fs.push(http2.Field(name: ":scheme", value: "http"))
+    fs.push(http2.Field(name: ":path", value: path))
+    fs.push(http2.Field(name: ":authority", value: "localhost"))
+    if protocol != ""
+        fs.push(http2.Field(name: "sec-websocket-version", value: "13"))
+    http2.encode(fs)
+
+## A masked text frame (RFC 6455 5.2), as a client sends it.
+fn ws_text(s str) bytes
+    p := s.to_bytes()
+    mask := [7, 21, 99, 200]
+    mut out := [129.to_u8(), (128 + p.len()).to_u8()]
+    for m in mask
+        out.push(m.to_u8())
+    for i in 0..p.len()
+        out.push((p[i].to_int().bit_xor(mask[i % 4])).to_u8())
+    bytes.from_list(out)
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+struct Client
+    conn net.Conn
+    buf bytes
+
+fn Client.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+fn Client.next(mut self) Got ! net.NetError
+    while not self.complete()
+        chunk := self.conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        self.buf = self.buf + chunk
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    g := Got(
+        ty: self.buf[3].to_int(),
+        flags: self.buf[4].to_int(),
+        sid: self.buf.u32_be(5),
+        data: self.buf[9..9 + n],
+    )
+    self.buf = self.buf[9 + n..self.buf.len()]
+    g
+
+fn main() !
+    a := env.args()
+    if a.len() != 3
+        io.eprint("usage: h2ws.ail PORT PATH N")
+        io.exit(2)
+    port := a[0].to_int() else 0
+    n := a[2].to_int() else 1
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    mut c := Client(conn: conn, buf: b"")
+    mut d := http2.decoder()
+    conn.write_bytes(PREFACE + frame(4, 0, 0, b"") + frame(1, 4, 1, fields(
+        "CONNECT",
+        a[1],
+        "websocket",
+    )))?
+    mut ws := b""
+    mut sent := 0
+    mut got := 0
+    mut page := false
+    while got < n or not page
+        g := c.next()?
+        if g.ty < 0
+            print("closed")
+            return
+        if g.ty == 4 and g.flags.bit_and(1) == 0
+            mut i := 0
+            while i + 6 <= g.data.len()
+                if g.data.u16_be(i) == 8
+                    print("extended connect {g.data.u32_be(i + 2)}")
+                i += 6
+            conn.write_bytes(frame(4, 1, 0, b""))?
+        if g.ty == 1
+            for f in d.decode(g.data)?
+                if f.name == ":status"
+                    print("stream {g.sid} status {f.value}")
+            if g.sid == 1
+                # Open: the messages, and a plain request beside them.
+                conn.write_bytes(frame(0, 0, 1, ws_text("m{sent}")))?
+                sent += 1
+                conn.write_bytes(frame(1, 5, 3, fields("GET", "/", "")))?
+            if g.sid == 3
+                page = true
+        if g.ty == 3
+            print("stream {g.sid} reset {g.data.u32_be(0)}")
+            return
+        if g.ty == 0 and g.sid == 1
+            ws = ws + g.data
+            while ws.len() >= 2 and ws.len() >= 2 + ws[1].to_int()
+                k := ws[1].to_int()
+                print(ws[2..2 + k].text())
+                ws = ws[2 + k..ws.len()]
+                got += 1
+                if sent < n
+                    conn.write_bytes(frame(0, 0, 1, ws_text("m{sent}")))?
+                    sent += 1
+            if g.flags.bit_and(1) != 0
+                print("ended")
+                return
+    conn.close()
