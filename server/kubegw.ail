@@ -41,7 +41,7 @@ fn kube_list(url str) List[Json] ! Fail
     doc.arr("items") else List[Json]()
 
 ## The routes of `routes` attached to an Allium Gateway of `gws`.
-fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
+pub fn gateway_config(gws List[Json], routes List[Json]) GatewayRoutes
     mut ours := Map[str, List[str]]()
     for g in gws
         meta := json_at(g, "metadata")

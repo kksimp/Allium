@@ -37,7 +37,7 @@ fn kube_value(base str) str ! Fail
     kube_text(ingress_list(items).concat(gw.paths), gw.upstreams)
 
 ## The configuration text for Ingress `items`.
-fn kube_config(items List[Json]) str
+pub fn kube_config(items List[Json]) str
     kube_text(ingress_list(items), [])
 
 ## The paths of every Ingress in `items` that Allium serves.

@@ -281,11 +281,11 @@ fn request_records(params List[(str, str)], body bytes) bytes
     bytes.from_list(out)
 
 ## One record read: its type and content; type 0 when the server closed.
-struct Rec
-    kind int
-    content bytes
+pub struct Rec
+    pub kind int
+    pub content bytes
 
-fn read_record(mut rd http1.Reader) Rec ! str
+pub fn read_record(mut rd http1.Reader) Rec ! str
     head := rd.exact(8) else err
         return "{err}"
     n := (head[4].to_int() << 8) | head[5].to_int()

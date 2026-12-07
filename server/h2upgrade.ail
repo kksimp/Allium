@@ -8,7 +8,7 @@ use msg
 use std.net.http2
 
 ## The client's decoded HTTP2-Settings when `req` asks for h2c, else none.
-fn h2c_settings(req msg.Request) bytes?
+pub fn h2c_settings(req msg.Request) bytes?
     if req.version != "HTTP/1.1" or req.tls
         return none
     if not req.has_token("upgrade", "h2c") or not req.has_token("connection", "upgrade")
@@ -28,7 +28,7 @@ fn h2c_settings(req msg.Request) bytes?
 
 ## The HTTP/2 header fields of the upgraded request: the pseudo-headers,
 ## then its headers without the HTTP/1.1 connection ones.
-fn h2_fields(req msg.Request) List[http2.Field]
+pub fn h2_fields(req msg.Request) List[http2.Field]
     host := req.header("host") else req.host
     mut out := [
         http2.Field(name: ":method", value: req.method),

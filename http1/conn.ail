@@ -15,6 +15,12 @@ pub struct Reader
 pub fn reader(conn net.Conn) Reader
     Reader(conn: conn)
 
+## A reader over bytes already received, with no connection behind them:
+## reading past their end fails as if the peer had closed. For fuzzing and
+## tests of the framing code.
+pub fn reader_of(data bytes) Reader
+    Reader(conn: net.Conn(handle: -1), buf: data)
+
 ## Reads more bytes. False when the client closed its side.
 fn Reader.more(mut self) bool ! Bad
     got := self.conn.read_bytes(65536) else err

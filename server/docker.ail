@@ -43,7 +43,7 @@ fn docker_value(base str) str ! Fail
 
 ## The configuration text for the containers in `list` (the API's
 ## answer to `GET /containers/json`).
-fn docker_config(list List[Json]) str
+pub fn docker_config(list List[Json]) str
     mut routes := List[DockerRoute]()
     for c in list
         if r := docker_route(c)

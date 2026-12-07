@@ -90,6 +90,11 @@ struct RespReader
     conn net.Conn
     buf bytes = b""
 
+## A reply already received, as `RespReader.reply` reads it (for fuzzing).
+pub fn resp_reply(data bytes) str ! Fail
+    mut r := RespReader(conn: net.Conn(handle: -1), buf: data)
+    r.reply()?
+
 ## One reply: a simple string, an integer or a bulk string as text; a nil
 ## bulk string as ""; an error reply as the error.
 fn RespReader.reply(mut self) str ! Fail
