@@ -9,7 +9,9 @@ Usage: client.py PORT CA [OPTION...] PATH...
   --stats       print `qpack-encoder-bytes N` last: the bytes the client's
                 QPACK encoder stream sent (more than the stream type means it
                 filled Allium's dynamic table); then `retries N`, the Retry
-                packets that came before the handshake
+                packets that came before the handshake, and
+                `largest-datagram N M`, the largest datagram from Allium
+                and how many were over 1200 bytes
   --key-update  before each round after the first, update the 1-RTT keys,
                 and after it print `key-phase N` (the client's key phase)
   --post N      POST a body of N bytes to each path instead of GET; a line
@@ -54,6 +56,12 @@ class Client(QuicConnectionProtocol):
             return frame
 
         self.h3._encode_headers = counted
+
+    def datagram_received(self, data, addr):
+        self.largest = max(getattr(self, "largest", 0), len(data))
+        if len(data) > 1200:
+            self.over_1200 = getattr(self, "over_1200", 0) + 1
+        super().datagram_received(data, addr)
 
     def quic_event_received(self, event):
         if isinstance(event, StopSendingReceived) and event.stream_id in self.waiting:
@@ -143,6 +151,7 @@ async def main():
         if stats:
             print("qpack-encoder-bytes", c.encoder_bytes)
             print("retries", c._quic._retry_count)
+            print("largest-datagram", getattr(c, "largest", 0), getattr(c, "over_1200", 0))
         c.close()
         await c.wait_closed()
     finally:

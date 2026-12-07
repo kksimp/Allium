@@ -641,6 +641,14 @@ example.com
     http3_retry on
 ```
 
+Datagrams start at 1,200 bytes, the size every QUIC path must carry.
+Once the handshake is done Allium sends one padded probe of 1,452 bytes
+(what fits a 1,500-byte Ethernet MTU); when the client acknowledges it,
+the rest of the connection uses datagrams that large, which means fewer
+packets for the same reply. A lost probe is tried at most three times and
+never counts as congestion (RFC 8899). A client that moves to a new
+address starts again at 1,200.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and

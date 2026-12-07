@@ -52,6 +52,8 @@ fn http_providers(g List[config.Setting]) List[Source]
 
 ## How a source is named in messages.
 fn Source.name(self) str
+    if self.endpoint == ""
+        return if self.kind == "kubernetes" then "kubernetes in-cluster" else self.kind
     match self.kind
         "http" => self.endpoint
         "docker" | "kubernetes" => "{self.kind} {self.endpoint}"
@@ -203,4 +205,8 @@ fn poll(i int, p Source, last str, sh Shared, started route.Plan) str?
         unreachable("{err}")
     assert_eq(j.sites.len(), 1)
     m := merged(config.Config(), [c, j])
+    assert_eq(
+        Source(kind: "kubernetes", endpoint: "", key: "", every: 1).name(),
+        "kubernetes in-cluster",
+    )
     assert_eq(m.sites.len(), 2)
