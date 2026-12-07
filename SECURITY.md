@@ -47,9 +47,10 @@ Fuzzing and the review that went with it in December 2026 found and fixed:
 - **HPACK header bomb** (AIL `std.net.http2`, [kksimp/ail#2401](https://github.com/kksimp/ail/pull/2401)):
   a 16 KB HEADERS frame that names one 4 KB table entry thousands of times
   decoded to megabytes of fields, which were then joined in quadratic time.
-  One request could take minutes of CPU. Header lists are now bounded at the
-  64 KB Allium announces, and HTTP/2 and HTTP/3 fields are held to the same
-  count and size limits as an HTTP/1.1 head.
+  One request could take minutes of CPU. The AIL fix bounds header lists at
+  the 64 KB Allium announces; Allium takes it with its next AIL pin. Allium
+  itself now holds HTTP/2 and HTTP/3 fields to the same count and size
+  limits as an HTTP/1.1 head.
 - **HTTP/3 request bodies** were held whole, with no limit, until the
   request ended, and each DATA piece copied the body so far. Bodies now
   stream in and stop at 16 MiB (as for HTTP/2) with a `413`.
