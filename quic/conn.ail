@@ -453,6 +453,7 @@ fn Conn.migrate(mut self, from str, size int, now int)
     self.migrations += 1
     # A new path: its MTU is found again.
     self.mtu = MAX_DATAGRAM
+    self.spaces[APP].rec.mss = MAX_DATAGRAM
     self.probe_pn = -1
     self.probe_tries = 0
     self.validated = false
@@ -595,6 +596,7 @@ pub fn Conn.close(mut self, code int, reason str)
             if self.probe_pn >= 0 and sp == APP and r.acked.any(|p| p.pn == self.probe_pn)
                 # The probe arrived: the path carries datagrams that large.
                 self.mtu = self.probe_target()
+                self.spaces[APP].rec.mss = self.mtu
                 self.probe_pn = -1
             self.requeue(sp, r.lost)
         Frame.Crypto(off, data) =>
