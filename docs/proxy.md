@@ -274,6 +274,33 @@ of unknown length, is streamed to the client as it arrives (chunked over
 HTTP/1.1). A streamed reply can still be gzipped (see
 [serving.md](serving.md#compression)).
 
+### X-Accel-Redirect
+
+An application can check a download's permissions and then let Allium send
+the file: with `accel_redirect on` in the `proxy` (or `fastcgi`, `scgi`,
+`uwsgi`) block, a reply carrying `X-Accel-Redirect: /path` is not sent.
+Instead the request is routed again to that path, as a `GET` (a `HEAD` stays
+a `HEAD`), or to a named route for `@name`. The backend's `Content-Type`,
+`Content-Disposition`, `Cache-Control`, `Expires`, `Accept-Ranges` and
+`Set-Cookie` go on the reply that replaces it, as nginx does. A path with
+`..` segments gets `404`.
+
+```
+files.example.com
+    proxy -> 127.0.0.1:3000
+        accel_redirect on
+    /protected/*
+        internal on
+        root /srv/uploads
+        files
+```
+
+An `internal on` route answers only requests routed to it this way, or by
+`try`; a client asking for `/protected/report.pdf` itself gets `404`.
+`accel_redirect` is off by default, unlike nginx, so a backend can't make Allium serve another of
+the site's paths unless the route asks for it. `allium import` turns it on
+where nginx would use it: in the servers that have an `internal` location.
+
 ## WebSocket
 
 A WebSocket handshake (an HTTP/1.1 `GET` with `Connection: upgrade` and

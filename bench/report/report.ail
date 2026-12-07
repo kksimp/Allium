@@ -75,6 +75,10 @@ fn render_row(dir str, n int) str ! fs.IoError
     mut out := "## Row {n}: {title}\n\n| Tool | {unit} (median) | Spread | p99 ms (median) | Server cores busy | Load cores busy | Runs | Errors | Status |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
     mut best := ""
     mut best_rate := 0.0
+    mut best_spread := 0.0
+    mut second := ""
+    mut second_rate := 0.0
+    mut second_spread := 0.0
     mut held := List[str]()
     for e in entries.sorted(by: |e| -median([r.rate for r in e.runs]))
         if e.runs.is_empty()
@@ -96,11 +100,30 @@ fn render_row(dir str, n int) str ! fs.IoError
         if errs > 0
             held.push("{e.tool} ({errs})")
         elif not capped and m > best_rate
+            second = best
+            second_rate = best_rate
+            second_spread = best_spread
             best = e.tool
             best_rate = m
+            best_spread = spread
+        elif not capped and second == ""
+            second = e.tool
+            second_rate = m
+            second_spread = spread
     if best != ""
         out = "{out}\nLeads the row: **{best}** ({best_rate:,.0} {unit}).\n"
+        if second != "" and too_close(best_rate, best_spread, second_rate, second_spread)
+            out = "{out}Too close to call: {second} is within the run-to-run spread of {best}; measure again with more runs.\n"
     "{out}{held_note(held)}"
+
+## Whether two medians differ by no more than the larger of their spreads
+## (all in percent of the leader), so the order between them is not settled
+## (the "matches" rule of v1 spec 7.1).
+fn too_close(lead float, lead_spread float, next float, next_spread float) bool
+    if lead <= 0.0
+        return false
+    gap := (lead - next) / lead * 100.0
+    gap <= lead_spread.max(next_spread)
 
 ## A tool whose every run has nothing succeeded failed, whatever the load
 ## generator's exit said: its runs are left out, so it has no numbers and
@@ -305,6 +328,11 @@ fn median(xs List[float]) float
     assert_eq(parse_run("Requests/sec: 10.0\n", false).load_busy, -1)
     assert_eq(busy_text([87, 91]), "91%")
     assert_eq(busy_text([-1]), "")
+
+@test fn close_results_are_undecided()
+    assert(too_close(100.0, 5.0, 97.0, 1.0))
+    assert(not too_close(100.0, 1.0, 90.0, 2.0))
+    assert(not too_close(0.0, 1.0, 0.0, 1.0))
 
 @test fn reads_wrk_errors()
     r := parse_run(

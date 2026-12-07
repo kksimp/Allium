@@ -352,6 +352,7 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
         if f.name.starts_with(":") or f.name == "content-length" or HOP.contains(f.name)
             continue
         r.headers.push(msg.Header(name: f.name, value: f.value))
+    r.upstream_headers = r.headers
     edit_headers(mut r.headers, g.opts, "header_down", v)
     note_load(pool, g, b, r.headers)
     cell := Mutex(List[msg.Header]())

@@ -139,9 +139,40 @@ example.com
 | `~ REGEX` | paths the regular expression matches (RE2 syntax) |
 | `~* REGEX` | the same, ignoring case |
 | `when CONDITION and ...` | requests for which every condition holds |
+| `@NAME` | no request path; the last entry of `try` sends requests to it |
 
 `*` may only end a path; anything more complex is a pattern. One route can
 list several matchers, separated by commas: `/api/*, /graphql`.
+
+### Named routes
+
+A **named route**, `@app`, is reached only through `try`: when none of the
+other entries names a file, the request goes to the named route unchanged,
+with its path and query as the client sent them. It is the usual way to serve
+an application's static files directly and pass everything else to the
+application:
+
+```
+example.com
+    root /srv/app/public
+    try {path}, @app
+    files
+
+    @app
+        proxy -> 127.0.0.1:3000
+```
+
+A named route sits directly in a site, has one name of letters, digits, `-`
+and `_`, and holds no routes of its own. It inherits the site's settings like
+any route. `allium check` reports a `try` that names a route the site doesn't
+have, and a name anywhere but last in `try`. nginx's named locations
+(`location @app`) convert to named routes. A backend's `X-Accel-Redirect` can
+name one too ([proxy.md](proxy.md#x-accel-redirect)).
+
+A route with `internal on` is like a named route reached by path: it answers
+only requests that `try`, an index file or a backend's `X-Accel-Redirect`
+routed to it, and a client's own request gets `404`. Routes inside it inherit
+the setting unless they say `internal off`.
 
 ### Which route wins
 
@@ -248,7 +279,8 @@ header_up X-Real-IP {remote_ip}
 | `{header.NAME}`, `{cookie.NAME}`, `{arg.NAME}` | a request header, cookie or query parameter |
 | `{1}` to `{9}` | the groups captured by a route's or rewrite's pattern |
 | `{root}` | the `root` directory |
-| `{time}`, `{time_iso}`, `{time_ms}`, `{duration}`, `{status}`, `{bytes_sent}`, `{request_line}`, `{upstream}`, `{upstream_duration}`, `{tls_version}` | for log templates |
+| `{tls_version}` | the TLS version, or empty over plain HTTP |
+| `{status}`, `{duration}`, `{upstream_status}`, `{upstream_header.NAME}`, `{response_header.NAME}` and the like | in log templates only; see [access logs](serving.md#access-logs) |
 
 Write `{{` and `}}` for literal braces in these values.
 
@@ -391,7 +423,7 @@ include     = "include" pattern { pattern } ;
 block       = INDENT { setting | route | include } DEDENT ;
 route       = matcher { "," matcher } block
             | "when" condition { "and" condition } block ;
-matcher     = path | "~" regex | "~*" regex ;
+matcher     = path | "~" regex | "~*" regex | "@" name ;
 setting     = name { value } [ block ] ;   (* each setting's values are in the tables below *)
 ```
 
@@ -430,7 +462,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `backlog` | `backlog NUMBER` | the global block | How many new connections each site port queues before Allium accepts them (511 by default). |
 | `reuse_port` | `reuse_port on\|off` | the global block | Open site ports with SO_REUSEPORT, so several Allium processes can share them (Linux and macOS). |
 | `grace` | `grace DURATION` | the global block | How long a reload or shutdown waits for requests in flight. |
-| `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block | How long to wait for the client's request body, or for a backend's response. |
+| `read_timeout` | `read_timeout DURATION` | the global block, a site, a proxy block, an upstream block, an mcp block, a fastcgi, scgi or uwsgi block | How long to wait for the client's request body, or for a backend's response. |
 | `write_timeout` | `write_timeout DURATION` | the global block, a site | How long a response may take to send. |
 | `idle_timeout` | `idle_timeout DURATION` | the global block, a site, a stream block | How long an idle keep-alive connection stays open. |
 | `header_timeout` | `header_timeout DURATION` | the global block, a site | How long a client may take to send its request headers. |
@@ -448,6 +480,8 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
 | `files` | `files [PATH]` | a site, a route | Serve static files from root (or the given directory). |
+| `media_type` | `media_type EXTS... -> TYPE` | a site, a route | Serve files with these extensions as this media type, in place of the built-in one. |
+| `default_media_type` | `default_media_type TYPE` | a site, a route | The media type of files whose extension isn't known (application/octet-stream by default). |
 | `index` | `index NAMES...` | a site, a route, a files block, a fastcgi, scgi or uwsgi block | The files tried for a directory request. |
 | `try` | `try PATHS...` | a site, a route | Try these paths in order and serve the first that exists; the last is routed again, =404 ends with a status, off turns it off. |
 | `proxy` | `proxy [MATCH] -> TARGET...` | a site, a route, a stream block | Send requests to these backends. |
@@ -460,7 +494,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `maintenance` | `maintenance on\|off [retry DURATION]` | a site, a route, a chain block | Answer 503 instead of running the handler, with Retry-After when retry is set. |
 | `replace` | `replace FROM TO` | a site, a route, a chain block | Replace this text in text replies (HTML, CSS, JavaScript, JSON, XML). |
 | `rewrite` | `rewrite MATCH -> TO` | a site, a route, a chain block | Change the request path before routing goes on. |
-| `errors` | `errors STATUS... -> PAGE [template]` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders. |
+| `errors` | `errors STATUS... -> PAGE [template]`<br>`errors off` | a site, a route | Serve this page for these error statuses; `template` fills in its placeholders; off turns off the pages a route would inherit. |
 | `cache` | `cache [on\|off]` | a site, a route | Cache responses in memory (and on disk). |
 | `expires` | `expires DURATION\|off` | a site, a route, a chain block | Set Cache-Control max-age (and Expires) on responses. |
 | `header` | `header NAME [VALUE]` | a site, a route, a chain block | Set a response header, add another with +Name, or remove it with -Name. |
@@ -491,8 +525,9 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `slow_start` | `slow_start DURATION` | a proxy block, an upstream block | Ramp a backend that comes back up from almost no requests to its full weight over this time. |
 | `sticky` | `sticky cookie NAME [ttl DURATION]` | a proxy block, an upstream block | Send each client back to the backend that answered it first, by a cookie. |
 | `retries` | `retries NUMBER` | a proxy block, an upstream block, an mcp block | How many other backends to try when one fails. |
-| `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long to wait for a backend connection. |
+| `connect_timeout` | `connect_timeout DURATION` | a proxy block, an upstream block, an mcp block, a fastcgi, scgi or uwsgi block | How long to wait for a backend connection. |
 | `generation_timeout` | `generation_timeout DURATION` | a proxy block, an mcp block | How long an LLM response may stream, separate from read_timeout. |
+| `accel_redirect` | `accel_redirect on\|off` | a proxy block, a fastcgi, scgi or uwsgi block | Follow the backend's X-Accel-Redirect header: route the request again to the path or named route it gives, in place of the reply. |
 | `stream` | `stream on\|off` | a proxy block, an mcp block | Pass the response through unbuffered (Server-Sent Events, token streams). |
 | `stream_requests` | `stream_requests on\|off` | a proxy block, an upstream block | Send request bodies to the backend as they arrive, not read whole first (HTTP/1.1 clients). |
 | `websocket` | `websocket on\|off` | a proxy block, an upstream block | Whether WebSocket upgrades are proxied (on by default). |
@@ -507,7 +542,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `forwarded` | `forwarded on\|off` | a proxy block, an upstream block, an mcp block | Also send the standard Forwarded header (RFC 7239) to the backend (off by default). |
 | `fail_after` | `fail_after NUMBER` | a proxy block, an upstream block, an mcp block | Mark a backend down after this many failed requests in a row. |
 | `fail_timeout` | `fail_timeout DURATION` | a proxy block, an upstream block, an mcp block | How long a failed backend stays marked down. |
-| `strip_prefix` | `strip_prefix PATH` | a proxy block, an mcp block | Remove this prefix from the path before proxying. |
+| `strip_prefix` | `strip_prefix PATH` | a proxy block, an mcp block, a files block | Remove this prefix from the path before proxying, or before looking the file up (nginx's alias). |
 | `add_prefix` | `add_prefix PATH` | a proxy block, an mcp block | Add this prefix to the path before proxying. |
 | `load_header` | `load_header NAME` | a proxy block, an upstream block | The backend response header that reports its queue depth or load. |
 

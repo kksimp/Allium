@@ -55,6 +55,13 @@ server and one configuration; example 1 uses ports 80 and 443, so it runs only
 as root. A failure prints the scratch directory it kept, with the rendered
 configurations and each server's log.
 
+### Release builds
+
+`tools/release.sh` builds the static binary for every platform into `dist/`,
+twice each to prove the build is reproducible, and checks them;
+`tools/docker.sh` builds and tests the container image from the Linux ones.
+Neither publishes anything. See [install.md](install.md).
+
 ### The AIL toolchain
 
 Allium is built with the AIL commit in `.ail-version`. `tools/ail.sh` puts that

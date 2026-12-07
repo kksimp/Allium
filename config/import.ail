@@ -73,6 +73,58 @@ pub NOT_NEEDED := {
     "zone": "Allium shares upstream state between workers without a zone",
     "reset_timedout_connection": "Allium resets timed-out connections",
     "lingering_close": "Allium closes connections itself",
+    "lingering_time": "Allium closes connections itself",
+    "lingering_timeout": "Allium closes connections itself",
+    "log_not_found": "Allium doesn't write requests for missing files to the error log",
+    "log_subrequest": "Allium has no subrequests",
+    "sendfile_max_chunk": "Allium sends large files in chunks itself",
+    "aio": "Allium reads files with its own I/O",
+    "aio_write": "Allium reads files with its own I/O",
+    "directio": "Allium reads files with its own I/O",
+    "output_buffers": "Allium sizes its buffers itself",
+    "postpone_output": "Allium sizes its buffers itself",
+    "pcre_jit": "Allium's regular expressions need no JIT setting",
+    "worker_cpu_affinity": "Allium places its threads itself",
+    "worker_priority": "Allium places its threads itself",
+    "worker_shutdown_timeout": "Allium waits for requests in flight for `grace` (10s by default)",
+    "thread_pool": "Allium manages its own threads",
+    "timer_resolution": "Allium reads the clock itself",
+    "proxy_max_temp_file_size": "Allium never writes proxied responses to temporary files",
+    "proxy_temp_file_write_size": "Allium never writes proxied responses to temporary files",
+    "proxy_temp_path": "Allium never writes proxied responses to temporary files",
+    "fastcgi_max_temp_file_size": "Allium never writes FastCGI responses to temporary files",
+    "fastcgi_temp_path": "Allium never writes FastCGI responses to temporary files",
+    "uwsgi_temp_path": "Allium never writes uwsgi responses to temporary files",
+    "scgi_temp_path": "Allium never writes SCGI responses to temporary files",
+    "client_body_temp_path": "Allium keeps request bodies itself",
+    "client_body_in_file_only": "Allium keeps request bodies itself",
+    "fastcgi_keep_conn": "Allium keeps FastCGI connections open and reuses them",
+    "fastcgi_buffering": "Allium handles FastCGI buffering itself",
+    "fastcgi_busy_buffers_size": "Allium sizes its buffers itself",
+    "fastcgi_temp_file_write_size": "Allium never writes FastCGI responses to temporary files",
+    "resolver": "Allium uses the system's DNS resolver",
+    "resolver_timeout": "Allium uses the system's DNS resolver",
+    "real_ip_recursive": "Allium always reads past trusted addresses",
+    "ssl_early_data": "Allium doesn't accept TLS early data",
+    "ssl_session_ticket_key": "Allium rotates its session ticket keys itself",
+    "ssl_conf_command": "Allium's TLS is not OpenSSL and takes no OpenSSL commands",
+    "msie_padding": "Allium sends no padding for old Internet Explorer versions",
+    "msie_refresh": "Allium sends no refresh pages for old Internet Explorer versions",
+    "port_in_redirect": "Allium's redirects name the port the client used",
+    "server_name_in_redirect": "Allium's redirects name the host the client asked for",
+    "absolute_redirect": "Allium's redirects are absolute URLs",
+    "disable_symlinks": "Allium checks symbolic links itself",
+    "map_hash_bucket_size": "Allium has no hash tables to size",
+    "map_hash_max_size": "Allium has no hash tables to size",
+    "proxy_headers_hash_max_size": "Allium has no hash tables to size",
+    "proxy_headers_hash_bucket_size": "Allium has no hash tables to size",
+    "variables_hash_bucket_size": "Allium has no hash tables to size",
+    "http2_max_concurrent_streams": "Allium sets HTTP/2 stream limits itself",
+    "http2_recv_buffer_size": "Allium sizes its buffers itself",
+    "http2_chunk_size": "Allium sizes HTTP/2 frames itself",
+    "http2_push_preload": "Allium doesn't use HTTP/2 server push, which browsers have dropped",
+    "http2_push": "Allium doesn't use HTTP/2 server push, which browsers have dropped",
+    "chunked_transfer_encoding": "Allium uses chunked encoding when a response's length is unknown",
 }
 
 ## Standard nginx include files and what Allium does instead.
@@ -86,9 +138,28 @@ pub STANDARD_INCLUDES := {
     "scgi_params": "Allium sends the standard SCGI parameters",
 }
 
+## The TLS settings `certbot --nginx` includes from
+## /etc/letsencrypt/options-ssl-nginx.conf.
+CERTBOT_OPTIONS := "ssl_session_cache shared:le_nginx_SSL:10m;\nssl_session_timeout 1440m;\nssl_session_tickets off;\nssl_protocols TLSv1.2 TLSv1.3;\nssl_prefer_server_ciphers off;\nssl_ciphers \"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384\";\n"
+
+## What Allium does instead of a standard include file, which may be named
+## by its full path (`/etc/nginx/mime.types`).
+fn standard_include(name str) str?
+    if r := STANDARD_INCLUDES.get(name)
+        return r
+    for k, r in STANDARD_INCLUDES
+        if name.ends_with("/{k}")
+            return r
+    none
+
+fn is_standard_include(name str) bool
+    if _ := standard_include(name)
+        return true
+    false
+
 ## The nginx directives that take no value; any other directive with no
 ## value and no block is an error, as nginx refuses it.
-NO_VALUE := ["ip_hash", "least_conn", "random", "internal", "ntlm"]
+NO_VALUE := ["ip_hash", "least_conn", "random", "internal", "ntlm", "break"]
 
 ## Converts the nginx configuration at `path`, following its includes.
 pub fn import_nginx(path str) Imported ! ConfigError
@@ -140,11 +211,35 @@ struct Converter
     listen_dirs List[NDir] = []
     ## `limit_req_status`, or nginx's default.
     limit_status str = "503"
+    ## error_log lines of the main and http levels, in order, and the first
+    ## server's own (Allium writes one error log, set in the global block).
+    ## Whether the file is an include file of http, server or location
+    ## settings rather than a whole configuration.
+    snippet bool = false
+    ## Whether the server being converted has an internal location, which
+    ## nginx's X-Accel-Redirect reaches: its proxies get `accel_redirect on`.
+    accel bool = false
+    ## Whether the server being converted listens with `proxy_protocol`.
+    pp_listen bool = false
+    ## Variables mapped from $http_upgrade, as `$connection_upgrade` is.
+    upgrade_vars Set[str] = Set[str]()
+    main_error_logs List[NDir] = []
+    site_error_logs List[Node] = []
+    ## Trusted proxy ranges and the client IP header from set_real_ip_from and
+    ## real_ip_header at any level, for the global block.
+    trusted List[str] = []
+    trusted_dir List[NDir] = []
+    client_ip_header List[Node] = []
 
 fn Converter.skip(mut self, d NDir, reason str)
+    # A directive copied into several routes is reported once.
+    if self.unmapped.any(|u| u.file == d.file and u.line == d.line and u.reason == reason)
+        return
     self.unmapped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
 
 fn Converter.drop(mut self, d NDir, reason str)
+    if self.dropped.any(|u| u.file == d.file and u.line == d.line and u.reason == reason)
+        return
     self.dropped.push(Skipped(file: d.file, line: d.line, directive: d.text(), reason: reason))
 
 ## The comment left in the output for a directive that was not converted.
@@ -174,7 +269,7 @@ fn Converter.expand(
             e.block = self.expand(d.block, mut files, depth, mut ps)
             out.push(e)
             continue
-        if d.args.len() != 1 or STANDARD_INCLUDES.contains(d.args[0]) or not self.follow
+        if d.args.len() != 1 or is_standard_include(d.args[0]) or not self.follow
             out.push(d)
             continue
         pattern := path.join(self.base, d.args[0])
@@ -186,7 +281,12 @@ fn Converter.expand(
         for f in matches
             if files.contains(f)
                 continue
-            text := fs.read_text(f) else
+            mut text := fs.read_text(f) else ""
+            if text == "" and f.ends_with("letsencrypt/options-ssl-nginx.conf")
+                # certbot's TLS settings, as certbot writes them, when the
+                # file isn't on this machine.
+                text = CERTBOT_OPTIONS
+            if text == ""
                 out.push(d)
                 continue
             files.push(f)
@@ -209,13 +309,23 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         # Comments above the first directive belong to the file, not to it.
         head = ds[0].lead
         ds[0].lead = []
+    # An include file of a server's settings (locations, a root), as apps
+    # ship for `include` inside a server block: read as one server.
+    if not ds.any(|d| MAIN_LEVEL.contains(d.name))
+        and ds.any(|d| d.name == "location" or d.name == "root")
+        line := ds[0].line
+        ds = [NDir(name: "server", block: ds, has_block: true, file: ds[0].file, line: line)]
+        head.push("# allium import: this file holds one server's settings (an include file), converted as one server listening on port 80")
+    self.snippet = not ds.any(|d| MAIN_LEVEL.contains(d.name))
     for d in ds
         match d.name
             "user" => global.push(self.mapped(d, cat(["user", d.args[0]], d.args[1..])))
             "worker_processes" =>
                 v := if d.args.len() > 0 then d.args[0] else "auto"
                 global.push(self.mapped(d, ["workers", v]))
-            "error_log" => global.extend(self.error_log(d))
+            "error_log" =>
+                self.main_error_logs.push(d)
+                global.extend(self.error_log(d))
             "events" =>
                 for e in d.block
                     self.drop(e, NOT_NEEDED.get(e.name) else "Allium has no events block")
@@ -230,6 +340,7 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
                 streams.extend(st.1)
             "include" => self.include_note(d, mut global)
             "load_module" => self.drop(d, "Allium's features are compiled in")
+            "types" | "default_type" if ds.any(|x| x.name == "server") => loose.push(d)
             "server" | "upstream" | "limit_req_zone" | "log_format" | "proxy_cache_path" | "map" =>
                 # A file of server blocks with no http block around them, as
                 # in sites-available/: read as if it were inside one.
@@ -240,6 +351,13 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         global.extend(h.0)
         upstreams.extend(h.1)
         sites.extend(h.2)
+    self.one_error_log(mut global)
+    if self.trusted.len() > 0
+        global.push(self.mapped(
+            self.trusted_dir[0],
+            ["trusted_proxies"].concat(commas(self.trusted)),
+        ))
+    global.extend(self.client_ip_header)
     for n in self.listen_globals
         global.push(n)
     if b := self.bind_node()
@@ -254,16 +372,62 @@ fn Converter.top(mut self, dirs List[NDir]) List[Node]
         out[0].lead = cat(head, out[0].lead)
     out
 
+## Allium writes one error log. Of the main and http levels' error_log lines
+## the last wins (in the place of the first); with none, the first server's
+## own error_log moves to the global block.
+fn Converter.one_error_log(mut self, mut global List[Node])
+    mut at := List[int]()
+    for i, n in global.enumerate()
+        if n.head() == "error_log"
+            at.push(i)
+    if at.len() == 0
+        global.extend(self.site_error_logs)
+        return
+    if at.len() == 1
+        return
+    global[at[0]] = global[at[at.len() - 1]]
+    for k in 1..at.len()
+        global.remove_at(at[at.len() - k])
+    logs := self.main_error_logs
+    for e in logs[..logs.len() - 1]
+        self.drop(e, "Allium writes one error log; the last error_log line is used")
+
 fn Converter.generic_top(mut self, d NDir, mut into List[Node])
     if reason := NOT_NEEDED.get(d.name)
         self.drop(d, reason)
         return
+    if self.snippet
+        self.skip(
+            d,
+            "this file holds settings for an http block, server or location; import the configuration that includes it",
+        )
+        into.push(unmapped_node(d, "belongs in an http block, server or location"))
+        return
     self.skip(d, "no Allium equivalent at the top level")
     into.push(unmapped_node(d, "no Allium equivalent at the top level"))
 
+## Directives of nginx's main level, or that make a file a configuration of
+## its own rather than an include file.
+MAIN_LEVEL := {
+    "http",
+    "events",
+    "stream",
+    "server",
+    "upstream",
+    "user",
+    "worker_processes",
+    "load_module",
+    "map",
+    "log_format",
+    "limit_req_zone",
+    "proxy_cache_path",
+    "error_log",
+    "pid",
+}
+
 fn Converter.include_note(mut self, d NDir, mut into List[Node])
     name := if d.args.len() > 0 then d.args[0] else ""
-    if reason := STANDARD_INCLUDES.get(name)
+    if reason := standard_include(name)
         self.drop(d, reason)
         return
     self.skip(d, "the file could not be read")
@@ -341,7 +505,7 @@ fn Converter.error_log(mut self, d NDir) List[Node]
     if d.args.len() == 0
         self.skip(d, "no file given")
         return [unmapped_node(d, "no file given")]
-    to := if d.args[0] == "/dev/null" then "off" else d.args[0]
+    to := log_path(d.args[0])
     if d.args.len() > 1
         level := match d.args[1]
             "debug" => "debug"
@@ -358,8 +522,6 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
     mut upstreams := List[Node]()
     mut sites := List[Node]()
     mut inherited := List[NDir]()
-    mut trusted := List[str]()
-    mut trusted_at := -1
     # First pass: what servers refer to by name.
     for d in dirs
         match d.name
@@ -371,6 +533,9 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
             "upstream" =>
                 if d.args.len() > 0
                     self.upstream_names.add(d.args[0])
+            "map" =>
+                if d.args.len() == 2 and d.args[0] == "$http_upgrade"
+                    self.upgrade_vars.add(d.args[1])
             "proxy_cache_path" =>
                 zone := d.args.find(|a| a.starts_with("keys_zone=")) else ""
                 name := (zone.strip_prefix("keys_zone=") else "").split(":")[0]
@@ -382,7 +547,9 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
             "server" => sites.extend(self.server(d, inherited))
             "upstream" => upstreams.push(self.upstream(d))
             "limit_req_zone" | "log_format" | "proxy_cache_path" => nothing()
-            "error_log" => global.extend(self.error_log(d))
+            "error_log" =>
+                self.main_error_logs.push(d)
+                global.extend(self.error_log(d))
             "include" => self.include_note(d, mut global)
             "keepalive_timeout" => global.push(self.time_setting(d, "idle_timeout"))
             "client_header_timeout" => global.push(self.time_setting(d, "header_timeout"))
@@ -396,41 +563,52 @@ fn Converter.http(mut self, dirs List[NDir])(List[Node], List[Node], List[Node])
                 if d.args.len() > 0 and d.args[0] == "application/octet-stream"
                     self.drop(d, "Allium's default type is application/octet-stream")
                 else
-                    self.skip(d, "Allium has no default_type setting")
-                    global.push(unmapped_node(d, "Allium has no default_type setting"))
+                    inherited.push(d)
             "map" if d.args.len() == 2 and d.args[0] == "$http_upgrade" =>
                 self.drop(d, "Allium proxies WebSocket upgrades by default")
             "map" | "geo" | "split_clients" | "perl_set" | "js_set" =>
                 self.skip(d, "Allium has no variables to define")
                 global.push(unmapped_node(d, "Allium has no variables to define"))
-            "types" => self.drop(d, "Allium has the MIME types built in")
-            "set_real_ip_from" =>
-                ranges := [a for a in d.args if not a.starts_with("unix:")]
-                if ranges.len() == 0
-                    self.skip(d, "Allium has no Unix sockets yet")
-                elif trusted_at < 0
-                    trusted.extend(ranges)
-                    global.push(self.mapped(d, ["trusted_proxies"].concat(commas(ranges))))
-                    trusted_at = global.len() - 1
-                else
-                    trusted.extend(ranges)
-                    self.drop(d, "merged into the trusted_proxies line")
-            "real_ip_header" =>
-                if d.args.len() > 0 and d.args[0] == "proxy_protocol"
-                    self.skip(d, "PROXY protocol in is built for stream blocks only")
-                elif d.args.len() > 0 and d.args[0].to_lower() != "x-forwarded-for"
-                    global.push(self.mapped(d, ["client_ip_header", d.args[0]]))
-                else
-                    self.drop(d, "X-Forwarded-For is Allium's default")
-            "real_ip_recursive" => self.drop(d, "Allium always reads past trusted addresses")
+            "types" => inherited.push(d)
+            "set_real_ip_from" => self.real_ip_from(d)
+            "real_ip_header" => self.real_ip_header(d)
             _ =>
                 if reason := NOT_NEEDED.get(d.name)
                     self.drop(d, reason)
                 else
                     inherited.push(d)
-    if trusted_at >= 0
-        global[trusted_at].tokens = toks(["trusted_proxies"].concat(commas(trusted)))
     (global, upstreams, sites)
+
+## `set_real_ip_from`, at any level: Allium trusts proxies in the global block.
+fn Converter.real_ip_from(mut self, d NDir)
+    ranges := [a for a in d.args if not a.starts_with("unix:")]
+    if ranges.len() == 0
+        self.drop(d, "a Unix socket client is trusted already")
+        return
+    for r in ranges
+        if not self.trusted.contains(r)
+            self.trusted.push(r)
+    if self.trusted_dir.len() == 0
+        self.trusted_dir.push(d)
+    else
+        self.drop(d, "merged into the global trusted_proxies line")
+
+## `real_ip_header`, at any level: the global client_ip_header.
+fn Converter.real_ip_header(mut self, d NDir)
+    if d.args.len() == 0
+        return
+    h := d.args[0]
+    if h == "proxy_protocol"
+        self.drop(
+            d,
+            "the client address comes from the PROXY protocol header, read with proxy_protocol on",
+        )
+    elif h.to_lower() == "x-forwarded-for"
+        self.drop(d, "X-Forwarded-For is Allium's default")
+    elif self.client_ip_header.len() > 0
+        self.drop(d, "Allium reads one client IP header, from the global block")
+    else
+        self.client_ip_header.push(self.mapped(d, ["client_ip_header", h]))
 
 fn Converter.zone(mut self, d NDir)
     mut by := List[str]()
@@ -508,6 +686,10 @@ fn Converter.upstream(mut self, d NDir) Node
                     self.skip(e, "the hash key uses a variable Allium doesn't have")
                     kids.push(unmapped_node(e, "the hash key uses a variable Allium doesn't have"))
             "keepalive" => kids.push(self.mapped(e, ["keepalive", e.args[0]]))
+            "keepalive_timeout" | "keepalive_time" | "keepalive_requests" => self.drop(
+                e,
+                "Allium keeps idle backend connections until the backend closes them",
+            )
             _ =>
                 if reason := NOT_NEEDED.get(e.name)
                     self.drop(e, reason)
@@ -529,7 +711,9 @@ fn target_text(a str, upstreams Set[str]) str
     "{a}:80"
 
 ## A `server` block: one site, with routes for its locations.
-fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
+fn Converter.server(mut self, d0 NDir, inherited List[NDir]) List[Node]
+    d := self.constants(d0)
+    self.accel = has_internal(d.block)
     mut listens := List[NDir]()
     mut names := List[str]()
     mut body := List[NDir]()
@@ -547,34 +731,158 @@ fn Converter.server(mut self, d NDir, inherited List[NDir]) List[Node]
                     if n.starts_with("~")
                         self.skip(e, "regular-expression server names have no Allium equivalent")
                         continue
+                    if not host_like(n)
+                        self.skip(
+                            e,
+                            "\"{n}\" is not a host name; fill in the template's placeholder and import again",
+                        )
+                        continue
                     names.push(if n.starts_with(".") then "*{n}" else n)
             _ => body.push(e)
+    # `if ($host = NAME) { return 301 ...; }`, as certbot writes: NAME gets
+    # a site of its own that redirects.
+    mut out := List[Node]()
+    mut rest := List[NDir]()
+    mut redirected := 0
+    for e in body
+        if h := host_if(e)
+            if names.contains(h)
+                addrs, _ := self.addresses(listens, [h], d)
+                mut site := node(toks(commas(addrs)), [self.return_node(e.block[0])])
+                site.lead = e.lead
+                out.push(site)
+                names = names.filter(|n| n != h)
+                redirected += 1
+                continue
+        rest.push(e)
+    body = rest
+    if redirected > 0 and names.len() == 0
+        # Every name redirects; what is left only answered other hosts,
+        # which Allium answers with 404 by itself.
+        for e in body
+            if e.name != "return" or e.args != ["404"]
+                self.skip(
+                    e,
+                    "every host this server names has its own redirect, so this would answer no request",
+                )
+            else
+                self.drop(e, "Allium answers hosts no site names with 404")
+        return out
+    # A catch-all server that only refuses unknown hosts (`return 444`,
+    # `ssl_reject_handshake on`): Allium refuses them without a site.
+    if names.len() == 0 and refuses_unknown(body)
+        for e in body
+            if e.name == "return" or e.name == "ssl_reject_handshake"
+                self.drop(e, "Allium answers hosts no site names with 404 (421 over TLS)")
+        mut c := node([word("#")], [])
+        c.tokens = []
+        c.lead = d.lead
+        c.lead.push("# nginx line {d.line}: a catch-all server that refused unknown hosts; Allium answers them with 404 (421 over TLS) without a site")
+        out.push(c)
+        return out
     # `location /` is the site's own settings.
     mut site_body := List[NDir]()
     mut locations := List[NDir]()
+    # Locations nested in `location /` are the site's routes too, but its
+    # regexes apply only where `/` is the longest prefix: they aren't
+    # copied into the other prefix routes.
+    mut under_root := List[NDir]()
     for e in body
         if e.name == "location" and e.args.len() == 1 and e.args[0] == "/"
             for x in e.block
-                site_body.push(x)
+                if x.name == "location"
+                    under_root.push(x)
+                else
+                    site_body.push(x)
         elif e.name == "location"
             locations.push(e)
         else
             site_body.push(e)
     site_body = override(site_body)
+    self.pp_listen = false
     addrs, ssl := self.addresses(listens, names, d)
     mut kids := self.body(site_body, "S", "", ssl)
+    if self.pp_listen
+        # `listen ... proxy_protocol`: the client's address comes from the
+        # PROXY protocol header a load balancer sends first.
+        kids.insert(0, node(toks(["proxy_protocol", "on"]), []))
     if handler_of(kids) == "" and has_root(site_body)
         kids.push(node([word("files")], []))
     regexes := locations.filter(|l| l.args.len() > 0 and (l.args[0] == "~" or l.args[0] == "~*"))
-    up := Inherit(handler: handler_of(kids), try: site_body.any(|x| x.name == "try_files"))
+    locations.extend(under_root)
+    site_pages := site_body.filter(|x| x.name == "error_page")
+    mut written := "full"
+    if site_pages.len() > 0 and passes_on(handler_of(kids)) and not intercepts(
+        handler_of(kids),
+        site_body,
+    )
+        kids = kids.filter(|k| k.head() != "errors")
+        kids.extend(self.errors_nodes(site_pages, true))
+        written = "filtered"
+    up := Inherit(
+        handler: handler_of(kids),
+        try: site_body.any(|x| x.name == "try_files"),
+        pass: site_body.filter(|x| pass_family(x) != ""),
+        pages: site_pages,
+        written: written,
+    )
     for l in locations
         kids.push(self.location(l, regexes, up))
     for r in self.slash_redirects(locations)
         kids.push(r)
+    if kids.len() > 0 and kids.all(|k| k.tokens.len() == 0)
+        out.push(comment_block(d, kids))
+        return out
     mut site := node(toks(commas(addrs)), kids)
     site.lead = d.lead
     site.comment = d.comment
+    if out.len() > 0
+        out.push(site)
+        return out
     [site]
+
+## Whether a server_name entry is a host name Allium can use, rather than
+## a template's placeholder such as `$\{HOST}` or `<domain>`.
+fn host_like(n str) bool
+    if n.starts_with("[") and n.ends_with("]")
+        return n
+            .chars()
+            .all(|c| c.is_alpha() or c.is_digit() or c == ':' or c == '[' or c == ']' or c == '.')
+    n.chars().all(|c| c.is_alpha() or c.is_digit() or c == '.' or c == '-' or c == '*')
+
+## The host of `if ($host = NAME) { return ...; }`, the redirect certbot
+## writes, or none for any other `if`.
+fn host_if(e NDir) str?
+    if e.name != "if" or e.block.len() != 1 or e.block[0].name != "return"
+        return none
+    cond := e.args.join(" ").replace("(", " ").replace(")", " ").split(" ").filter(|w| w != "")
+    if cond.len() != 3 or cond[1] != "="
+        return none
+    if cond[0] != "$host" and cond[0] != "$http_host" and cond[0] != "$server_name"
+        return none
+    if not host_like(cond[2])
+        return none
+    cond[2]
+
+## Whether a server's directives only refuse requests: `return 444` or
+## `ssl_reject_handshake on`, with logging and listening around them.
+fn refuses_unknown(body List[NDir]) bool
+    mut refuses := false
+    for e in body
+        if e.name == "return" and e.args == ["444"]
+            refuses = true
+        elif e.name == "ssl_reject_handshake" and e.args == ["on"]
+            refuses = true
+        elif not [
+            "access_log",
+            "error_log",
+            "log_not_found",
+            "ssl_certificate",
+            "ssl_certificate_key",
+            "http2",
+        ].contains(e.name) and not NOT_NEEDED.contains(e.name)
+            return false
+    refuses
 
 ## Directives with later ones of the same name winning (location / over the
 ## server's own), except the ones nginx allows many of.
@@ -592,6 +900,11 @@ fn override(dirs List[NDir]) List[NDir]
         "limit_req",
         "include",
         "location",
+        "proxy_cache_valid",
+        "proxy_hide_header",
+        "fastcgi_hide_header",
+        "set_real_ip_from",
+        "error_log",
     }
     mut out := List[NDir]()
     for d in dirs
@@ -625,6 +938,83 @@ HANDLER_HEADS := ["proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "redi
 struct Inherit
     handler str
     try bool
+    ## Backend settings in force: proxy_set_header, fastcgi_param and the like.
+    pass List[NDir] = []
+    ## The error_page lines in force, and what the Allium route in force has
+    ## of them: "full", or "filtered" (502 and 504 only, for a backend).
+    pages List[NDir] = []
+    written str = "full"
+    ## Whether the route in force is `internal on`, which Allium routes
+    ## inherit and nginx locations don't.
+    internal bool = false
+
+## The family of a backend setting that nginx locations inherit, or "".
+## A location that sets any directive of a family inherits none of that
+## family (`proxy_set_header` lines are replaced as a whole).
+fn pass_family(d NDir) str
+    if d.name == "include" and d.args.len() > 0
+        a := d.args[0]
+        if a == "proxy_params" or a.ends_with("/proxy_params")
+            return "proxy_set_header"
+        if is_standard_include(a)
+            return ""
+        return ""
+    if PASS_DOWN.contains(d.name)
+        return d.name
+    ""
+
+## The inherited backend settings a location with these directives keeps,
+## without their comments (those stay with the server's own lines).
+fn inherited_pass(pass List[NDir], inner List[NDir]) List[NDir]
+    mut out := List[NDir]()
+    for p in pass
+        fam := pass_family(p)
+        if inner.any(|x| pass_family(x) == fam)
+            continue
+        mut q := p
+        q.lead = []
+        q.comment = ""
+        out.push(q)
+    out
+
+## Backend settings that nginx locations inherit from their server.
+PASS_DOWN := {
+    "proxy_set_header",
+    "proxy_hide_header",
+    "proxy_connect_timeout",
+    "proxy_read_timeout",
+    "proxy_send_timeout",
+    "proxy_buffering",
+    "proxy_request_buffering",
+    "proxy_next_upstream_tries",
+    "proxy_ssl_verify",
+    "proxy_ssl_trusted_certificate",
+    "proxy_ssl_name",
+    "proxy_http_version",
+    "proxy_redirect",
+    "proxy_cache",
+    "proxy_cache_valid",
+    "proxy_cache_key",
+    "proxy_cache_lock",
+    "proxy_cache_use_stale",
+    "grpc_read_timeout",
+    "fastcgi_param",
+    "fastcgi_index",
+    "fastcgi_read_timeout",
+    "fastcgi_connect_timeout",
+    "fastcgi_send_timeout",
+    "fastcgi_intercept_errors",
+    "proxy_intercept_errors",
+    "scgi_intercept_errors",
+    "uwsgi_intercept_errors",
+    "fastcgi_hide_header",
+    "fastcgi_buffers",
+    "fastcgi_buffer_size",
+    "scgi_param",
+    "scgi_read_timeout",
+    "uwsgi_param",
+    "uwsgi_read_timeout",
+}
 
 ## nginx answers `/api` with a redirect to `/api/` when the location
 ## `/api/` passes requests on (proxy_pass and the like) and no location is
@@ -701,10 +1091,11 @@ fn Converter.addresses(mut self, listens List[NDir], names List[str], server NDi
                 "deferred",
                 "fastopen",
                 "so_keepalive=on",
+                "proxy_protocol",
             ].contains(opt) and not opt.starts_with("backlog=")
                 self.skip(l, "the listen option {opt} has no Allium equivalent")
             if opt == "proxy_protocol"
-                self.skip(l, "PROXY protocol on HTTP listeners is not converted yet")
+                self.pp_listen = true
         if not ports.contains((port, ssl))
             ports.push((port, ssl))
     if ports.len() == 0
@@ -741,6 +1132,7 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
     mut compress := List[str]()
     mut compress_kids := List[Node]()
     mut files_kids := List[Node]()
+    mut files_path := ""
     mut cache_kids := List[Node]()
     mut cache_on := false
     mut host_set := false
@@ -750,16 +1142,28 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
         a := d.args
         match d.name
             "root" => out.push(self.mapped(d, ["root", a[0]]))
-            "alias" => files_kids.push(self.mapped(
-                d,
-                ["# alias: files serves this directory with the route's prefix removed"],
-            ))
+            "alias" =>
+                if prefix == "" or a[0].contains("$")
+                    self.skip(d, "alias is converted in plain prefix locations only")
+                    out.push(unmapped_node(d, "alias is converted in plain prefix locations only"))
+                else
+                    # The files are under the alias, without the route's prefix.
+                    files_path = a[0]
+                    files_kids.insert(0, self.mapped(d, ["strip_prefix", prefix]))
             "index" => out.push(self.mapped(d, cat(["index"], commas(a))))
+            "try_files" if a.len() == 2
+                and a[1] == "=404"
+                and (a[0] == "$fastcgi_script_name" or a[0] == "$uri")
+                and splits_php(dirs) =>
+                self.drop(d, "Allium's split answers 404 for a script that doesn't exist")
             "try_files" =>
                 mut parts := List[str]()
                 mut ok := true
-                for x in a
-                    if x.starts_with("@")
+                for i, x in a.enumerate()
+                    if x.starts_with("@") and i == a.len() - 1 and named_ok(x)
+                        # The named location, a named route in Allium.
+                        parts.push(x)
+                    elif x.starts_with("@")
                         ok = false
                     elif v := vars_text(x)
                         parts.push(v)
@@ -768,11 +1172,8 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                 if ok
                     out.push(self.mapped(d, cat(["try"], commas(parts))))
                 else
-                    self.skip(d, "named locations and these variables have no Allium equivalent")
-                    out.push(unmapped_node(
-                        d,
-                        "named locations and these variables have no Allium equivalent",
-                    ))
+                    self.skip(d, "these variables have no Allium equivalent")
+                    out.push(unmapped_node(d, "these variables have no Allium equivalent"))
             "autoindex" =>
                 if a.len() > 0 and a[0] == "on"
                     files_kids.push(self.mapped(d, ["browse", "on"]))
@@ -803,16 +1204,29 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             "fastcgi_index" => fastcgi_kids.push(self.mapped(d, ["index", a[0]]))
             "fastcgi_split_path_info" =>
                 suffix := if a[0].contains("\\.php") then ".php" else ""
-                if suffix != ""
+                if suffix != "" and fastcgi_kids.any(|k| k.head() == "split")
+                    self.drop(d, "the same split as the line above")
+                elif suffix != ""
                     fastcgi_kids.push(self.mapped(d, ["split", suffix]))
                 else
                     self.skip(d, "only the .php split is converted")
             "fastcgi_read_timeout" | "scgi_read_timeout" | "uwsgi_read_timeout" => fastcgi_kids.push(
                 self.time_setting(d, "read_timeout"),
             )
-            "fastcgi_intercept_errors" | "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
+            "fastcgi_connect_timeout" | "scgi_connect_timeout" | "uwsgi_connect_timeout" => fastcgi_kids.push(
+                self.time_setting(d, "connect_timeout"),
+            )
+            "fastcgi_send_timeout" | "scgi_send_timeout" | "uwsgi_send_timeout" => self.drop(
                 d,
-                "Allium handles FastCGI buffering and errors itself",
+                "Allium's read_timeout covers sending to the backend",
+            )
+            "fastcgi_buffers" | "fastcgi_buffer_size" => self.drop(
+                d,
+                "Allium handles FastCGI buffering itself",
+            )
+            "proxy_intercept_errors" | "fastcgi_intercept_errors" | "scgi_intercept_errors" | "uwsgi_intercept_errors" => self.drop(
+                d,
+                "the route's errors lines say which statuses get error pages",
             )
             "proxy_set_header" =>
                 if a.len() < 2
@@ -824,8 +1238,11 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                     host_set = true
                     self.drop(d, "Allium passes the client's Host header by default")
                 elif lower == "upgrade"
-                    or (lower == "connection" and (value.to_lower() == "upgrade" or value == "$connection_upgrade"))
+                    or (lower == "connection" and (value.to_lower() == "upgrade" or value == "$connection_upgrade" or self.upgrade_vars.contains(value)))
                     self.drop(d, "Allium proxies WebSocket upgrades by default")
+                elif value == ""
+                    # An empty value means nginx doesn't send the header.
+                    proxy_kids.push(self.mapped(d, ["header_up", "-{name}"]))
                 elif v := vars_text(value)
                     if lower == "host"
                         host_set = true
@@ -874,7 +1291,18 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                             words.extend(["max", size_of(m.strip_prefix("max_size=") else "")])
                         cache_kids.push(self.mapped(p, words))
             "proxy_cache_valid" =>
-                cache_kids.push(self.mapped(d, ["ttl", duration_of(a[a.len() - 1])]))
+                # Allium has one ttl for every cacheable status: the one nginx
+                # gives 200 responses.
+                codes := a[..a.len() - 1]
+                if codes.len() > 0 and not codes.contains("200") and not codes.contains("any")
+                    self.drop(
+                        d,
+                        "Allium caches every cacheable status for the one ttl (nginx's for 200)",
+                    )
+                elif cache_kids.any(|k| k.head() == "ttl")
+                    self.drop(d, "Allium has one ttl; the first line for 200 is used")
+                else
+                    cache_kids.push(self.mapped(d, ["ttl", duration_of(a[a.len() - 1])]))
             "proxy_cache_key" =>
                 if v := vars_text(a.join(" "))
                     cache_kids.push(self.mapped(d, ["key", v]))
@@ -1005,12 +1433,34 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                 and d.block[0].name == "deny"
                 and d.block[0].args == ["all"] =>
                 out.push(self.mapped(d, ["methods"].concat(commas(a))))
-            "add_trailer" | "if" | "set" | "map" | "ssi" | "internal" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
+            "set" if a.len() == 2 and a[1] == "$fastcgi_path_info" => self.drop(
+                d,
+                "Allium sets PATH_INFO from the split",
+            )
+            "types" => out.extend(self.media_types(d))
+            "default_type" => out.push(self.mapped(d, ["default_media_type", a[0]]))
+            "proxy_ignore_headers" | "fastcgi_ignore_headers" =>
+                others := a.filter(|h| h.to_lower() != "x-accel-redirect")
+                if others.len() == 0
+                    self.drop(d, "accel_redirect is left off")
+                else
+                    self.skip(d, "Allium has no setting to ignore {others.join(", ")}")
+                    out.push(unmapped_node(
+                        d,
+                        "Allium has no setting to ignore {others.join(", ")}",
+                    ))
+            "internal" =>
+                if ctx == "R"
+                    out.push(self.mapped(d, ["internal", "on"]))
+                else
+                    self.skip(d, "internal belongs in a location")
+                    out.push(unmapped_node(d, "internal belongs in a location"))
+            "add_trailer" | "if" | "set" | "map" | "ssi" | "limit_except" | "satisfy" | "limit_conn" | "mirror" | "perl" | "js_content" | "lua" | "content_by_lua_block" =>
                 self.skip(d, "no Allium equivalent")
                 out.push(unmapped_node(d, "no Allium equivalent"))
             "include" =>
                 name := if a.len() > 0 then a[0] else ""
-                if name == "proxy_params"
+                if name == "proxy_params" or name.ends_with("/proxy_params")
                     host_set = true
                     proxy_kids.push(self.mapped(d, ["header_up", "X-Real-IP", "\{remote_ip}"]))
                     proxy_kids.push(node(
@@ -1018,12 +1468,78 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                         [],
                     ))
                     proxy_kids.push(node(toks(["header_up", "X-Forwarded-Proto", "\{scheme}"]), []))
+                elif name == "snippets/fastcgi-php.conf"
+                    or name.ends_with("/snippets/fastcgi-php.conf")
+                    # Debian's snippet splits PATH_INFO after .php and
+                    # answers 404 for a script that doesn't exist, as
+                    # Allium's split does.
+                    if not fastcgi_kids.any(|k| k.head() == "split")
+                        fastcgi_kids.push(self.mapped(d, ["split", ".php"]))
                 else
                     self.include_note(d, mut out)
-            "keepalive_timeout" => out.push(self.time_setting(d, "idle_timeout"))
-            "client_header_timeout" => out.push(self.time_setting(d, "header_timeout"))
-            "client_body_timeout" => out.push(self.time_setting(d, "read_timeout"))
-            "send_timeout" => out.push(self.time_setting(d, "write_timeout"))
+            "error_log" =>
+                if self.site_error_logs.len() == 0
+                    self.site_error_logs.extend(self.error_log(d))
+                    self.drop(
+                        d,
+                        "Allium writes one error log, set in the global block; it is used there unless the http level has one",
+                    )
+                else
+                    self.drop(d, "Allium writes one error log, set in the global block")
+            "set_real_ip_from" => self.real_ip_from(d)
+            "real_ip_header" => self.real_ip_header(d)
+            "keepalive_timeout" => out.push(self.site_time(d, "idle_timeout", ctx))
+            "client_header_timeout" => out.push(self.site_time(d, "header_timeout", ctx))
+            "client_body_timeout" => out.push(self.site_time(d, "read_timeout", ctx))
+            "send_timeout" => out.push(self.site_time(d, "write_timeout", ctx))
+            "etag" =>
+                if a.len() > 0 and a[0] == "off"
+                    files_kids.push(self.mapped(d, ["etag", "off"]))
+                else
+                    self.drop(d, "ETags are on by default")
+            "charset" =>
+                if a.len() > 0 and (a[0].to_lower() == "utf-8" or a[0] == "off")
+                    self.drop(d, "Allium sends text types with charset=utf-8")
+                else
+                    self.skip(d, "Allium sends text as UTF-8 and has no other charset")
+                    out.push(unmapped_node(
+                        d,
+                        "Allium sends text as UTF-8 and has no other charset",
+                    ))
+            "source_charset" | "charset_types" | "override_charset" => self.drop(
+                d,
+                "Allium sends text types with charset=utf-8",
+            )
+            "fastcgi_hide_header" | "scgi_hide_header" | "uwsgi_hide_header" =>
+                out.push(self.mapped(d, ["header", "-{a[0]}"]))
+            "fastcgi_request_buffering" =>
+                if a.len() > 0 and a[0] == "on"
+                    self.drop(d, "request buffering is on by default")
+                else
+                    self.skip(d, "Allium reads FastCGI request bodies whole")
+                    out.push(unmapped_node(d, "Allium reads FastCGI request bodies whole"))
+            "proxy_ignore_client_abort" =>
+                if a.len() > 0 and a[0] == "off"
+                    self.drop(d, "off is nginx's default, and Allium's behaviour")
+                else
+                    self.skip(d, "Allium stops a proxied request when its client goes away")
+                    out.push(unmapped_node(
+                        d,
+                        "Allium stops a proxied request when its client goes away",
+                    ))
+            "brotli_comp_level" | "zstd_comp_level" =>
+                if not dirs.any(|x| x.name == "gzip_comp_level")
+                    compress_kids.push(self.mapped(d, ["level", a[0]]))
+                else
+                    self.drop(d, "Allium has one compression level, taken from gzip_comp_level")
+            "brotli_min_length" | "zstd_min_length" =>
+                if not dirs.any(|x| x.name == "gzip_min_length")
+                    compress_kids.push(self.mapped(d, ["min_size", size_of(a[0])]))
+                else
+                    self.drop(d, "Allium has one minimum size, taken from gzip_min_length")
+            "zstd" =>
+                if a.len() > 0 and a[0] == "on"
+                    compress.push("zstd")
             "location" => nothing()
             _ =>
                 if reason := NOT_NEEDED.get(d.name)
@@ -1034,8 +1550,12 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
     if proxy_line >= 0
         if not host_set
             proxy_kids.insert(0, node(toks(["pass_host", "off"]), []))
+        if self.accel and not accel_ignored(dirs, "proxy_ignore_headers")
+            proxy_kids.push(node(toks(["accel_redirect", "on"]), []))
         out[proxy_line].children = proxy_kids
     if fastcgi_line >= 0
+        if self.accel and not accel_ignored(dirs, "fastcgi_ignore_headers")
+            fastcgi_kids.push(node(toks(["accel_redirect", "on"]), []))
         out[fastcgi_line].children = fastcgi_kids
     if auth_file != ""
         words := if auth_realm != "" then [
@@ -1054,10 +1574,8 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
     if cache_on
         out.push(node([word("cache")], cache_kids))
     if files_kids.len() > 0
-        out.push(node(
-            [word("files")],
-            files_kids.filter(|k| k.tokens.len() > 0 and not k.head().starts_with("#")),
-        ))
+        words := if files_path == "" then ["files"] else ["files", files_path]
+        out.push(node(toks(words), files_kids))
     if tls_cert != "" or tls_key != ""
         tls := if tls_kids.len() == 0 then node(toks(["tls", tls_cert, tls_key]), []) else node(
             [word("tls")],
@@ -1086,9 +1604,15 @@ fn Converter.proxy_target(mut self, d NDir, prefix str, mut kids List[Node]) str
         parts := url.split("://", 2)
         scheme = parts[0]
         rest = parts[1]
-    slash := rest.find("/") else rest.len()
+    mut slash := rest.find("/") else rest.len()
+    if sock := rest.strip_prefix("unix:")
+        # `http://unix:/run/app.sock` or `http://unix:/run/app.sock:/uri/`.
+        slash = 5 + (sock.find(":") else sock.len())
     host := rest.slice(0, slash)
-    path := rest.slice(slash, rest.len())
+    path := rest.slice(
+        if slash < rest.len() and rest.char_at(slash) == ':' then slash + 1 else slash,
+        rest.len(),
+    )
     if path != "" and prefix != ""
         kids.push(node(toks(["strip_prefix", prefix]), []))
         trimmed := if path.ends_with("/") then path.slice(0, path.len() - 1) else path
@@ -1099,6 +1623,8 @@ fn Converter.proxy_target(mut self, d NDir, prefix str, mut kids List[Node]) str
     if self.upstream_names.contains(host)
         if scheme != "http"
             return "{scheme}://{host}"
+        return host
+    if host.starts_with("unix:") and scheme == "http"
         return host
     if scheme == "grpc"
         return "grpc://{host}"
@@ -1130,11 +1656,22 @@ fn Converter.return_node(mut self, d NDir) Node
         return unmapped_node(d, "444 closes the connection in nginx; Allium has no equivalent yet")
     self.mapped(d, ["respond", "{code}"])
 
+## Why Allium can't use an nginx (PCRE) regular expression, or none when it
+## can. Allium's engine runs in linear time, so it has no lookaround or
+## backreferences.
+fn regex_problem(re str) str?
+    _ := regex.compile(re) else err
+        return "the regular expression uses a feature Allium's linear-time engine doesn't have ({err})"
+    none
+
 fn Converter.rewrite_node(mut self, d NDir) Node
     a := d.args
     if a.len() < 2
         self.skip(d, "a rewrite needs a pattern and a replacement")
         return unmapped_node(d, "a rewrite needs a pattern and a replacement")
+    if why := regex_problem(a[0])
+        self.skip(d, why)
+        return unmapped_node(d, why)
     to := vars_text(a[1]) else
         self.skip(d, "the replacement uses a variable Allium doesn't have")
         return unmapped_node(d, "the replacement uses a variable Allium doesn't have")
@@ -1153,8 +1690,8 @@ fn Converter.error_page(mut self, d NDir) Node
         self.skip(d, "changing the status with =CODE is not converted")
         return unmapped_node(d, "changing the status with =CODE is not converted")
     if page.starts_with("@")
-        self.skip(d, "named locations have no Allium equivalent")
-        return unmapped_node(d, "named locations have no Allium equivalent")
+        self.skip(d, "Allium's error pages are files; a named route can't be one")
+        return unmapped_node(d, "Allium's error pages are files; a named route can't be one")
     self.mapped(d, cat(cat(["errors"], commas(codes)), ["->", page]))
 
 fn Converter.limit_req(mut self, d NDir) Node
@@ -1184,10 +1721,19 @@ fn Converter.limit_req(mut self, d NDir) Node
     words.extend(["status", self.limit_status])
     self.mapped(d, words)
 
+## A log file's path, with the standard streams by Allium's portable names.
+fn log_path(p str) str
+    match p
+        "/dev/null" => "off"
+        "/dev/stdout" => "stdout"
+        "/dev/stderr" => "stderr"
+        _ => p
+
 fn Converter.access_log(mut self, d NDir) Node?
-    a := d.args
+    mut a := d.args
     if a.len() == 0
         return none
+    a[0] = log_path(a[0])
     if a[0] == "off"
         return self.mapped(d, ["log", "off"])
     if a.len() == 1 or a[1] == "combined"
@@ -1195,13 +1741,25 @@ fn Converter.access_log(mut self, d NDir) Node?
     if a[1] == "main" and not self.log_formats.contains("main")
         return self.mapped(d, ["log", a[0], "format", "combined"])
     if f := self.log_formats.get(a[1])
-        if t := vars_text(f)
+        if t := log_text(f)
             return self.mapped(d, ["log", a[0], "template", t])
     self.skip(d, "the log format {a[1]} uses variables Allium doesn't have")
     some(unmapped_node(d, "the log format {a[1]} uses variables Allium doesn't have"))
 
 fn some(n Node) Node?
     n
+
+## Whether these directives pass to FastCGI with PATH_INFO split after .php.
+fn splits_php(dirs List[NDir]) bool
+    dirs.any(|x| x.name == "fastcgi_pass")
+        and dirs.any(|x| (x.name == "fastcgi_split_path_info" and x.args.len() > 0 and x.args[0].contains("\\.php")) or (x.name == "include" and x.args.len() > 0 and x.args[0].ends_with("snippets/fastcgi-php.conf")))
+
+## A timeout Allium sets per site: in a route (`ctx` "R") it is reported.
+fn Converter.site_time(mut self, d NDir, name str, ctx str) Node
+    if ctx == "R"
+        self.skip(d, "Allium sets {name} for a whole site, not for a route")
+        return unmapped_node(d, "Allium sets {name} for a whole site, not for a route")
+    self.time_setting(d, name)
 
 fn Converter.time_setting(self, d NDir, name str) Node
     self.mapped(d, [name, duration_of(d.args[0])])
@@ -1227,13 +1785,18 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     if a.len() == 2 and a[0] == "="
         matcher = [a[1]]
     elif a.len() == 2 and (a[0] == "~" or a[0] == "~*")
+        if why := regex_problem(a[1])
+            self.skip(d, why)
+            return unmapped_node(d, why)
         matcher = [a[0], a[1]]
     elif a.len() == 2 and a[0] == "^~"
         matcher = ["{a[1]}*"]
         prefix = a[1]
+    elif a.len() == 1 and a[0].starts_with("@") and named_ok(a[0])
+        matcher = [a[0]]
     elif a.len() == 1 and a[0].starts_with("@")
-        self.skip(d, "named locations have no Allium equivalent")
-        return unmapped_node(d, "named locations have no Allium equivalent")
+        self.skip(d, "Allium route names are letters, digits, - and _")
+        return unmapped_node(d, "Allium route names are letters, digits, - and _")
     elif a.len() == 1
         matcher = ["{a[0]}*"]
         prefix = a[0]
@@ -1246,10 +1809,28 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
     for x in d.block
         if x.name == "location"
             nested.push(x)
+        elif x.name == "internal" and a[0].starts_with("@")
+            self.drop(x, "a named route is internal already")
         else
             inner.push(x)
-    mut kids := self.body(inner, "R", prefix, false)
+    # Backend settings (proxy_set_header and the like) a location inherits
+    # from the server in nginx; an Allium route's own proxy block doesn't.
+    mut passed := inherited_pass(up.pass, inner)
+    for x in inner
+        if pass_family(x) != ""
+            passed.push(x)
+    in_force := cat(inherited_pass(up.pass, inner), inner)
+    mut kids := self.body(in_force, "R", prefix, false)
     own := handler_of(kids)
+    # nginx's error_page applies to a proxied reply only with
+    # proxy_intercept_errors on (fastcgi_intercept_errors for FastCGI);
+    # otherwise only to the 502 and 504 nginx makes when the backend fails.
+    own_pages := inner.filter(|x| x.name == "error_page")
+    pages := if own_pages.len() > 0 then own_pages else up.pages
+    want := if passes_on(own) and not intercepts(own, in_force) then "filtered" else "full"
+    if pages.len() > 0 and (want != up.written or (own_pages.len() > 0 and want == "filtered"))
+        kids = kids.filter(|k| k.head() != "errors")
+        kids.extend(self.errors_nodes(pages, want == "filtered"))
     has_try := inner.any(|x| x.name == "try_files")
     # Settings a route inherits that an nginx location doesn't: the files
     # handler comes back where the route around it passes requests on, and
@@ -1266,7 +1847,17 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
         "uwsgi",
     ].contains(handler)
         kids.push(node(toks(["try", "off"]), []))
-    here := Inherit(handler: handler, try: up.try or has_try)
+    internal := inner.any(|x| x.name == "internal")
+    if up.internal and not internal
+        kids.push(node(toks(["internal", "off"]), []))
+    here := Inherit(
+        handler: handler,
+        try: up.try or has_try,
+        pass: passed,
+        pages: pages,
+        written: if pages.len() > 0 then want else up.written,
+        internal: internal,
+    )
     for n in nested
         kids.push(self.location(n, [], here))
     if plain
@@ -1274,10 +1865,158 @@ fn Converter.location(mut self, d NDir, regexes List[NDir], up Inherit) Node
             mut copy := self.location(r, [], here)
             copy.lead = ["# nginx checks this regex location before the prefix {prefix}; copied here to keep that order"]
             kids.push(copy)
+    if kids.len() > 0 and kids.all(|k| k.tokens.len() == 0)
+        return comment_block(d, kids)
     mut n := node(toks(matcher), kids)
     n.lead = d.lead
     n.comment = d.comment
     n
+
+## A `types` block as `media_type` lines, one per type. nginx's built-in
+## names (mime.types) are Allium's too, so the lines restate or add to them.
+fn Converter.media_types(mut self, d NDir) List[Node]
+    mut out := List[Node]()
+    for e in d.block
+        if e.args.len() == 0
+            continue
+        out.push(self.mapped(e, cat(cat(["media_type"], commas(e.args)), ["->", e.name])))
+    if out.len() == 0
+        self.drop(d, "an empty types block")
+    elif d.lead.len() > 0
+        out[0].lead = cat(d.lead, out[0].lead)
+    out
+
+## A server with its constants written in: a `set $name VALUE` at the
+## server level, with no variable in VALUE and set nowhere else in the
+## server, has VALUE put in place of `$name` everywhere in it (as in
+## `set $public /var/www/app/public;` then `alias $public/;`).
+fn Converter.constants(mut self, d NDir) NDir
+    mut consts := Map[str, str]()
+    for e in d.block
+        if e.name == "set"
+            and e.args.len() == 2
+            and e.args[0].starts_with("$")
+            and not e.args[1].contains("$")
+            and sets_of(d.block, e.args[0]) == 1
+            consts[e.args[0].slice(1, e.args[0].len())] = e.args[1]
+    if consts.len() == 0
+        return d
+    mut out := d
+    mut kept := List[NDir]()
+    for e in d.block
+        if e.name == "set" and e.args.len() == 2 and consts.contains(e.args[0].slice(
+            1,
+            e.args[0].len(),
+        ))
+            self.drop(e, "its value is written where the variable is used")
+        else
+            kept.push(e)
+    out.block = with_constants(kept, consts)
+    out
+
+## How many `set` directives in `dirs`, at any depth, set `var`.
+fn sets_of(dirs List[NDir], var str) int
+    mut n := 0
+    for x in dirs
+        if x.name == "set" and x.args.len() > 0 and x.args[0] == var
+            n += 1
+        n += sets_of(x.block, var)
+    n
+
+fn with_constants(dirs List[NDir], consts Map[str, str]) List[NDir]
+    mut out := List[NDir]()
+    for x in dirs
+        mut y := x
+        y.args = [put_constants(a, consts) for a in x.args]
+        y.block = with_constants(x.block, consts)
+        out.push(y)
+    out
+
+## `text` with each `$name` or `${name}` in `consts` replaced by its value.
+fn put_constants(text str, consts Map[str, str]) str
+    if not text.contains("$")
+        return text
+    cs := text.chars()
+    mut out := List[str]()
+    mut i := 0
+    while i < cs.len()
+        if cs[i] != '$'
+            out.push(cs[i].to_str())
+            i += 1
+            continue
+        mut j := i + 1
+        braced := j < cs.len() and cs[j] == '{'
+        if braced
+            j += 1
+        start := j
+        while j < cs.len() and (cs[j].is_alpha() or cs[j].is_digit() or cs[j] == '_')
+            j += 1
+        name := cs[start..j].join("")
+        closed := not braced or (j < cs.len() and cs[j] == '}')
+        if closed and consts.contains(name)
+            out.push(consts[name])
+            i = if braced then j + 1 else j
+        else
+            out.push("$")
+            i += 1
+    out.join("")
+
+## Whether `*_ignore_headers` turns X-Accel-Redirect off.
+fn accel_ignored(dirs List[NDir], name str) bool
+    dirs.any(|x| x.name == name and x.args.any(|a| a.to_lower() == "x-accel-redirect"))
+
+## Whether any location in `dirs`, at any depth, is internal.
+fn has_internal(dirs List[NDir]) bool
+    dirs.any(|x| x.name == "internal" or (x.name == "location" and has_internal(x.block)))
+
+## Whether a handler passes requests to a backend.
+fn passes_on(h str) bool
+    ["proxy", "fastcgi", "scgi", "uwsgi"].contains(h)
+
+## Whether nginx would put its error pages on this backend's error replies.
+fn intercepts(h str, dirs List[NDir]) bool
+    name := if h == "proxy" then "proxy_intercept_errors" else "{h}_intercept_errors"
+    dirs.any(|x| x.name == name and x.args == ["on"])
+
+## The statuses nginx itself answers a proxied request with when the backend
+## fails, which get its error pages even without intercepting.
+GATEWAY := ["502", "504"]
+
+## `errors` lines for these error_page lines: with `gateway_only`, just their
+## 502 and 504, and `errors off` when that leaves none.
+fn Converter.errors_nodes(mut self, pages List[NDir], gateway_only bool) List[Node]
+    mut out := List[Node]()
+    for d in pages
+        mut e := d
+        e.lead = []
+        e.comment = ""
+        if gateway_only
+            if d.args.len() < 2
+                continue
+            codes := d.args[..d.args.len() - 1].filter(|c| GATEWAY.contains(c))
+            if codes.len() == 0
+                continue
+            e.args = cat(codes, [d.args[d.args.len() - 1]])
+        out.push(self.error_page(e))
+    if out.len() == 0
+        out.push(node(toks(["errors", "off"]), []))
+    out
+
+## Whether an nginx named location's name (`@app`) is one Allium takes.
+fn named_ok(x str) bool
+    name := x.strip_prefix("@") else return false
+    name != "" and name.chars().all(|c| c.is_alpha() or c.is_digit() or c == '_' or c == '-')
+
+## A block whose every line was left unconverted, as comments: a route or
+## site with no settings would not be a valid configuration.
+fn comment_block(d NDir, kids List[Node]) Node
+    mut c := node([word("#")], [])
+    c.tokens = []
+    c.lead = d.lead
+    c.lead.push("# nginx line {d.line}: {d.text()} \{ ... }, with nothing Allium could convert:")
+    for k in kids
+        c.lead.extend(k.lead)
+    c
 
 ## The `stream` block: upstreams and TCP proxies.
 fn Converter.stream(mut self, dirs List[NDir])(List[Node], List[Node])
@@ -1397,26 +2136,39 @@ pub VARS := {
     "request_id": "request_id",
     "document_root": "root",
     "realpath_root": "root",
-    "time_local": "time",
-    "time_iso8601": "time_iso",
-    "msec": "time_ms",
-    "status": "status",
-    "body_bytes_sent": "bytes_sent",
-    "bytes_sent": "bytes_sent",
-    "request_time": "duration",
-    "request": "request_line",
-    "upstream_addr": "upstream",
-    "upstream_response_time": "upstream_duration",
     "ssl_protocol": "tls_version",
     "server_protocol": "protocol",
     "fastcgi_script_name": "fastcgi.script_name",
     "fastcgi_path_info": "fastcgi.path_info",
 }
 
+## nginx variables Allium has in access log templates only.
+LOG_VARS := {
+    "time_local": "time",
+    "time_iso8601": "time_iso",
+    "msec": "time_ms",
+    "status": "status",
+    "body_bytes_sent": "bytes_sent",
+    "bytes_sent": "bytes_sent",
+    "request_time": "duration_s",
+    "request": "request_line",
+    "upstream_addr": "upstream",
+    "upstream_status": "upstream_status",
+    "upstream_response_time": "upstream_duration_s",
+    "upstream_header_time": "upstream_duration_s",
+}
+
 ## `text` with nginx `$variables` turned into Allium `{placeholders}`, or none
 ## when it uses a variable Allium doesn't have. `{` and `}` in the text are
 ## doubled, as Allium's literal braces.
 pub fn vars_text(text str) str?
+    placeholders(text, false)
+
+## A log format's text as an Allium log template, or none.
+pub fn log_text(text str) str?
+    placeholders(text, true)
+
+fn placeholders(text str, log bool) str?
     cs := text.chars()
     mut out := List[str]()
     mut i := 0
@@ -1455,6 +2207,12 @@ pub fn vars_text(text str) str?
             out.push("\{{name}}")
         elif p := VARS.get(name)
             out.push("\{{p}}")
+        elif log and LOG_VARS.contains(name)
+            out.push("\{{LOG_VARS[name]}}")
+        elif log and name.starts_with("sent_http_")
+            out.push("\{response_header.{header_name(name.slice(10, name.len()))}}")
+        elif log and name.starts_with("upstream_http_")
+            out.push("\{upstream_header.{header_name(name.slice(14, name.len()))}}")
         elif h := name.strip_prefix("http_")
             out.push("\{header.{header_name(h)}}")
         elif k := name.strip_prefix("cookie_")
@@ -1472,6 +2230,11 @@ pub fn vars_text(text str) str?
     assert_eq(vars_text("/new/$1") else "", "/new/\{1}")
     assert_eq(vars_text("$geoip_country") else "none", "none")
     assert_eq(vars_text("a\{b}") else "", "a\{\{b}}")
+    assert_eq(vars_text("$status") else "none", "none")
+    assert_eq(
+        log_text("$status $request_time $upstream_response_time $upstream_http_x_user $sent_http_content_type") else "",
+        "\{status} \{duration_s} \{upstream_duration_s} \{upstream_header.X-User} \{response_header.Content-Type}",
+    )
 
 @test fn directives_with_no_value_are_refused()
     conv := convert_nginx(

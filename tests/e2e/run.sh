@@ -43,7 +43,9 @@ mkdir -p .build
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
 http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43))
-mkdir -p "$work/www/sub" "$work/logs" "$work/provided"
+mkdir -p "$work/www/sub" "$work/logs" "$work/provided" "$work/named" "$work/protected"
+printf 'here' > "$work/named/here.txt"
+printf 'kept' > "$work/protected/here.txt"
 printf 'http://provided.test:%s\n    respond 200 "from provider"\n' "$http" > "$work/provided/p.conf"
 mkdir -p "$work/v1/kv/allium"
 printf 'http://consul.test:%s\n    respond 200 "from consul"\n' "$http" > "$work/v1/kv/allium/consul"
@@ -198,6 +200,27 @@ chain tiny_limit
         respond 200 "from {country}"
     /whoami
         respond 200 "{remote_ip}"
+    /named/*
+        root $work
+        try {path}, @named
+        files
+    @named
+        respond 200 "named {uri}"
+    /accel/*
+        proxy -> 127.0.0.1:$b1
+            accel_redirect on
+    /noaccel/*
+        proxy -> 127.0.0.1:$b1
+    /protected/*
+        internal on
+        root $work
+        files
+    @pulled
+        respond 200 "pulled {uri}"
+    /uplog/*
+        log $work/logs/up.log template "{upstream_status} {upstream_header.Location} {response_header.Location} {upstream_duration_s} {duration_s}"
+        proxy -> 127.0.0.1:$b1
+            strip_prefix /uplog
     /teapot
         respond 418 "short and stout"
     /chained
@@ -369,6 +392,13 @@ expect "header" "$(curl_ -I "$H/" | tr -d '\r' | grep -i '^x-test:' | cut -d' ' 
 expect "deny" "$(code "$H/private/x")" "403"
 expect "respond" "$(curl_ -w ' %{http_code}' "$H/teapot")" "short and stout 418"
 expect "redirect" "$(curl_ -o /dev/null -w '%{http_code} %{redirect_url}' "$H/old")" "302 $H/new"
+expect "named route file" "$(curl_ "$H/named/here.txt")" "here"
+expect "named route" "$(curl_ "$H/named/gone?x=1")" "named /named/gone?x=1"
+expect "named route by path" "$(code "$H/@named")" "404"
+expect "x-accel-redirect" "$(curl_ -D "$work/accel.h" "$H/accel/file") $(tr -d '\r' < "$work/accel.h" | grep -iE '^content-(type|disposition):' | sort | cut -d' ' -f2 | tr '\n' ' ')" "kept attachment text/x-accel "
+expect "x-accel-redirect to a named route" "$(curl_ "$H/accel/named")" "pulled /accel/named"
+expect "x-accel-redirect off" "$(curl_ -w '%{http_code}' "$H/noaccel/file")" "200"
+expect "internal route" "$(code "$H/protected/here.txt")" "404"
 
 # Middleware: rate limits, CORS and error pages.
 codes="$(for i in 1 2 3; do code "$H/limited"; echo; done | tr '\n' ' ')"
@@ -475,17 +505,28 @@ expect "proxy xff" "$(curl_ "$H/api/x" | sed 's/.*"xff":"\([^"]*\)".*/\1/')" "12
 for _ in $(seq 12); do curl_ -o /dev/null "$H/rolled"; done
 for _ in $(seq 30); do [ -f "$work/logs/rolled.log.2" ] && break; sleep 0.1; done
 expect "log roll" "$(ls "$work/logs" | grep -c '^rolled\.log')" "3"
-for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "from provider" ] && break; sleep 0.1; done
-expect "provider site" "$(curl_ -H 'Host: provided.test' "$H/")" "from provider"
+expect "log backend fields" "$(code "$H/uplog/auth")" "302"
+for _ in $(seq 30); do [ -s "$work/logs/up.log" ] && break; sleep 0.1; done
+expect "log backend fields line" "$(grep -cE '^302 /login /login [0-9]+\.[0-9]{3} [0-9]+\.[0-9]{3}$' "$work/logs/up.log")" "1"
+# Providers are polled one after another from one task, and each changed answer is checked in full and
+# applied like a reload, so on a slow host a site can take several seconds to appear or change: wait up to
+# 30 s for each, and on a failure show what the providers logged.
+provided() { # NAME EXPECTED SED CURL-ARGS...: waits until the reply, passed through `sed SED`, is EXPECTED
+    local name="$1" want="$2" filter="$3" got="" i
+    shift 3
+    for i in $(seq 300); do got="$(curl_ "$@" | sed "$filter")"; [ "$got" = "$want" ] && break; sleep 0.1; done
+    expect "$name" "$got" "$want"
+    [ "$got" = "$want" ] || grep -i 'provider' "$work/allium.err" | tail -n 8 | sed 's/^/    allium: /'
+}
+provided "provider site" "from provider" "" -H 'Host: provided.test' "$H/"
 printf 'http://provided.test:%s\n    respond 200 "changed"\n' "$http" > "$work/provided/p.conf"
-for _ in $(seq 50); do [ "$(curl_ -H 'Host: provided.test' "$H/")" = "changed" ] && break; sleep 0.1; done
-expect "provider change" "$(curl_ -H 'Host: provided.test' "$H/")" "changed"
-expect "consul provider" "$(curl_ -H 'Host: consul.test' "$H/")" "from consul"
-expect "etcd provider" "$(curl_ -H 'Host: etcd.test' "$H/")" "from etcd"
-expect "docker provider" "$(curl_ -H 'Host: docker.test' "$H/x" | sed 's/.*"name":"\([^"]*\)".*/\1/')" "one"
+provided "provider change" "changed" "" -H 'Host: provided.test' "$H/"
+provided "consul provider" "from consul" "" -H 'Host: consul.test' "$H/"
+provided "etcd provider" "from etcd" "" -H 'Host: etcd.test' "$H/"
+provided "docker provider" "one" 's/.*"name":"\([^"]*\)".*/\1/' -H 'Host: docker.test' "$H/x"
 if command -v redis-server > /dev/null; then
-    expect "redis provider" "$(curl_ -H 'Host: redis.test' "$H/")" "from redis"
-    expect "redis provider over TLS" "$(curl_ -H 'Host: rediss.test' "$H/")" "from redis over TLS"
+    provided "redis provider" "from redis" "" -H 'Host: redis.test' "$H/"
+    provided "redis provider over TLS" "from redis over TLS" "" -H 'Host: rediss.test' "$H/"
 fi
 expect "methods allowed" "$(curl_ "$H/readonly")" "read"
 expect "methods refused" "$(curl_ -X POST -D - -o /dev/null "$H/readonly" | tr -d '\r' | grep -iE '^HTTP|^allow:' | tr '\n' ' ')" "HTTP/1.1 405 Method Not Allowed allow: GET, HEAD "

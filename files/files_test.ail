@@ -207,3 +207,30 @@ fn go(o Options, r msg.Request) msg.Reply
     o.cache = new_cache()
     assert_eq(go(o, req("/.env", [])).status, 404)
     assert_eq(go(o, req("/b.bak", [])).status, 404)
+
+## `strip_prefix` (nginx's alias): /static/a.txt is a.txt under root, while
+## redirects and index files keep the request's own path.
+@needs(fs) @test fn strip_prefix_serves_an_alias()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    o.strip = "/static/"
+    assert_eq(go(o, req("/static/a.txt", [])).length, 10)
+    d := go(o, req("/static/sub", []))
+    assert_eq(d.status, 301)
+    assert_eq(d.header("location"), "/static/sub/")
+    assert_eq(
+        serve(req("/static/sub/", []), o, route.Vars(req: req("/static/sub/", []))).reroute,
+        "/static/sub/index.html",
+    )
+    assert_eq(go(o, req("/other/a.txt", [])).status, 404)
+
+## A named route as try's last entry is an internal redirect to it, with
+## the request unchanged.
+@needs(fs) @test fn try_ends_in_a_named_route()
+    dir := test.temp_dir()
+    site(dir)?
+    mut o := opts(dir)
+    o.try = ["\{path}", "@app"]
+    assert_eq(go(o, req("/a.txt", [])).length, 10)
+    assert_eq(serve(req("/nope", []), o, route.Vars(req: req("/nope", []))).reroute, "@app")

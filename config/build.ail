@@ -227,6 +227,11 @@ fn build_site(n Node, mut ps Problems) Site
     mut routes := List[Route]()
     st := items(n.children, "S", false, mut routes, mut ps)
     check_siblings(routes, mut ps)
+    names := [
+        r.matchers[0].text()
+        for r in routes if r.matchers.len() == 1 and r.matchers[0].text().starts_with("@")
+    ]
+    check_try_names(st, routes, names, mut ps)
     # `tls` decides HTTPS for every address of the site.
     if t := find(st, "tls")
         mode := t.text("mode", "")
@@ -365,8 +370,12 @@ fn items(
     root_here := has_root or nodes.any(|n| n.head() == "root")
     for n in nodes
         h := n.head()
-        if (ctx == "S" or ctx == "R") and (h.starts_with("/") or ROUTE_HEADS.contains(h))
-            routes.push(build_route(n, root_here, mut ps))
+        if (ctx == "S" or ctx == "R")
+            and (h.starts_with("/") or ROUTE_HEADS.contains(h) or h.starts_with("@"))
+            r := build_route(n, root_here, mut ps)
+            if h.starts_with("@")
+                check_named(r, ctx, mut ps)
+            routes.push(r)
             continue
         if h == "include"
             ps.add_hint(
@@ -588,6 +597,57 @@ fn build_route(n Node, has_root bool, mut ps Problems) Route
         )
     check_siblings(routes, mut ps)
     Route(matchers: matchers, settings: st, routes: routes, at: pos(n))
+
+## Every `try` that ends in a named route (`@app`) names one of the site's,
+## and only its last entry may.
+fn check_try_names(st List[Setting], routes List[Route], names List[str], mut ps Problems)
+    for s in st
+        if s.name != "try"
+            continue
+        paths := s.texts("paths")
+        for i, p in paths.enumerate()
+            if not p.starts_with("@")
+                continue
+            if i != paths.len() - 1
+                ps.add_hint(
+                    s.at.file,
+                    s.at.line,
+                    s.at.col,
+                    "only the last entry of try may be a named route",
+                    "move {p} to the end",
+                )
+            elif not names.contains(p)
+                ps.add_hint(
+                    s.at.file,
+                    s.at.line,
+                    s.at.col,
+                    "this site has no route {p}",
+                    "add the route {p} to the site, holding the handler",
+                )
+    for r in routes
+        check_try_names(r.settings, r.routes, names, mut ps)
+
+## A named route (`@app`) stands alone on its line, in a site, with no
+## routes inside: as nginx's named locations, it is only reached by `try`.
+fn check_named(r Route, ctx str, mut ps Problems)
+    if ctx != "S"
+        ps.add_hint(
+            r.at.file,
+            r.at.line,
+            r.at.col,
+            "a named route belongs directly in a site",
+            "move it out of the route around it",
+        )
+    if r.matchers.len() != 1
+        ps.add_hint(
+            r.at.file,
+            r.at.line,
+            r.at.col,
+            "a named route has one name and no paths",
+            "write the paths as a route of their own",
+        )
+    if r.routes.len() > 0
+        ps.add(r.at.file, r.at.line, r.at.col, "a named route can't hold routes")
 
 ## The matchers of a route line: paths and patterns separated by commas, or
 ## one `when` with conditions joined by `and`.

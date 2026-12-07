@@ -18,12 +18,20 @@ pub struct Options
     pub hide List[str] = []
     pub precompressed bool = false
     pub etag bool = true
+    ## A prefix removed from the request path before the file is looked up
+    ## under root (`strip_prefix`, nginx's `alias`); redirects and index
+    ## files still use the request's own path.
+    pub strip str = ""
     ## Try-files entries, with placeholders (`{path}`, `=404`).
     pub try List[str] = []
     ## Response headers to add (such as Cache-Control from `expires`).
     pub extra List[msg.Header] = []
     ## The open-file cache, or none to ask the file system every time.
     pub cache Cache? = none
+    ## Media types by extension (`media_type`), over the built-in table, and
+    ## the type for an unknown extension (`default_media_type`).
+    pub types Map[str, str] = {}
+    pub default_type str = ""
 
 ## A file found for a request.
 struct Found
@@ -49,7 +57,8 @@ pub fn serve(req msg.Request, o Options, v route.Vars) msg.Reply
 ## ends the list with that status. The last entry, unless it is a status,
 ## is not looked up: the request is routed again to it (an internal
 ## redirect, as nginx's `try_files`), so `/index.php?{query}` reaches the
-## route that runs PHP.
+## route that runs PHP, and `@app` the named route `@app`, with the request
+## unchanged.
 fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
     last := o.try.len() - 1
     for i, t in o.try.enumerate()
@@ -58,9 +67,10 @@ fn serve_try(req msg.Request, o Options, v route.Vars) msg.Reply
             return msg.error_page(n)
         want := route.expand(t, v)
         if i == last
-            if not want.starts_with("/")
+            # A path, or a named route (`@app`) the request goes to as it is.
+            if not want.starts_with("/") and not t.starts_with("@")
                 return msg.error_page(404)
-            return msg.reroute(want)
+            return msg.reroute(if t.starts_with("@") then t else want)
         p := clean(want) else continue
         if p.ends_with("/")
             if found_index(o, p) != none
@@ -94,7 +104,13 @@ fn clean(p str) str?
 ## The file system path for a request path, or none when the path may not
 ## be served: a hidden or hidden-pattern segment, a backslash or drive
 ## letter, or a symbolic link that leads outside the root.
-fn fs_path(o Options, p str) str?
+fn fs_path(o Options, p0 str) str?
+    mut p := p0
+    if o.strip != ""
+        # `strip_prefix`: the route's prefix is not part of the file's path
+        # (nginx's `alias`). A path outside the prefix names no file.
+        rest := p0.strip_prefix(o.strip) else return none
+        p = "/{rest}"
     segs := p.split("/").filter(|s| s != "")
     for s in segs
         if s.starts_with(".") and s != ".well-known"
@@ -189,7 +205,7 @@ fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
 fn send(req msg.Request, o Options, f0 Found) msg.Reply
-    ctype := type_of(f0.path)
+    ctype := type_with(f0.path, o.types, o.default_type)
     mut f := f0
     mut encoding := ""
     if o.precompressed

@@ -31,6 +31,13 @@ pub struct Entry
     pub bytes int
     pub ms float
     pub upstream str = ""
+    ## The backend's status, the headers it sent and how long it took (ms),
+    ## when one answered.
+    pub upstream_status int = 0
+    pub upstream_headers List[msg.Header] = []
+    pub upstream_ms float = 0.0
+    ## The reply's headers as sent.
+    pub headers List[msg.Header] = []
     ## Extra fields from the handler (`msg.Reply.note`), in the JSON format.
     pub notes List[msg.Header] = []
 
@@ -252,16 +259,63 @@ fn iso(ms int) str
 
 ## A custom template: request placeholders plus the log-only ones.
 fn template(t str, e Entry) str
-    with_log := t
-        .replace("\{status}", "{e.status}")
-        .replace("\{bytes_sent}", "{e.bytes}")
-        .replace("\{duration}", "{e.ms}")
-        .replace("\{request_line}", request_line(e.req))
-        .replace("\{upstream}", e.upstream)
-        .replace("\{time}", clf_time(time.now_ms()))
-        .replace("\{time_iso}", iso(time.now_ms()))
-        .replace("\{time_ms}", "{time.now_ms()}")
-    route.expand(with_log, route.Vars(req: e.req))
+    if not t.contains("\{")
+        return route.expand(t, route.Vars(req: e.req))
+    # Log-only placeholders are filled in first, their values with braces
+    # doubled, then the request ones; `\{\{` stays a literal brace.
+    mut out := List[str]()
+    mut rest := t
+    while true
+        i := rest.find("\{") else break
+        out.push(rest.slice(0, i))
+        rest = rest.slice(i, rest.len())
+        if rest.starts_with("\{\{")
+            out.push("\{\{")
+            rest = rest.slice(2, rest.len())
+            continue
+        end := rest.find("}") else break
+        if got := log_value(rest.slice(1, end), e)
+            out.push(got.replace("\{", "\{\{").replace("}", "}}"))
+        else
+            out.push(rest.slice(0, end + 1))
+        rest = rest.slice(end + 1, rest.len())
+    out.push(rest)
+    route.expand(out.join(""), route.Vars(req: e.req))
+
+## A log-only placeholder's value, or none for a request placeholder.
+fn log_value(name str, e Entry) str?
+    up := e.upstream != ""
+    match name
+        "status" => "{e.status}"
+        "bytes_sent" => "{e.bytes}"
+        "duration" => "{e.ms}"
+        "duration_s" => seconds(e.ms)
+        "request_line" => request_line(e.req)
+        "upstream" => if up then e.upstream else "-"
+        "upstream_status" => if up then "{e.upstream_status}" else "-"
+        "upstream_duration" => if up then "{e.upstream_ms}" else "-"
+        "upstream_duration_s" => if up then seconds(e.upstream_ms) else "-"
+        "time" => clf_time(time.now_ms())
+        "time_iso" => iso(time.now_ms())
+        "time_ms" => "{time.now_ms()}"
+        _ =>
+            if h := name.strip_prefix("response_header.")
+                return header_in(e.headers, h) else "-"
+            if h := name.strip_prefix("upstream_header.")
+                return header_in(e.upstream_headers, h) else "-"
+            none
+
+fn header_in(hs List[msg.Header], name str) str?
+    low := name.to_lower()
+    for h in hs
+        if h.name == low
+            return h.value
+    none
+
+## Milliseconds as seconds with three decimals, as nginx logs times.
+fn seconds(ms float) str
+    n := (ms + 0.5).to_int()
+    "{n / 1000}.{(n % 1000).to_str().pad_left(3, '0')}"
 
 @test fn log_formats()
     req := msg.Request(
@@ -300,4 +354,31 @@ fn template(t str, e Entry) str
         at: config.Pos(),
     )
     assert_eq(line_of(tpl, e), "1.2.3.4 200 GET")
+
+@test fn log_templates_with_backend_fields()
+    req := msg.Request(
+        method: "GET",
+        target: "/",
+        path: "/",
+        query: "",
+        version: "HTTP/1.1",
+        host: "h",
+        peer: "1.2.3.4:9",
+    )
+    mut e := Entry(req: req, status: 200, bytes: 12, ms: 1234.4)
+    t := "\{duration_s} \{upstream} \{upstream_status} \{upstream_duration_s} \{upstream_header.X-User} \{response_header.Content-Type} \{\{status}}"
+    tpl := config.Setting(
+        name: "log",
+        values: {"to": config.Value.Text("x"), "template": config.Value.Text(t)},
+        at: config.Pos(),
+    )
+    assert_eq(line_of(tpl, e), "1.234 - - - - - \{status}")
+    e.upstream = "127.0.0.1:3000"
+    e.upstream_status = 502
+    e.upstream_ms = 7.6
+    e.upstream_headers = [msg.Header(name: "x-user", value: "ann")]
+    e.headers = [msg.Header(name: "content-type", value: "text/html")]
+    assert_eq(line_of(tpl, e), "1.234 127.0.0.1:3000 502 0.008 ann text/html \{status}")
+    assert_eq(seconds(0.4), "0.000")
+    assert_eq(seconds(61000.0), "61.000")
     assert_eq(clf_time(784111777000), "06/Nov/1994:08:49:37 +0000")

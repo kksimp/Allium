@@ -1,0 +1,3 @@
+# The image build (Dockerfile) needs only the Linux release binaries.
+*
+!dist/allium-*-linux

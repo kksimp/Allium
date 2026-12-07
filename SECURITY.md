@@ -61,10 +61,10 @@ Fuzzing and the review that went with it in December 2026 found and fixed:
   64 MiB upload cost 20 s of CPU), and a head sent a byte at a time was
   rescanned whole for each byte. Both are now linear.
 - **Provider configuration**: a `,` in a Kubernetes Ingress or Docker label
-  path, or a `*` before the end of a Docker label path, produced a
-  configuration that did not parse, so one bad container or Ingress stopped
-  every route from that provider from updating. Such paths are now passed
-  over with a message.
+  path, a `*` before the end of a Docker label path, or a container address
+  with an unpaired bracket, produced a configuration that did not parse, so
+  one bad container or Ingress stopped every route from that provider from
+  updating. Such paths and addresses are now passed over with a message.
 - **nginx import**: a directive with no value, such as
   `proxy_next_upstream_tries ;`, crashed `allium import`. It is now an error
   with the line, as nginx itself reports it.
