@@ -127,7 +127,7 @@ fn ensure_ca(dir str, now int)(bytes, str) ! str
     assert_eq(internal_names(c), ["localhost"])
 
 @test fn issues_and_reuses()
-    root := "{env.get("TMPDIR") else "/tmp"}/allium-localca-{proc.pid()}"
+    root := "{fs.temp_dir()}/allium-localca-{proc.pid()}"
     a := internal_cert(root, ["app.localhost", "127.0.0.1"]) else err
         unreachable(err)
     b := internal_cert(root, ["app.localhost", "127.0.0.1"]) else err
