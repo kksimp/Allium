@@ -90,7 +90,7 @@ files/                static files: path safety, validators, ranges, listings, m
 mw/                   middleware: authentication, rate limits, CORS, rewrites, error pages, the HTTP cache
 ai/                   the AI gateway (docs/ai.md): usage shapes, token quotas, the semantic cache, the MCP gateway, AI crawlers
 proxy/                the reverse proxy: backend groups, balancing, health checks, the connection pool, FastCGI
-quic/                 QUIC without keys (RFC 9000, 9002): wire format, transport parameters, ACK ranges, stream reassembly, loss recovery and NewReno
+quic/                 QUIC (RFC 9000, 9001, 9002): wire format, transport parameters, packet protection and key updates, ACK ranges, stream reassembly, loss recovery and NewReno, Retry, and the server connection with migration
 h3/                   HTTP/3 frames and request checks (RFC 9114), and QPACK with a dynamic table for decoding (RFC 9204)
 server/               `allium run`: listeners, the request pipeline, compression, access logs, the error log, automatic HTTPS and the local CA, reload, metrics, the admin API
 assist/               `allium explain` and `allium suggest` (docs/assistant.md): sentences per setting, recipes, the review

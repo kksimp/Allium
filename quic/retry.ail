@@ -1,0 +1,142 @@
+## Retry (RFC 9000 8.1.2, 17.2.5): before it does any work for a new
+## client, a server can answer its first Initial with a Retry packet that
+## carries a token. The client sends its Initial again with the token,
+## which proves it receives packets at the address it claims. Allium's
+## tokens are sealed with a key chosen when the HTTP/3 loop starts
+## (`crypto.seal`), bind the client's address, and hold the client's
+## first destination id and the id the Retry chose, which the handshake
+## then announces (RFC 9000 7.3). A token lives `TOKEN_MS`.
+use std.crypto
+
+## How long a Retry token is good for, in milliseconds.
+pub TOKEN_MS := 10000
+
+## The fixed key and nonce of the Retry Integrity Tag (RFC 9001 5.8).
+RETRY_KEY := "be0c690b9f66575a1d766b54e368c84e"
+RETRY_NONCE := "461599d35d632bf2239825bb"
+
+## The QUIC error for a token that is not valid (RFC 9000 20.1).
+pub INVALID_TOKEN := 11
+
+## The key that seals Allium's tokens.
+pub struct TokenKey
+    key bytes
+
+## A new random token key.
+pub fn token_key() TokenKey
+    TokenKey(key: crypto.random_bytes(32))
+
+## What a valid token says: the destination id of the client's first
+## Initial, and the source id of the Retry that answered it.
+pub struct Retried
+    pub odcid bytes
+    pub retry_scid bytes
+
+## The Retry Integrity Tag of Retry packet `pkt` (without its tag),
+## answering a client whose first Initial went to `odcid`.
+fn retry_tag(odcid bytes, pkt bytes) bytes
+    key := bytes.from_hex(RETRY_KEY) else unreachable("a constant")
+    nonce := bytes.from_hex(RETRY_NONCE) else unreachable("a constant")
+    mut pseudo := [odcid.len().to_u8()]
+    pseudo.push_bytes(odcid)
+    pseudo.push_bytes(pkt)
+    crypto.aead_seal(INITIAL_SUITE, key, nonce, b"", bytes.from_list(pseudo))
+
+## The Retry packet for a client's first Initial `h`, from `peer`, at
+## `now_ms`: a new source id `scid` for the client to use, and a token.
+pub fn retry_packet(k TokenKey, h Header, peer str, scid bytes, now_ms int) bytes
+    mut out := List[u8]()
+    out.push((0xf0 | random.int(0, 15)).to_u8())
+    for b in [0, 0, 0, 1]
+        out.push(b.to_u8())
+    out.push(h.scid.len().to_u8())
+    out.push_bytes(h.scid)
+    out.push(scid.len().to_u8())
+    out.push_bytes(scid)
+    out.push_bytes(make_token(k, peer, h.dcid, scid, now_ms))
+    pkt := bytes.from_list(out)
+    pkt.concat(retry_tag(h.dcid, pkt))
+
+## A token for `peer` that records `odcid` and `retry_scid`.
+fn make_token(k TokenKey, peer str, odcid bytes, retry_scid bytes, now_ms int) bytes
+    mut plain := List[u8]()
+    for s in [56, 48, 40, 32, 24, 16, 8, 0]
+        plain.push(((now_ms >> s) & 255).to_u8())
+    plain.push(odcid.len().to_u8())
+    plain.push_bytes(odcid)
+    plain.push_bytes(retry_scid)
+    crypto.seal(k.key, bytes.from_list(plain), peer.to_bytes())
+
+## What the token of Initial `h` from `peer` says, when Allium sealed it
+## for that address less than `TOKEN_MS` ago and for the id the Initial
+## is sent to; none otherwise.
+pub fn check_token(k TokenKey, h Header, peer str, now_ms int) Retried?
+    if h.token.len() == 0
+        return none
+    plain := crypto.open(k.key, h.token, peer.to_bytes()) else return none
+    if plain.len() < 9
+        return none
+    mut at := 0
+    for i in 0..8
+        at = (at << 8) | plain[i].to_int()
+    if now_ms < at or now_ms - at > TOKEN_MS
+        return none
+    n := plain[8].to_int()
+    if 9 + n > plain.len()
+        return none
+    retry_scid := plain[9 + n..plain.len()]
+    if retry_scid != h.dcid
+        return none
+    Retried(odcid: plain[9..9 + n], retry_scid: retry_scid)
+
+fn rx(s str) bytes
+    bytes.from_hex(s) else unreachable("bad hex in a test")
+
+## RFC 9001 appendix A.4: the Retry packet's integrity tag.
+@test fn retry_tag_matches_rfc_9001()
+    pkt := rx("ff000000010008f067a5502a4262b5746f6b656e")
+    assert_eq(retry_tag(rx("8394c8f03e515708"), pkt).hex(), "04a265ba2eff4d829058fb3f0f2496ba")
+
+## A token opens for the address and id it was made for, within its
+## lifetime, and for nothing else.
+@test fn retry_tokens() !
+    k := token_key()
+    client := Header(
+        kind: Kind.Initial,
+        version: VERSION_1,
+        dcid: rx("8394c8f03e515708"),
+        scid: rx("01020304"),
+        pn_at: 0,
+        end: 0,
+    )
+    scid := rx("a1a2a3a4a5a6a7a8")
+    pkt := retry_packet(k, client, "192.0.2.1:4433", scid, 1000000)
+    h := parse_header(pkt, 0, CID_LEN)?
+    assert(h.kind == Kind.Retry)
+    assert_eq(h.dcid, client.scid)
+    assert_eq(h.scid, scid)
+    token := pkt[h.pn_at..pkt.len() - 16]
+    assert_eq(pkt[pkt.len() - 16..pkt.len()], retry_tag(client.dcid, pkt[0..pkt.len() - 16]))
+    again := Header(
+        kind: Kind.Initial,
+        version: VERSION_1,
+        dcid: scid,
+        token: token,
+        pn_at: 0,
+        end: 0,
+    )
+    got := check_token(k, again, "192.0.2.1:4433", 1005000) else unreachable("a good token refused")
+    assert_eq(got.odcid, client.dcid)
+    assert_eq(got.retry_scid, scid)
+    assert(check_token(k, again, "192.0.2.2:4433", 1005000) == none)
+    assert(check_token(k, again, "192.0.2.1:4433", 1000000 + TOKEN_MS + 1) == none)
+    assert(check_token(token_key(), again, "192.0.2.1:4433", 1005000) == none)
+    other := Header(
+        kind: Kind.Initial,
+        version: VERSION_1,
+        dcid: client.dcid,
+        token: token,
+        pn_at: 0,
+        end: 0,
+    )
+    assert(check_token(k, other, "192.0.2.1:4433", 1005000) == none)

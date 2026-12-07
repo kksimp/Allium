@@ -12,7 +12,7 @@
     d := rfc_client_initial()
     hs := split_datagram(d, CID_LEN)?
     assert_eq(hs[0].dcid.hex(), "8394c8f03e515708")
-    mut c := accept(l, hs[0], "127.0.0.1:4433", ["h3"], 1000)?
+    mut c := accept(l, hs[0], "127.0.0.1:4433", ["h3"], none, 1000)?
     c.on_datagram(d, 1000)
     out := c.poll(2000)
     assert_eq(out.len(), 1)
@@ -40,7 +40,7 @@
     defer l.close()
     d := rfc_client_initial()
     hs := split_datagram(d, CID_LEN)?
-    mut c := accept(l, hs[0], "127.0.0.1:4433", ["alpn"], 1000)?
+    mut c := accept(l, hs[0], "127.0.0.1:4433", ["alpn"], none, 1000)?
     c.on_datagram(d, 1000)
     out := c.poll(2000)
     assert(not c.closed)
@@ -90,7 +90,7 @@ fn split_case(cut int, first_half bool) ! QuicError
     b := client_initial(hs[0], 1, Frame.Crypto(offset: cut, data: hello[cut..hello.len()]), client)
     one := if first_half then a else b
     two := if first_half then b else a
-    mut c := accept(l, split_datagram(one, CID_LEN)?[0], "127.0.0.1:4433", ["alpn"], 1000)?
+    mut c := accept(l, split_datagram(one, CID_LEN)?[0], "127.0.0.1:4433", ["alpn"], none, 1000)?
     c.on_datagram(one, 1000)
     assert(not c.closed)
     assert(not c.poll(1500).any(|dg| has_crypto(dg, hs[0].dcid, server)))

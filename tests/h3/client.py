@@ -8,13 +8,30 @@ Usage: client.py PORT CA [OPTION...] PATH...
                 SETTINGS arrived)
   --stats       print `qpack-encoder-bytes N` last: the bytes the client's
                 QPACK encoder stream sent (more than the stream type means it
-                filled Allium's dynamic table)"""
+                filled Allium's dynamic table); then `retries N`, the Retry
+                packets that came before the handshake
+  --key-update  before each round after the first, update the 1-RTT keys,
+                and after it print `key-phase N` (the client's key phase)
+  --migrate     before each round after the first, move to a new local port
+                with a new connection id, closing the old socket, and after
+                it print `moved`"""
 import asyncio, sys
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic import tls
 from aioquic.quic.connection import QuicConnection
+
+
+class Relay(asyncio.DatagramProtocol):
+    """A new socket's datagrams, handed to the client's connection."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def datagram_received(self, data, addr):
+        self.client.datagram_received(data, addr)
 
 
 class Client(QuicConnectionProtocol):
@@ -60,13 +77,17 @@ class Client(QuicConnectionProtocol):
 
 async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-    rounds, stats, paths = 1, False, []
+    rounds, stats, key_update, migrate, paths = 1, False, False, False, []
     while args:
         a = args.pop(0)
         if a == "--rounds":
             rounds = int(args.pop(0))
         elif a == "--stats":
             stats = True
+        elif a == "--key-update":
+            key_update = True
+        elif a == "--migrate":
+            migrate = True
         else:
             paths.append(a)
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
@@ -79,12 +100,25 @@ async def main():
     try:
         c.connect(addr)
         await c.wait_connected()
-        for _ in range(rounds):
+        for n in range(rounds):
+            if n > 0 and key_update:
+                c._quic.request_key_update()
+            if n > 0 and migrate:
+                old = transport
+                transport, _ = await loop.create_datagram_endpoint(lambda: Relay(c), remote_addr=addr)
+                c._transport = transport
+                c._quic.change_connection_id()
+                old.close()
             results = await asyncio.gather(*[c.get(p) for p in paths])
             for r in results:
                 print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
+            if n > 0 and key_update:
+                print("key-phase", c._quic._cryptos[tls.Epoch.ONE_RTT].recv.key_phase)
+            if n > 0 and migrate:
+                print("moved")
         if stats:
             print("qpack-encoder-bytes", c.encoder_bytes)
+            print("retries", c._quic._retry_count)
         c.close()
         await c.wait_closed()
     finally:

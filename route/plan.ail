@@ -37,6 +37,9 @@ pub struct Port
     ## Whether a TLS site on this port has `http3 on`: the port also
     ## answers QUIC on UDP and advertises it with Alt-Svc.
     pub http3 bool = false
+    ## Whether a site there has `http3_retry on`: every new QUIC client
+    ## gets a Retry first.
+    pub http3_retry bool = false
 
 pub struct Wild
     pub suffix str
@@ -116,6 +119,9 @@ pub fn build_plan(c config.Config) Plan ! str
                 if h3 := s.setting("http3")
                     if h3.on("bool", false)
                         p.ports[pi].http3 = true
+                if r := s.setting("http3_retry")
+                    if r.on("bool", false)
+                        p.ports[pi].http3_retry = true
                 p.ports[pi].add_cert(a.host, cert_of(tls_set))
                 _ := p.ports[pi].set_client_ca(tls_set)?
                 _ := p.ports[pi].set_ciphers(tls_set)?
