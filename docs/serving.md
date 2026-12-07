@@ -469,6 +469,26 @@ On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
 so it never passes through Allium's memory. Over TLS and on Windows it is read
 and sent in 64 KiB parts.
 
+### The open-file cache
+
+Serving a file means checking every directory on its path for symbolic links
+that leave `root`, looking for its precompressed neighbours, and looking the
+file up. Allium keeps what those lookups found for a short while: whether
+each request path stays inside `root`, and which paths are directories or
+don't exist, so a busy file costs one lookup and one open per request, and a flood
+of requests for missing files costs one lookup per path. The file itself is
+looked up and opened for every request, so its size, `ETag` and body always
+agree, even right after a deploy replaces it. It is on by default:
+
+```
+global
+    file_cache on max 16384 valid 1s
+```
+
+`max` is how many paths are kept and `valid` how long each is trusted: a
+file that appears where there was none, or a link that changes, is seen
+within that time. `file_cache off` asks the file system every time.
+
 `try` lists paths to test in order; the first that names an existing file (or,
 ending in `/`, a directory with an index) is served. `=404` (or any status)
 ends the list with that status. `try {path}, {path}/, /index.html` is the

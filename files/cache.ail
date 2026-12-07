@@ -1,0 +1,156 @@
+## The open-file cache (spec 3.2): what the file system said about the paths
+## static files are served from, kept for a short while, so a busy file is
+## not looked up again for every request.
+##
+## It keeps, for each request path under a root, whether its symbolic links
+## stay inside the root, and for each path whether it is a directory,
+## missing or refused. Missing paths are kept too, so a flood of requests for
+## files that do not exist, or for precompressed neighbours that were never
+## made, costs one lookup per path. Each entry is trusted for `valid` (one
+## second by default). A file's own size and modification time are read
+## again for every request and it is opened for every request (the
+## descriptor is the writer's to close), so what is sent always matches its
+## headers.
+##
+## `file_cache off` in the global block turns it off; `file_cache on [max
+## N] [valid DURATION]` tunes it.
+use config
+
+## Many small shards, so requests in parallel seldom wait on one another.
+FILE_SHARDS := 64
+
+## How many paths are kept unless `max` says otherwise.
+pub FILE_CACHE_MAX := 16384
+## How long an entry is trusted unless `valid` says otherwise.
+pub FILE_CACHE_VALID := 1000
+
+## What a path is.
+STAT_MISSING := 0
+STAT_FILE := 1
+STAT_DIR := 2
+STAT_DENIED := 3
+
+## The cache, shared by every connection and kept across reloads.
+pub struct Cache
+    shards List[Mutex[Map[str, Stat]]]
+    ## How long an entry is trusted (milliseconds); 0 turns the cache off.
+    valid Atomic[int]
+    ## The most entries kept.
+    max Atomic[int]
+
+## What a lookup found: a path's kind, size and modification time, or the
+## file system path a request path resolved to (`path`, "" for refused).
+struct Stat
+    at int
+    kind int
+    size int = 0
+    mtime int = 0
+    path str = ""
+
+pub fn new_cache() Cache
+    Cache(
+        shards: [Mutex(Map[str, Stat]()) for _ in 0..FILE_SHARDS],
+        valid: Atomic(FILE_CACHE_VALID),
+        max: Atomic(FILE_CACHE_MAX),
+    )
+
+## Puts the `file_cache` setting `st` (none for the defaults) in force.
+pub fn Cache.configure(self, st config.Setting?)
+    mut valid := FILE_CACHE_VALID
+    mut max := FILE_CACHE_MAX
+    if s := st
+        if not s.on("bool", true)
+            valid = 0
+        else
+            valid = s.duration("valid", FILE_CACHE_VALID)
+            max = s.int("max", FILE_CACHE_MAX)
+    self.valid.store(if valid < 0 then 0 else valid)
+    self.max.store(if max < FILE_SHARDS then FILE_SHARDS else max)
+    if valid <= 0
+        for sh in self.shards
+            sh.set(Map[str, Stat]())
+
+## The entry for `key`, if it is still trusted.
+fn Cache.find(self, key str) Stat?
+    valid := self.valid.load()
+    if valid <= 0
+        return none
+    got := (self.shards[shard_of(key)].get()).get(key)?
+    if time.now_ms() - got.at >= valid
+        return none
+    got
+
+## Keeps `s` under `key`. A full shard drops what has expired, or else
+## everything, so the cache never outgrows `max`.
+fn Cache.keep(self, key str, s Stat)
+    valid := self.valid.load()
+    if valid <= 0
+        return
+    room := self.max.load() / FILE_SHARDS
+    now := s.at
+    with self.shards[shard_of(key)] as mut m
+        if m.len() >= room and not m.contains(key)
+            for k in m.keys()
+                if now - m[k].at >= valid
+                    m.remove(k)
+            if m.len() >= room
+                m.clear()
+        m[key] = s
+
+## FNV-1a over the key's bytes.
+fn shard_of(key str) int
+    mut h := 2166136261
+    for c in key.to_bytes()
+        h = ((h ^ c.to_int()) * 16777619) % 4294967296
+    h % FILE_SHARDS
+
+## What `path` is, from the cache when it has a trusted entry. A file is
+## looked at again every time, so its size and modification time are never
+## stale (a file replaced by a deploy is sent whole); what the cache saves
+## for it is the link checks and the lookups of missing neighbours.
+fn stat_of(c Cache?, path str) Stat
+    if cc := c
+        key := "m{path}"
+        if got := cc.find(key)
+            if got.kind != STAT_FILE
+                return got
+            now := stat_now(path)
+            if now.kind != STAT_FILE
+                cc.keep(key, now)
+            return now
+        got := stat_now(path)
+        cc.keep(key, got)
+        return got
+    stat_now(path)
+
+fn stat_now(path str) Stat
+    now := time.now_ms()
+    m := fs.metadata(path) else err
+        kind := if err.kind == fs.IoKind.Permission then STAT_DENIED else STAT_MISSING
+        return Stat(at: now, kind: kind)
+    Stat(
+        at: now,
+        kind: if m.is_dir then STAT_DIR else STAT_FILE,
+        size: m.size,
+        mtime: m.modified_ms,
+    )
+
+@test fn keeps_lookups_for_their_time()
+    c := new_cache()
+    c.keep("mx", Stat(at: time.now_ms(), kind: STAT_FILE, size: 3))
+    assert_eq((c.find("mx") else Stat(at: 0, kind: STAT_MISSING)).size, 3)
+    c.keep("my", Stat(at: time.now_ms() - 5000, kind: STAT_FILE))
+    assert(c.find("my") == none)
+    c.configure(none)
+    assert_eq(c.valid.load(), FILE_CACHE_VALID)
+
+@test fn stays_within_its_size()
+    c := new_cache()
+    c.max.store(FILE_SHARDS)
+    now := time.now_ms()
+    for i in 0..1000
+        c.keep("m{i}", Stat(at: now, kind: STAT_MISSING))
+    mut total := 0
+    for sh in c.shards
+        total += (sh.get()).len()
+    assert(total <= FILE_SHARDS)
