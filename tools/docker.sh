@@ -65,8 +65,10 @@ if [ -z "$host" ] || [ ! -f "dist/allium-image-$host.tar" ]; then
     echo "skipped: no image for this host's architecture to test" >&2
 else
     step "test linux/$host"
-    docker buildx build --platform "linux/$host" --build-arg SOURCE_DATE_EPOCH \
-        --output "type=docker,name=$tag,rewrite-timestamp=true" . >/dev/null 2>"$work/load.log" || { tail -20 "$work/load.log" >&2; bad "docker load"; }
+    # Load the archive just built and checked, rather than building a third time (the docker exporter's
+    # rewrite-timestamp option conflicts with unpacking into Docker's containerd image store).
+    loaded="$(docker load -i "dist/allium-image-$host.tar" 2>"$work/load.log" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -n 1)" || loaded=
+    if [ -z "$loaded" ]; then tail -20 "$work/load.log" >&2; bad "docker load dist/allium-image-$host.tar"; else docker tag "$loaded" "$tag"; fi
     [ "$(docker image inspect -f '{{.Config.User}}' "$tag")" = "65532:65532" ] || bad "the image does not run as 65532:65532"
     got="$(docker run --rm "$tag" version 2>&1)" || bad "allium version in the image: $got"
     case "$got" in "allium $version "*) ;; *) bad "allium version in the image printed: $got" ;; esac
