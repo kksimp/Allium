@@ -226,6 +226,10 @@ pub BUILT := {
     "llms_txt",
     "cors",
     "errors",
+    "internal",
+    "accel_redirect",
+    "media_type",
+    "default_media_type",
     "methods",
     "headers",
     "credentials",
@@ -1188,6 +1192,10 @@ fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, byt
         bytes: bytes,
         ms: ms,
         upstream: reply.upstream,
+        upstream_status: reply.upstream_status,
+        upstream_headers: reply.upstream_headers,
+        upstream_ms: reply.upstream_ms,
+        headers: reply.headers,
         notes: reply.notes_now(),
     ))
 

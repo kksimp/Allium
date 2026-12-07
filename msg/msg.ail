@@ -191,6 +191,12 @@ pub struct Reply
     pub handler str = ""
     ## The backend that answered, for logs.
     pub upstream str = ""
+    ## For logs, when a backend answered: its status, the headers it sent
+    ## (before `header_down`), and the milliseconds from the start of the
+    ## attempt until its reply head arrived (and its body, when read whole).
+    pub upstream_status int = 0
+    pub upstream_headers List[Header] = []
+    pub upstream_ms float = 0.0
     ## An internal redirect: when set, the request is routed again with this
     ## target (a path, and a query after `?`, or none) instead of being
     ## answered. `try` and directory index files set it, as nginx's

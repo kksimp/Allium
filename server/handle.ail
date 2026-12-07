@@ -65,9 +65,23 @@ fn rerouted(ctx Ctx, first msg.Request, first_t Target, r0 msg.Reply) msg.Reply
     mut t := first_t
     mut r := r0
     mut rounds := 0
+    # Headers an X-Accel-Redirect reply passes on to the reply that replaces it.
+    mut carried := List[msg.Header]()
     while true
         if r.reroute == ""
+            for h in carried
+                if h.name == "set-cookie"
+                    r.add(h.name, h.value)
+                else
+                    r.set(h.name, h.value)
             return r
+        if r.header("x-accel-redirect") != none
+            let_go(r.body)
+            carried.extend(accel_carried(r))
+            if req.method != "HEAD"
+                req.method = "GET"
+            if not safe_accel(r.reroute)
+                return msg.error_page(404)
         rounds += 1
         if rounds > MAX_REWRITES
             io.eprint("allium: internal redirect loop at {req.target} (from {req.uri()})")
@@ -125,10 +139,15 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
         captures: t.chosen.captures,
         root: text_setting(t.chosen.settings, "root", "path", ""),
     )
+    if not req.internal and on_setting(t.chosen.settings, "internal")
+        return msg.error_page(404)
     mut r := run_chain(ctx, req, t.chosen, v, ctx.plan.sites[t.site].name)
     if _ := r.tunnel
         return r
     if r.reroute != ""
+        return r
+    if to := accel_target(t.chosen.settings, r)
+        r.reroute = to
         return r
     user := r.user
     r = mw.error_pages(t.chosen.settings, req, v, r)
@@ -139,6 +158,56 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
     replace_body(req, t.chosen.settings, mut r)
     finish(req, t.chosen.settings, ctx.files, mut r)
     r
+
+fn on_setting(s List[config.Setting], name str) bool
+    st := config.find(s, name) else return false
+    st.on("bool", false)
+
+## The path or `@route` a backend's X-Accel-Redirect names, when the
+## route's handler has `accel_redirect on` (as nginx follows it).
+fn accel_target(s List[config.Setting], r msg.Reply) str?
+    to := r.header("x-accel-redirect")?
+    h := s.find(|x| route.is_handler(x))?
+    if not on_setting(h.children, "accel_redirect")
+        return none
+    to
+
+## The backend headers that nginx keeps on the reply an X-Accel-Redirect
+## leads to.
+ACCEL_KEEP := [
+    "content-type",
+    "set-cookie",
+    "content-disposition",
+    "cache-control",
+    "expires",
+    "accept-ranges",
+]
+
+fn accel_carried(r msg.Reply) List[msg.Header]
+    [h for h in r.headers if ACCEL_KEEP.contains(h.name)]
+
+## Releases a body that won't be sent: a backend's stream ends unread (its
+## connection isn't reused), a file is closed.
+fn let_go(b msg.Body)
+    match b
+        msg.Body.Stream(src) =>
+            done := src.done
+            done(false)
+        msg.Body.File(fd, _, _, _) => fs.fd_close(fd)
+        msg.Body.Ranges(fd, _, _, _) => fs.fd_close(fd)
+        msg.Body.Empty | msg.Body.Data(_) => return
+
+## An X-Accel-Redirect target nginx would follow: a named route, or a path
+## that can't climb out of its directory.
+fn safe_accel(to str) bool
+    if to.starts_with("@")
+        return true
+    path := to.split("?")[0]
+    path.starts_with("/")
+        and not path.contains("/../")
+        and not path.ends_with("/..")
+        and not path.contains("\\")
+        and not path.chars().any(|c| c.code() < 32)
 
 ## A redirect to the same URL over HTTPS (automatic HTTPS, spec 3.4).
 fn to_https(req msg.Request) msg.Reply
@@ -358,6 +427,11 @@ fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Option
     mut o := files.Options(root: root, cache: ctx.files)
     if idx := config.find(s, "index")
         o.index = idx.texts("names")
+    for mt in config.find_all(s, "media_type")
+        for ext in mt.texts("exts")
+            o.types[(ext.strip_prefix(".") else ext).to_lower()] = mt.text("type", "")
+    if dt := config.find(s, "default_media_type")
+        o.default_type = dt.text("type", "")
     if t := config.find(s, "try")
         # `try off` turns off a `try` this route would inherit.
         paths := t.texts("paths")

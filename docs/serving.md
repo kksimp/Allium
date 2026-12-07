@@ -473,7 +473,7 @@ example.com
 | Conditional requests | `If-None-Match` and `If-Modified-Since` give `304`; `If-Match` and `If-Unmodified-Since` give `412` when they fail |
 | Ranges | One range gives `206` with `Content-Range`; several give `multipart/byteranges`; none satisfiable gives `416`; `If-Range` is honoured; more than 64 ranges are answered with the whole file |
 | Precompressed files | Off; `precompressed on` serves `FILE.br`, `FILE.zst` or `FILE.gz` (in that order) when the client accepts the encoding |
-| Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream` |
+| Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream`. `media_type mjs, js -> text/javascript` adds or replaces one, and `default_media_type text/plain` sets the type of an unknown extension, for a site or route |
 
 On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
 so it never passes through Allium's memory. Over TLS and on Windows it is read
@@ -651,6 +651,25 @@ packets for the same reply. A lost probe is tried at most three times and
 never counts as congestion (RFC 8899). A client that moves to a new
 address starts again at 1,200.
 
+After the handshake Allium paces what it sends (RFC 9002 7.7): about the
+congestion window per round trip, twice that while the window is still
+growing and 1.25 times it after, instead of a whole window in one burst.
+A burst is at most 5 ms worth at that rate, and never less than ten
+datagrams. Pacing keeps a link with a short queue, such as a home router,
+from dropping the end of each burst, which the sender would then take for
+congestion.
+When no acknowledgement comes in time (a probe timeout), Allium sends
+again what its two oldest unacknowledged packets carried, past the
+congestion window, rather than everything in flight; the rest waits for an
+acknowledgement or for loss detection.
+
+An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
+backend's reply, 64 KiB at a time, and only while less than 256 KiB of the
+reply waits to be sent. A large download holds about that much memory, not
+the whole file, and a backend that answers faster than the client reads is
+slowed to the client's pace. When the client cancels the request or goes
+away, Allium stops reading.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and
@@ -710,11 +729,27 @@ api.example.com
 
 `log` names a file, `stdout`, `stderr` or `off`, then either `format` with
 `combined` (the default, as nginx's), `common` or `json`, or
-`template "..."` with the
-placeholders of [config.md](config.md#placeholders) plus `{status}`,
-`{bytes_sent}`, `{duration}`, `{request_line}`, `{upstream}`, `{time}`,
-`{time_iso}` and `{time_ms}`. A site or route's `log` replaces the global
-one; with none set, nothing is logged. Times are in UTC.
+`template "..."` with the placeholders of
+[config.md](config.md#placeholders) and these, which only log templates have:
+
+| Placeholder | Is |
+|---|---|
+| `{status}`, `{bytes_sent}`, `{request_line}` | the reply's status, the bytes of its body, and the request line (`GET /a HTTP/1.1`) |
+| `{time}`, `{time_iso}`, `{time_ms}` | when the line is written: `10/Oct/2026:13:55:36 +0000`, ISO 8601, or Unix milliseconds |
+| `{duration}`, `{duration_s}` | how long the request took, in milliseconds, or in seconds with three decimals as nginx's `$request_time` |
+| `{upstream}`, `{upstream_status}` | the backend that answered and its status |
+| `{upstream_duration}`, `{upstream_duration_s}` | the backend's time, in milliseconds or seconds: from connecting until its reply head arrived, and its body when Allium reads it whole |
+| `{upstream_header.NAME}` | a header the backend sent, before `header_down` changes it |
+| `{response_header.NAME}` | a header of the reply as sent to the client |
+
+The backend placeholders are `-` when no backend answered, as are header
+placeholders for a header the reply doesn't have. A site or route's `log`
+replaces the global one; with none set, nothing is logged. Times are in UTC.
+
+```
+global
+    log /var/log/allium/access.log template "{remote_ip} [{time}] \"{request_line}\" {status} {duration_s} {upstream_status} {upstream_duration_s} \"{upstream_header.X-User}\""
+```
 
 Each log file has a writer task of its own: requests hand it their line and
 move on, and it writes in batches. A JSON line looks like this:

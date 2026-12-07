@@ -203,7 +203,7 @@ pub fn forward(
         b := choose(pool, g, sent, tried) else break
         tried.push(b.key)
         began := time.mono_ns()
-        r := attempt_one(pool, g, b, sent, s, v) else err
+        mut r := attempt_one(pool, g, b, sent, s, v) else err
             # A streamed body the client broke off, or sent over the limit,
             # is the client's failure, not the backend's.
             if err.status < 500
@@ -219,8 +219,11 @@ pub fn forward(
         if said := (pool.groups.get()).get(g.name)
             if said.said != ""
                 say_group(pool, g.name, "")
-        note_time(pool, b, (time.mono_ns() - began) / 1000)
+        took := time.mono_ns() - began
+        note_time(pool, b, took / 1000)
         note_outcome(pool, g, r.status >= 500)
+        r.upstream_status = r.status
+        r.upstream_ms = took.to_float() / 1000000.0
         return sticky_reply(g.opts, b, sent, r)
     note_outcome(pool, g, true)
     if tried.len() == 0
@@ -295,6 +298,7 @@ fn attempt_one(
     # (spec 3.12), as does any reply on a route with `stream on`.
     streamed := bool_opt(g.opts, "stream", false) or is_token_stream(rh.headers)
     mut r := msg.Reply(status: rh.status, handler: "proxy", upstream: b.target.text())
+    r.upstream_headers = rh.headers
     connection_named := tokens_of(rh.headers, "connection")
     for hd in rh.headers
         if HOP.contains(hd.name)
