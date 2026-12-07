@@ -50,6 +50,7 @@ pub CONTEXTS := {
     "W": "a crawlers block",
     "M": "an mcp block",
     "Z": "a compress block",
+    "V": "a provider block",
 }
 
 ## The settings that answer a request themselves. A site or route has at
@@ -84,7 +85,14 @@ fn all_specs() List[Spec]
         s("error_log", "G", ["to:off|path [level debug|info|warn|error]"], "Where errors are logged, and the lowest level written."),
         s("metrics", "G", ["at:addr|off"], "Where the Prometheus metrics endpoint listens."),
         s("tracing", "G", ["url [sample float]"], "Send OpenTelemetry traces to this OTLP/HTTP endpoint."),
-        many("provider", "G", ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [key str] [every duration]", "kind:plugin name:word [endpoint:any] [every duration]"], "A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider."),
+        Spec(
+            name: "provider",
+            where: "G",
+            block: "V",
+            many: true,
+            forms: ["kind:docker|kubernetes|consul|etcd|redis|http [endpoint:any] [key str] [every duration]", "kind:plugin name:word [endpoint:any] [every duration]"],
+            doc: "A dynamic configuration source: sites from a URL (http), a key in Consul, etcd or Redis, Docker container labels, or Kubernetes Ingresses, read every 10s (or every); plugin asks an extension's provider. Its block takes the tls_* settings.",
+        ),
         s("max_connections", "GT", ["int [per_ip int]"], "The most client connections open at once, in all and (global only) from one address."),
         s("history", "G", ["int"], "How many earlier configurations the admin API keeps for rollback."),
         s("watch", "G", ["bool"], "Reload when the configuration file or a file it includes changes (off by default)."),
@@ -160,10 +168,11 @@ fn all_specs() List[Spec]
         many("header_up", "PUM", ["name:any [value:any]"], "Set a header on requests to the backend, or remove it with -Name."),
         many("header_down", "PUM", ["name:any [value:any]"], "Set a header on responses from the backend, or remove it with -Name."),
         s("keepalive", "PUM", ["int"], "Idle connections kept open to each backend."),
-        s("tls_verify", "PU", ["bool"], "Whether backend certificates are verified (on by default)."),
-        s("tls_ca", "PU", ["path"], "Trust the PEM certificates in this file for backends, instead of the system's."),
-        s("tls_server_name", "PU", ["name:word"], "The name sent to TLS backends (SNI) and checked in their certificates, instead of the host."),
-        s("tls_client", "PU", ["cert:path key:path"], "A certificate and key to present to TLS backends that ask for one."),
+        s("token_file", "V", ["path"], "Kubernetes: send the bearer token in this file, instead of the pod's service-account token."),
+        s("tls_verify", "PUV", ["bool"], "Whether the certificates of TLS backends and providers are verified (on by default)."),
+        s("tls_ca", "PUV", ["path"], "Trust the PEM certificates in this file for TLS backends and providers, instead of the system's."),
+        s("tls_server_name", "PUV", ["name:word"], "The name sent to TLS backends and providers (SNI) and checked in their certificates, instead of the host."),
+        s("tls_client", "PUV", ["cert:path key:path"], "A certificate and key to present to TLS backends and providers that ask for one."),
         s("pass_host", "PUM", ["bool"], "Send the client's Host header to the backend (on by default)."),
         s("forwarded", "PUM", ["bool"], "Also send the standard Forwarded header (RFC 7239) to the backend (off by default)."),
         s("fail_after", "PUM", ["int"], "Mark a backend down after this many failed requests in a row."),
@@ -597,6 +606,7 @@ pub fn settings_markdown() str
         "Z": "compress blocks",
         "W": "crawlers blocks",
         "M": "mcp blocks",
+        "V": "provider blocks",
     }
     for letter, title in titles
         rows := SPECS.filter(|sp| sp.where.slice(0, 1) == letter)
