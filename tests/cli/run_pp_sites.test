@@ -1,7 +1,6 @@
-# A site reads a PROXY protocol header only on a plain port, and every site on that port must read it (exit 1).
+# Every site on a port that reads PROXY protocol headers must read them; a TLS site may (exit 1).
 args: run tests/cli/data/pp_sites.conf
 exit: 1
 ---
-tests/cli/data/pp_sites.conf:2:5: reading a PROXY header before TLS is not built yet (kksimp/ail#2392); use it on a plain HTTP port
 tests/cli/data/pp_sites.conf:6:5: every site on port 8081 must read the PROXY header, since it comes before the request names a site; add `proxy_protocol on` to http://b.example:8081 too
 allium: tests/cli/data/pp_sites.conf uses settings this build of Allium can't serve yet

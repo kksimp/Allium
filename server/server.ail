@@ -285,8 +285,6 @@ pub fn not_built(c config.Config) List[str]
         unbuilt(st.settings.filter(|x| x.name != "max_connections"), mut out)
         if not stream_tls_ok(st)
             out.push("{st.at.file}:{st.at.line}:{st.at.col}: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet")
-        if stream_has_tls(st) and reads_proxy_header(st)
-            out.push("{st.at.file}:{st.at.line}:{st.at.col}: reading a PROXY header before TLS is not built yet")
         if is_udp(st)
             out.extend(udp_unbuilt(c, st))
         if config.find(st.settings, "proxy") == none and not routes_by_sni(st)
@@ -296,16 +294,13 @@ pub fn not_built(c config.Config) List[str]
     out
 
 ## A site's `proxy_protocol on` applies to its whole port, so every site on
-## the port must say the same; and a TLS port can't read the header yet
-## (kksimp/ail#2392).
+## the port must say the same. On a TLS port the header comes before the
+## TLS handshake.
 fn site_pp_problems(c config.Config, s config.Site, mut out List[str])
     pp := config.find(s.settings, "proxy_protocol") else return
     if proxy.pp_version(s.settings) == 0
         return
     for a in s.addresses
-        if a.https
-            out.push("{pp.at.file}:{pp.at.line}:{pp.at.col}: reading a PROXY header before TLS is not built yet (kksimp/ail#2392); use it on a plain HTTP port")
-            return
         for o in c.sites
             if o.addresses.any(|x| x.port == a.port) and proxy.pp_version(o.settings) == 0
                 out.push("{pp.at.file}:{pp.at.line}:{pp.at.col}: every site on port {a.port} must read the PROXY header, since it comes before the request names a site; add `proxy_protocol on` to {o.addresses[0].text} too")
@@ -738,6 +733,15 @@ fn check_new(c config.Config, sh Shared, started route.Plan) List[str]
     if want_ci != have_ci
         problems.push("ciphers changed; restart Allium to change them")
     old := sh.live.get()
+    # A TLS port that reads PROXY headers leaves the handshake to each
+    # connection's task, which is set when the port opens.
+    want_pp := ["{p.port}" for p in plan.ports.filter(|p| p.tls and reads_pp(c, p.port))].sorted()
+    mut have_pp := List[str]()
+    for i in 0..old.plan.ports.len()
+        if old.plan.ports[i].tls and old.pp[i]
+            have_pp.push("{old.plan.ports[i].port}")
+    if want_pp != have_pp.sorted()
+        problems.push("proxy_protocol changed on a TLS port; restart Allium to change it")
     if live_of(c, plan).streams != old.streams
         problems.push("stream blocks changed; restart Allium to change them")
     problems
@@ -868,6 +872,11 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
             return "port {port.port}: client_ca {port.client_ca}: {err}"
     start_demand(l, port) else err
         return err.msg
+    # The PROXY header comes in clear text before the TLS handshake, so the
+    # connection's task runs the handshake after reading it (std.net.120).
+    if reads_pp(c, port.port)
+        l.defer_handshake(true) else err
+            return "port {port.port}: proxy_protocol: {err}"
     l
 
 ## Whether TLS port `port` has only automatic certificates and none of
@@ -992,9 +1001,6 @@ fn serve_counted(conn net.Conn, index int, sh Shared, ip str)
 
 ## Serves one connection: HTTP/2 when TLS negotiated `h2`, else HTTP/1.x.
 fn serve_conn(conn net.Conn, index int, sh Shared)
-    if conn.alpn() == "h2"
-        serve_h2(conn, index, sh, b"", conn.peer())
-        return
     ver := sh.version.load()
     live := sh.live.get()
     mut peer := conn.peer()
@@ -1009,6 +1015,17 @@ fn serve_conn(conn net.Conn, index int, sh Shared)
         if got.0 != ""
             peer = got.0
         early = got.1
+        if live.plan.ports[index].tls
+            # The listener left the handshake to this task (open_port); the
+            # bytes read past the header start the ClientHello.
+            conn.handshake(early) else err
+                io.eprint("allium: port {live.plan.ports[index].port}: {peer}: TLS handshake: {err}")
+                conn.close()
+                return
+            early = b""
+    if conn.alpn() == "h2"
+        serve_h2(conn, index, sh, early, peer)
+        return
     mut rd := http1.reader_with(conn, early)
     rd.idle_ms = live.idle_ms
     if live.h2c[index]
