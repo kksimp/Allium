@@ -1,3 +1,3 @@
 # Allium: one AIL package (spec mod.pkg.*). Each subdirectory is a module.
-# `gc default`: the low-pause collector AIL picks for servers crashes Allium today (kksimp/ail#2407).
+# `gc default`: under the low-pause collector AIL picks for servers, HTTP/3 traffic runs Allium out of memory (kksimp/ail#2542).
 package allium caps fs,env,net,net.serve,clock,proc,random gc default

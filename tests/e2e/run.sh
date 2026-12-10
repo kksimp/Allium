@@ -42,7 +42,7 @@ mkdir -p .build
 # Below the kernel's ephemeral ports (32768 and up on Linux), so an outgoing
 # connection never holds a port the test is about to listen on.
 base=$((20000 + RANDOM % 12000))
-http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43))
+http=$base; https=$((base + 1)); b1=$((base + 2)); b2=$((base + 3)); php=$((base + 4)); fc=$((base + 5)); mtls=$((base + 6)); st1=$((base + 7)); st2=$((base + 8)); st3=$((base + 9)); st4=$((base + 10)); mport=$((base + 11)); lca=$((base + 12)); aport=$((base + 13)); st5=$((base + 16)); dead=$((base + 17)); st6=$((base + 18)); scg=$((base + 19)); uwg=$((base + 20)); rds=$((base + 21)); gr=$((base + 22)); ocp=$((base + 23)); ppp=$((base + 41)); rdst=$((base + 43)); ppt=$((base + 44)); st7=$((base + 45))
 mkdir -p "$work/www/sub" "$work/logs" "$work/provided" "$work/named" "$work/protected"
 printf 'here' > "$work/named/here.txt"
 printf 'kept' > "$work/protected/here.txt"
@@ -294,6 +294,18 @@ stream :$st2
 
 stream :$st3
     tls $work/cert.pem $work/key.pem
+    proxy -> 127.0.0.1:$b1
+
+localhost:$ppt
+    tls
+        cert $work/cert.pem
+        key $work/key.pem
+    proxy_protocol on
+    respond 200 "{remote_ip}"
+
+stream :$st7
+    tls $work/cert.pem $work/key.pem
+    proxy_protocol on
     proxy -> 127.0.0.1:$b1
 
 stream :$st5
@@ -749,6 +761,13 @@ expect "site proxy protocol v1" "$(pp_get 'PROXY TCP4 198.51.100.7 10.0.0.1 4000
 expect "site proxy protocol v2" "$(pp_get '\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c\xcb\x00\x71\x09\x0a\x00\x00\x01\x9c\x40\x00\x50')" "203.0.113.9"
 expect "site proxy protocol h2c" "$(curl_ --http2-prior-knowledge --haproxy-clientip 198.51.100.8 "http://127.0.0.1:$ppp/")" "198.51.100.8"
 expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
+# A PROXY header in clear text, then the TLS handshake (nginx `listen ...
+# ssl proxy_protocol`), on a site over HTTP/1.1 and HTTP/2 and on a stream.
+P="https://localhost:$ppt/"
+expect "tls proxy protocol" "$(curl_ --http1.1 --haproxy-clientip 198.51.100.9 --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" "$P")" "198.51.100.9"
+expect "tls proxy protocol h2" "$(curl_ --http2 --haproxy-clientip 198.51.100.10 --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" -w ' %{http_version}' "$P")" "198.51.100.10 2"
+expect "tls proxy protocol missing" "$(code --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" "$P")" "000"
+expect "stream tls proxy protocol" "$(curl_ --haproxy-clientip 198.51.100.11 --cacert "$work/cert.pem" --resolve "localhost:$st7:127.0.0.1" "https://localhost:$st7/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream deny" "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$st4/x")" "000"
 
@@ -1019,6 +1038,9 @@ class A(h.BaseHTTPRequestHandler):
         s.send_response(200 if d.startswith('shop') else 403); s.end_headers()
     def log_message(s, *a): pass
 h.HTTPServer(('127.0.0.1', int(sys.argv[1])), A).serve_forever()" "$oa" & pids+=($!)
+# The ask server must answer before the first handshake: a name whose ask
+# fails waits DEMAND_RETRY_MS before it is asked again.
+for _ in $(seq 100); do code "http://127.0.0.1:$oa/check?domain=shop" | grep -q 200 && break; sleep 0.1; done
 printf 'global\n    storage %s/odata\n\n:%s\n    tls internal\n        on_demand on\n        ask http://127.0.0.1:%s/check\n    respond 200 "hello {host}"\n' "$work" "$od" "$oa" > "$work/od.conf"
 .build/allium run "$work/od.conf" 2>"$work/od.err" & opid=$!; pids+=($opid)
 for _ in $(seq 100); do code -k "https://127.0.0.1:$od/" | grep -q 200 && break; sleep 0.1; done

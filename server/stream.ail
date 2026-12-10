@@ -60,6 +60,10 @@ fn stream_listener(st config.Stream, addr str) net.Listener ! str
         return "can't read the key {key}: {err.kind}"
     l := net.listen_tls_certs(addr, [net.TlsCert(cert: cpem, key: kpem)], []) else err
         return "can't listen with TLS on {addr}: {err}"
+    # The PROXY header comes before the TLS handshake (stream_conn).
+    if reads_proxy_header(st)
+        l.defer_handshake(true) else err
+            return "{addr}: proxy_protocol: {err}"
     if ca := config.find(t.children, "client_ca")
         roots := fs.read_text(ca.text("path", "")) else err
             return "can't read the client CA {ca.text("path", "")}: {err.kind}"
@@ -132,6 +136,12 @@ fn stream_conn(conn net.Conn, s StreamListen, sh Shared)
         if got.0 != ""
             req.peer = got.0
         early = got.1
+        if stream_has_tls(s.st)
+            conn.handshake(early) else err
+                io.eprint("allium: stream :{s.port}: {req.peer}: TLS handshake: {err}")
+                conn.close()
+                return
+            early = b""
     if not allowed(settings, req)
         conn.close()
         return
