@@ -193,8 +193,10 @@ global
 The endpoint, or the value at the key, holds sites, routes, upstreams, chains and stream blocks,
 as `allium.conf` text or as the JSON model `GET /config` gives. They are
 added to the file's own; the file keeps the global block, so an endpoint
-can't change who Allium runs as or where this API listens. Allium reads the
-endpoint once before it opens its ports, then every `every` (10 seconds).
+can't change who Allium runs as or where this API listens. Allium reads every
+endpoint once before it opens its ports, all at the same time so a slow or
+unreachable provider delays the start by its own wait only, then each one
+every `every` (10 seconds).
 A changed answer goes in force the way a reload does: checked in full,
 refused and logged when it has a problem, applied without dropping a
 connection. When a provider can't be reached, its last good answer stays.

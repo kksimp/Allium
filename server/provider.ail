@@ -9,8 +9,8 @@
 ## chains and stream blocks, either as `allium.conf` text or as the JSON
 ## model that `GET /config` gives. A missing key is an empty configuration. They are added to the file's own: the file keeps the global block
 ## (so an endpoint can't change who Allium runs as or where the admin API
-## listens), and the endpoint is read once before the ports open and then
-## every `every` (10 seconds). A changed answer goes in force the way a
+## listens), and the endpoints are read once, side by side, before the ports
+## open, and then each one every `every` (10 seconds). A changed answer goes in force the way a
 ## reload does: checked in full first, refused (and logged) when it has a
 ## problem, and applied without dropping a connection. When the endpoint
 ## can't be reached, the last good answer stays.
@@ -146,16 +146,20 @@ fn merged(base config.Config, extra List[config.Config]) config.Config
         c.streams.extend(e.streams)
     c
 
-## Reads each endpoint once, at start; a failure leaves it empty.
+## Reads each endpoint once, at start, all at the same time (so a start
+## waits for the slowest provider, not the sum of them); a failure leaves it
+## empty.
 fn first_provided(g List[config.Setting]) List[config.Config]
-    mut out := List[config.Config]()
+    rs := TaskGroup[config.Config]()
     for p in http_providers(g)
-        got := fetch_provided(p) else err
-            io.eprint("allium: provider: {err}; starting without it")
-            out.push(config.Config())
-            continue
-        out.push(got)
-    out
+        rs.add(spawn first_fetch(p))
+    rs.wait_all() else []
+
+## One provider's first answer, or an empty configuration.
+fn first_fetch(p Source) config.Config
+    fetch_provided(p) else err
+        io.eprint("allium: provider: {err}; starting without it")
+        return config.Config()
 
 ## Polls every provider, each on its own interval, from one task (so the
 ## providers hold one thread between them), and puts a changed answer in

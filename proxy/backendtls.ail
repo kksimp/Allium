@@ -7,18 +7,23 @@
 ##     tls_server_name NAME       the name sent (SNI) and checked, instead of the host
 ##     tls_client CERT KEY        present this certificate when the backend asks (mTLS)
 ##
-## `grpcs://` offers ALPN `h2` and speaks HTTP/2; `https://` speaks HTTP/1.1.
+## `grpcs://` offers ALPN `h2` and speaks HTTP/2; `https://` speaks HTTP/1.1;
+## `h3://` offers ALPN `h3` and speaks HTTP/3 over QUIC (h3up.ail).
 ## Files are read when a connection is made, so a renewed client certificate
 ## is used without a reload.
 use config
 
 ## Whether `t` is reached over TLS.
 pub fn tls_scheme(t config.Target) bool
-    t.scheme == "https" or t.scheme == "grpcs"
+    t.scheme == "https" or t.scheme == "grpcs" or t.scheme == "h3"
 
 ## Whether `t` speaks HTTP/2.
 pub fn h2_scheme(t config.Target) bool
     t.scheme == "h2c" or t.scheme == "grpc" or t.scheme == "grpcs"
+
+## Whether `t` speaks HTTP/3 (over QUIC, UDP).
+pub fn h3_scheme(t config.Target) bool
+    t.scheme == "h3"
 
 ## The port of `t`: its own, or the scheme's default.
 pub fn port_of(t config.Target) int

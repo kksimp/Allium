@@ -14,6 +14,8 @@
 ##     /conn        the address the connection came from (to see reuse)
 ##     .../slow     JSON as for anything, after 1.5 seconds
 ##     /tp          the traceparent header it got
+##     /early-data  the Early-Data header it got ("none" without one)
+##     /too-early   425 Too Early with `Early-Data: 1`, else 200 "later"
 ##     /v1/traces   an OTLP/HTTP collector: appends each body to TRACES
 ##     /.well-known/openid-configuration, /authorize, /token
 ##                  an OpenID provider: the code is the nonce, and the ID
@@ -118,6 +120,16 @@ fn serve(c net.Conn, name str, sick Atomic[bool], traces str)
             raw = buf[0..length]
             buf = buf[length..]
         body := raw.text()
+        if path == "/early-data"
+            ed := hdrs.get("early-data") else "none"
+            c.write("HTTP/1.1 200 OK\r\ncontent-length: {ed.byte_len()}\r\n\r\n{ed}") else break
+            continue
+        if path == "/too-early"
+            if (hdrs.get("early-data") else "") == "1"
+                c.write("HTTP/1.1 425 Too Early\r\ncontent-length: 9\r\n\r\ntoo early") else break
+            else
+                c.write("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nlater") else break
+            continue
         handled := idp(c, path, host, body) else break
         if handled
             continue

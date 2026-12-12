@@ -40,7 +40,8 @@ fn run_hook(command str, step str, name str, value str) ! Fail
         return Fail(msg: "{command} {step} exited with status {got.status}: {detail}")
 
 @needs(proc, fs) @test fn runs_the_hook()
-    if proc.which("sh") == none
+    # A `#!/bin/sh` hook runs only where the system starts scripts by their first line (not Windows).
+    if proc.which("sh") == none or (env.get("OS") else "") == "Windows_NT"
         return
     dir := test.temp_dir()
     log := "{dir}/log"

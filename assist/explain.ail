@@ -338,6 +338,7 @@ fn target_phrase(t config.Target, c config.Config) str
     over := match t.scheme
         "https" | "grpcs" | "wss" => "over TLS"
         "grpc" => "over gRPC"
+        "h3" => "over HTTP/3 (QUIC)"
         _ => "over plain HTTP"
     "{host}:{t.port}{t.path} {over}"
 

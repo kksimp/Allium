@@ -248,7 +248,7 @@ proxy /v1/* -> app:8080
 | List | values separated by commas | `gzip, br`, `app1:8080, app2:8080` |
 
 Units are lower case; `10MB` is an error with a hint. A target's scheme is
-`http`, `https`, `h2c`, `grpc`, `grpcs`, `ws` or `wss`, and a host name with no
+`http`, `https`, `h2c`, `grpc`, `grpcs`, `h3`, `ws` or `wss`, and a host name with no
 port needs one (`app.internal:80`) or a scheme (`http://app.internal`), so a
 typo can't silently become an upstream name.
 
@@ -477,6 +477,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 | `http2` | `http2 on\|off` | a site | Whether HTTP/2 is offered (on by default with TLS). |
 | `http3` | `http3 on\|off` | a site | Also answer HTTP/3 over QUIC on this TLS port's UDP port, and advertise it with Alt-Svc (off by default while it is new). |
 | `http3_retry` | `http3_retry on\|off` | a site | Check every new HTTP/3 client's address with a QUIC Retry first (one more round trip); off, Retry is used only while many handshakes are pending. |
+| `http3_early_data` | `http3_early_data on\|off` | a site | Take requests a resuming HTTP/3 client sends in 0-RTT, a round trip sooner: GET, HEAD and OPTIONS are answered at once, other methods once the handshake is done. |
 | `http3_congestion` | `http3_congestion newreno\|bbr` | a site | HTTP/3's congestion control: newreno (the default) backs off on every loss; bbr paces at the bandwidth it measures, so random loss slows it less. |
 | `hsts` | `hsts DURATION\|off` | a site | Send Strict-Transport-Security with this max-age. |
 | `root` | `root PATH` | a site, a route, a fastcgi, scgi or uwsgi block | The directory files are served from. |
