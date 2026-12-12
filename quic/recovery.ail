@@ -185,6 +185,8 @@ pub fn Recovery.detect_lost(mut self, now int) List[Sent]
         for p in lost
             if p.ack_eliciting
                 self.in_flight -= p.size
+                if not p.probe
+                    self.b.round_lost += p.size
             if p.at_us > newest and not p.probe
                 newest = p.at_us
         if newest >= 0
@@ -242,6 +244,7 @@ fn Recovery.on_acked_bbr(mut self, acked List[Sent], bytes int, rtt int, now int
     rate := if span > 0 then (self.delivered - newest.delivered) * 1000000 / span else -1
     self.first_at = newest.at_us
     self.b.on_ack(rate, rtt, self.delivered, newest.delivered, self.in_flight, self.mss, now)
+    self.b.on_acked(bytes, self.cwnd, now)
     self.cwnd = self.b.window(self.cwnd, bytes, self.mss, 10 * self.mss)
 
 ## The pacing rate in bytes a round trip of `srtt` (RFC 9002 7.7): BBR's,
