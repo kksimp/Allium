@@ -112,12 +112,29 @@ struct Live
 ## handshake (which runs inside `accept`) does not hold up the others.
 ACCEPTORS := 4
 
-## The acceptors per listener here. On Windows a task waiting on the network
-## keeps its thread (AIL tasks park on I/O only on Linux and macOS) and the
-## pool has 64 threads, so four per listener used them all on a server with
-## a dozen ports, and accepted connections then waited forever for a thread.
+## The acceptors per listener here. A task waiting on the network gives
+## its thread back to the pool only where AIL parks tasks on I/O: always on
+## Linux and macOS, and on Windows with `AIL_PARK=1`, which `allium run`
+## sets (`park_on_windows`). Where tasks don't park, each acceptor keeps one
+## of the pool's 64 threads, so four per listener used them all on a server
+## with a dozen ports; one per listener is left there.
 fn acceptors() int
-    if on_windows() then 1 else ACCEPTORS
+    if parks(on_windows(), env.get("AIL_PARK")) then ACCEPTORS else 1
+
+## Whether tasks park on network waits, given the system and `AIL_PARK`
+## (AIL conc.task.12: on Windows only with `AIL_PARK=1`; `AIL_PARK=0` turns
+## parking off everywhere).
+fn parks(windows bool, park str?) bool
+    v := park else return not windows
+    if v == "0" then false else not windows or v == "1"
+
+## Turns task parking on for this process on Windows (AIL conc.task.12,
+## kksimp/ail#2423), unless the environment already sets `AIL_PARK`, so a
+## server's waiting connections don't each hold a thread. AIL reads the
+## variable when a task first runs, so this comes before the first spawn.
+fn park_on_windows()
+    if on_windows() and env.get("AIL_PARK") == none
+        env.set("AIL_PARK", "1")
 
 ## A 413 for a body whose declared length is over `max`.
 fn declared_over(f http1.Framing, max int) http1.Bad?
@@ -391,6 +408,7 @@ BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "unix"]
 
 ## Loads `path` and serves it until stopped. Returns the exit code.
 pub fn run(path str) int
+    park_on_windows()
     c := config.load(path) else err
         io.eprint("{err}")
         return 1
@@ -1205,7 +1223,7 @@ fn h1_rounds(
                 # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
                 # client is still sending, and Windows resets the
                 # connection, losing the 413, when it closes with data unread.
-                if over := declared_over(h.framing, max_body(t))
+                if over := declared_over(h.framing, max_body(t, live))
                     refuse(conn, over, sh, live, peer, index)
                     break
                 http1.send_continue(conn) else break
@@ -1577,6 +1595,14 @@ fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
         sent += piece.len()
     done(true)
     sent
+
+@test fn parking_by_system()
+    assert(parks(false, none))
+    assert(not parks(true, none))
+    assert(parks(true, "1"))
+    assert(not parks(true, "0"))
+    assert(not parks(false, "0"))
+    assert(parks(false, "1"))
 
 @test fn refuses_reuse_port_on_windows()
     c := config.parse("global\n    reuse_port on\n", "a.conf") else err
