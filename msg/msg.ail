@@ -213,6 +213,10 @@ pub struct Reply
     ## Trailers to send after the body (to HTTP/2 clients), which the
     ## body's source fills in when it ends: an HTTP/2 backend's, for gRPC.
     pub trailers Trailers? = none
+    ## The static file a `Data` body was read from, whole (the open-file
+    ## cache keeps small files), so caches keyed by file treat it as a
+    ## `File` body of the whole file.
+    pub file str = ""
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply
