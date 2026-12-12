@@ -213,15 +213,20 @@ fn stat_of(c Cache?, path str) Stat
 fn file_of(c Cache?, path str) Stat
     cc := c else return stat_now(path)
     key := "m{path}"
+    mut trusted := false
     if got := cc.find(key)
         if got.kind != STAT_FILE or got.kept
             return got
+        trusted = true
     now := stat_now(path)
     if now.kind == STAT_FILE and now.size <= BODY_ONE
         if whole := read_whole(path, now)
             cc.keep(key, whole)
             return whole
-    cc.keep(key, now)
+    # A large file's trusted entry stays as it is while it is still a file,
+    # as with `stat_of`: nothing to write for every request.
+    if not trusted or now.kind != STAT_FILE
+        cc.keep(key, now)
     now
 
 ## `m`'s file read whole, when it did not change while it was read: its

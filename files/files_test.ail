@@ -200,7 +200,8 @@ fn go(o Options, r msg.Request) msg.Reply
     assert_eq(old.length, 10)
     match old.body
         msg.Body.Data(b) => assert_eq(b.len(), 10)
-        _ => unreachable("a small file is sent from memory")
+        msg.Body.Empty | msg.Body.File | msg.Body.Ranges | msg.Body.Stream =>
+            unreachable("a small file is sent from memory")
     # Once the entry is no longer trusted, the new file is sent.
     c.valid.store(0)
     assert_eq(go(o, req("/a.txt", [])).length, 5)
