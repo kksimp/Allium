@@ -36,6 +36,44 @@ the harness recording core use, so a load-capped row could not be detected.
 The gate run brings the noise down with more runs on a quiet host (see [The
 gate run](#the-gate-run)).
 
+### Allium against nginx on AIL seed 2026.12.10a (cloud check, 2026-12-12)
+
+A development check in a 4-core cloud container (Xeon at 2.1 GHz): server on
+cores 0-1, origin on 2, load on 3, 3 runs of 10 s after a 3 s warm-up, no
+errors. nginx is load-capped on most rows here (one load core can't saturate
+it), so its real lead is larger than these numbers show. Run-to-run noise on
+this host is about 10%, so changes were also checked by server CPU time per
+request. The summaries before and after the changes below are in
+[`bench/results/2026-12-12-cloud-1210a/`](../bench/results/2026-12-12-cloud-1210a/after/summary.md).
+
+| Row | Workload | nginx | Allium |
+|---|---|---:|---:|
+| 1 | 1 KB static file | 127,822 | 49,938 req/s |
+| 3 | Reverse proxy | 120,593 | 21,595 req/s |
+| 5 | HTTP/2 over TLS | 223,646 | 2,302 req/s |
+| 9 | Proxy cache hit | 130,876 | 49,461 req/s |
+| 10 | On-the-fly gzip | 613 | 24,874 req/s (leads) |
+| 11 | Least-connections balancing | 120,080 | 18,403 req/s |
+
+Allium leads row 10 because it compresses a static file once and keeps the
+result (see [Compression](serving.md#compression)); nginx compresses it for
+every request. On the other rows most of Allium's time goes to the AIL
+runtime rather than to Allium's own code: the allocator's lock, garbage
+collection and task switches
+([kksimp/ail#2428](https://github.com/kksimp/ail/issues/2428)). Row 5 is the
+furthest behind: Allium answers each HTTP/2 stream in a task of its own, and
+each wait on a channel between that task and the connection's costs a thread
+wake and the task pool's lock
+([kksimp/ail#2560](https://github.com/kksimp/ail/issues/2560)). With streams
+answered in order on one task, the same server does about 32,000 req/s, but
+then a large download holds up the other requests on its connection.
+
+Changes from this check: an HTTP/2 connection copies the configuration once
+instead of once per stream (row 5, 1,700 to 2,300 req/s); small static files
+are kept whole by the open-file cache, so a request for one costs two system
+calls instead of seven (row 1, about 10% less CPU per request); and the
+request counters behind `/metrics` no longer share one lock.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;

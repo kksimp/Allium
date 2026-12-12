@@ -1,0 +1,27 @@
+date: 2026-12-12T01:48:48Z
+label: cloud-1210a
+host: Linux 6.18.44-fc-v1607 x86_64
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+cores: 4
+memory_kb: 16473228
+server_cpus: 0-1
+upstream_cpus: 2
+load_cpus: 3 (proxy rows: 3)
+runs: 3 x 10s after 3s warm-up
+wrk: wrk debian/4.1.0-4build2 [epoll] Copyright (C) 2012 Will Glozer
+h2load: h2load nghttp2/1.59.0
+allium: b6d48ad
+NGINX_IMAGE: nginx:1.30.8
+CADDY_IMAGE: caddy:2.11.9
+HAPROXY_IMAGE: haproxy:3.5.0
+ENVOY_IMAGE: envoyproxy/envoy:v1.40.2
+TRAEFIK_IMAGE: traefik:v3.8.0
+VARNISH_IMAGE: varnish:9.1.0
+OPENLITESPEED_IMAGE: litespeedtech/openlitespeed:1.9.5-lsphp84
+UPSTREAM_IMAGE: nginx:1.30.8
+LITELLM_IMAGE: litellm/litellm:v1.108.24-lts
+POSTGRES_IMAGE: postgres:17.12
+KONG_IMAGE: kong:3.9.5
+KONG_ENTERPRISE_IMAGE: kong/kong-gateway:3.16.0.4
+ENVOY_AI_IMAGE: envoyproxy/ai-gateway-cli:v1.3.0
+AGENTGATEWAY_IMAGE: cr.agentgateway.dev/agentgateway:v1.8.1

@@ -73,6 +73,7 @@ fn maintenance_reply(s List[config.Setting]) msg.Reply?
             text = text.replace(from, rule.text("to", ""))
     out := text.to_bytes()
     r.body = msg.Body.Data(out)
+    r.file = ""
     r.length = out.len()
     r.remove("etag")
     r.remove("accept-ranges")

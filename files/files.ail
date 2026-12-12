@@ -38,6 +38,9 @@ struct Found
     path str
     size int
     mtime int
+    ## The whole file, when the open-file cache keeps it (`Stat.kept`).
+    kept bool = false
+    body bytes = b""
 
 ## The most ranges one request may ask for; more is answered with the
 ## whole file, as a client asking for that many gains nothing from ranges.
@@ -180,7 +183,7 @@ fn found_index(o Options, p str) Found?
 ## query kept, so the route for its name serves it (`index.php` runs).
 fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
     full := fs_path(o, p) else return msg.error_page(404)
-    m := stat_of(o.cache, full)
+    m := file_of(o.cache, full)
     if m.kind == STAT_DENIED
         return msg.error_page(403)
     if m.kind == STAT_MISSING
@@ -200,7 +203,7 @@ fn serve_path(req msg.Request, o Options, p str, redirect_dirs bool) msg.Reply
         return msg.error_page(403)
     if p.ends_with("/")
         return msg.error_page(404)
-    send(req, o, Found(path: full, size: m.size, mtime: m.mtime))
+    send(req, o, Found(path: full, size: m.size, mtime: m.mtime, kept: m.kept, body: m.body))
 
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
@@ -240,6 +243,16 @@ fn send(req msg.Request, o Options, f0 Found) msg.Reply
         if t := msg.parse_http_date(ims)
             if f.mtime / 1000 * 1000 <= t
                 return msg.Reply(status: 304, headers: headers)
+    if f.kept and req.header("range") == none
+        # Kept whole by the open-file cache: no descriptor to open.
+        return msg.Reply(
+            status: 200,
+            headers: headers,
+            body: msg.Body.Data(f.body),
+            length: f.size,
+            handler: "files",
+            file: f.path,
+        )
     fd := fs.fd_open(f.path, 0) else err
         return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)
     # Ranges (RFC 9110 14), only when If-Range (if any) still holds.
