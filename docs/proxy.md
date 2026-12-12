@@ -269,7 +269,8 @@ whole, and `h2c://` and `grpc://` backends get the body whole.
 ## The reply passed back
 
 The backend's status and headers, without the hop-by-hop ones, then the
-`header_down` edits. A reply up to 64 KiB is read whole; a longer one, or one
+`header_down` edits. `Server` and `Date` are always Allium's own; the
+backend's are not passed on, so a client never gets two. A reply up to 64 KiB is read whole; a longer one, or one
 of unknown length, is streamed to the client as it arrives (chunked over
 HTTP/1.1). A streamed reply can still be gzipped (see
 [serving.md](serving.md#compression)).
