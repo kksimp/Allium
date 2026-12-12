@@ -191,7 +191,7 @@ pub fn acme_loop(
                     late.push(l)
                 listeners.push(l)
                 indexes.push(idx)
-                for _ in 0..ACCEPTORS
+                for _ in 0..acceptors()
                     g.add(spawn accept_loop(l, idx, sh))
                 if wants_demand(port)
                     g.add(spawn demand_loop(l, idx, c, sh))

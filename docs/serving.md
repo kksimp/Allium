@@ -920,16 +920,23 @@ than `100-continue` gets `417`. A line may end in CRLF or a bare LF.
 ## Concurrency
 
 Every connection is served by a plain AIL task with straight-line code (v1
-spec, section 5.1). Today AIL runs each task on an operating-system thread
-from a pool, so the number of connections served at once, idle keep-alive
-connections included, is bounded by that pool. The AIL runtime change that
-lets tasks wait on the network without holding a thread is
-[kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224); until it lands,
-Allium is not suitable for many concurrent clients, and the benchmark rows
-that need them cannot pass.
+spec, section 5.1). AIL runs tasks on a pool of operating-system threads,
+and a task that waits on the network parks: it gives its thread back until
+the socket is ready
+([kksimp/ail#2224](https://github.com/kksimp/ail/issues/2224)). An idle
+keep-alive connection or a slow client therefore costs a small stack, not a
+thread, and the number of open connections is not bounded by the pool.
+
+On Windows, AIL parks tasks only when the environment sets `AIL_PARK=1`
+([kksimp/ail#2423](https://github.com/kksimp/ail/issues/2423)), and only
+while they wait to read from a socket or to accept a connection; a task
+waiting to write keeps its thread. `allium run` sets `AIL_PARK=1` for itself
+when the variable is not set, so Windows serves like Linux and macOS.
+Setting `AIL_PARK=0` turns parking off on any system, to compare; Allium
+then waits in `accept` with one task per listener on Windows instead of
+four, so that the listeners alone cannot use up the pool.
 
 `workers` in the global block sets the size of that pool: a number from 1
 to 64, or `auto` for every core the machine has (slower efficiency cores
 included). Without it the pool is the cores the process may use (the fast
-ones, on a Mac). A reload applies a new value. While tasks still hold a
-thread when they wait, a larger pool serves more connections at once.
+ones, on a Mac). A reload applies a new value.

@@ -112,6 +112,39 @@ struct Live
 ## handshake (which runs inside `accept`) does not hold up the others.
 ACCEPTORS := 4
 
+## The acceptors per listener here. A task waiting on the network gives
+## its thread back to the pool only where AIL parks tasks on I/O: always on
+## Linux and macOS, and on Windows with `AIL_PARK=1`, which `allium run`
+## sets (`park_on_windows`). Where tasks don't park, each acceptor keeps one
+## of the pool's 64 threads, so four per listener used them all on a server
+## with a dozen ports; one per listener is left there.
+fn acceptors() int
+    if parks(on_windows(), env.get("AIL_PARK")) then ACCEPTORS else 1
+
+## Whether tasks park on network waits, given the system and `AIL_PARK`
+## (AIL conc.task.12: on Windows only with `AIL_PARK=1`; `AIL_PARK=0` turns
+## parking off everywhere).
+fn parks(windows bool, park str?) bool
+    v := park else return not windows
+    if v == "0" then false else not windows or v == "1"
+
+## Turns task parking on for this process on Windows (AIL conc.task.12,
+## kksimp/ail#2423), unless the environment already sets `AIL_PARK`, so a
+## server's waiting connections don't each hold a thread. AIL reads the
+## variable when a task first runs, so this comes before the first spawn.
+fn park_on_windows()
+    if on_windows() and env.get("AIL_PARK") == none
+        env.set("AIL_PARK", "1")
+
+## A 413 for a body whose declared length is over `max`.
+fn declared_over(f http1.Framing, max int) http1.Bad?
+    n := length_of(f) else return none
+    if n > max then http1.Bad(status: 413, message: "request body over the limit") else none
+
+## Whether this is Windows (`OS` is `Windows_NT` there).
+fn on_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
+
 ## The settings every implemented feature reads. Anything else in a
 ## configuration stops `allium run` with its line, so a setting that is
 ## parsed but not built yet can never be silently ignored (spec 1,
@@ -375,6 +408,7 @@ BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "h3", "unix"]
 
 ## Loads `path` and serves it until stopped. Returns the exit code.
 pub fn run(path str) int
+    park_on_windows()
     c := config.load(path) else err
         io.eprint("{err}")
         return 1
@@ -387,6 +421,9 @@ pub fn run(path str) int
     gp := geo_problem(c)
     if gp != ""
         io.eprint(gp)
+        return 1
+    if rp := reuse_port_problem(c, on_windows())
+        io.eprint(rp)
         return 1
     provided := first_provided(c.global)
     full := merged(c, provided)
@@ -424,7 +461,13 @@ fn geo_problem(c config.Config) str
         return "{st.at.file}:{st.at.line}:{st.at.col}: {err}"
     ""
 
-## The `bind` address, or every IPv4 address.
+## `reuse_port on` where the system has no `SO_REUSEPORT` (Windows).
+fn reuse_port_problem(c config.Config, windows bool) str?
+    st := c.setting("reuse_port") else return none
+    if not windows or not st.on("bool", false)
+        return none
+    "{st.at.file}:{st.at.line}:{st.at.col}: reuse_port: Windows has no SO_REUSEPORT, so only one process can listen on a port; remove the line"
+
 ## The options every port opens with (std.net.103): `backlog` and
 ## `reuse_port`.
 fn listen_opts(c config.Config) net.ListenOptions
@@ -435,6 +478,7 @@ fn listen_opts(c config.Config) net.ListenOptions
         o.reuse_port = r.on("bool", false)
     o
 
+## The `bind` address, or every IPv4 address.
 fn bind_host(c config.Config) str
     b := c.setting("bind") else return "0.0.0.0"
     b.text("host", "0.0.0.0")
@@ -571,7 +615,7 @@ fn serve(
     signals := os.signals(["INT", "TERM", "HUP"])
     g := TaskGroup()
     for s in streams
-        for _ in 0..ACCEPTORS
+        for _ in 0..acceptors()
             g.add(spawn stream_accept_loop(s, sh))
     for u in udps
         g.add(spawn udp_loop(u, sh))
@@ -590,7 +634,7 @@ fn serve(
     for f in logs.files
         g.add(spawn writer(f))
     for o in opened
-        for _ in 0..ACCEPTORS
+        for _ in 0..acceptors()
             g.add(spawn accept_loop(o.l, o.index, sh))
         if wants_demand(plan.ports[o.index])
             g.add(spawn demand_loop(o.l, o.index, c, sh))
@@ -807,7 +851,12 @@ fn limits_of(c config.Config, sh Shared)
     sh.max_per_ip.store(if m := c.setting("max_connections") then m.int("per_ip", 0) else 0)
     keep := if h := c.setting("history") then h.int("int", HISTORY) else HISTORY
     sh.keep.store(if keep < 1 then 1 else keep)
-    task.set_threads(workers_of(c, sh.threads0))
+    # Only a change touches the pool: `task.set_threads` makes its count the
+    # pool's hard cap, so calling it on every reload capped a pool that had
+    # grown past its start size for blocked tasks (it wedged on Windows).
+    want := if c.setting("workers") != none then workers_of(c, sh.threads0) else sh.threads0
+    if want != task.threads()
+        task.set_threads(want)
 
 ## The task pool size `workers` asks for: a number, every core (`auto`),
 ## or `fallback` without the setting.
@@ -1171,6 +1220,13 @@ fn h1_rounds(
         t := target_of(ctx, req)
         if h.framing != http1.Framing.NoBody
             if h.expect_continue
+                # A body declared over the limit gets its 413 instead of a
+                # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
+                # client is still sending, and Windows resets the
+                # connection, losing the 413, when it closes with data unread.
+                if over := declared_over(h.framing, max_body(t, live))
+                    refuse(conn, over, sh, live, peer, index)
+                    break
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
             if streams_requests(t, live)
@@ -1550,6 +1606,21 @@ fn h2_pump(s http2.Stream, src msg.Source, skip bool) int
         sent += piece.len()
     done(true)
     sent
+
+@test fn parking_by_system()
+    assert(parks(false, none))
+    assert(not parks(true, none))
+    assert(parks(true, "1"))
+    assert(not parks(true, "0"))
+    assert(not parks(false, "0"))
+    assert(parks(false, "1"))
+
+@test fn refuses_reuse_port_on_windows()
+    c := config.parse("global\n    reuse_port on\n", "a.conf") else err
+        unreachable("{err}")
+    assert(reuse_port_problem(c, false) == none)
+    got := reuse_port_problem(c, true) else ""
+    assert(got.starts_with("a.conf:2:5: reuse_port: Windows has no SO_REUSEPORT"))
 
 @test fn workers_setting()
     four := config.parse("global\n    workers 4\n\n:80\n    respond 200\n", "t.conf") else err

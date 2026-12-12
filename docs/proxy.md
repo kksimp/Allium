@@ -195,7 +195,8 @@ or `proxy -> unix:/run/app.sock`. Allium speaks HTTP/1.1 over it, sends
 checks its health over the socket too. FastCGI, SCGI and uwsgi servers and
 TCP stream backends may be Unix sockets the same way. For HTTP/2 (gRPC)
 over a socket, as nginx's `grpc_pass` takes it, write
-`grpc://unix:/run/app.sock` or `h2c://unix:/run/app.sock`.
+`grpc://unix:/run/app.sock` or `h2c://unix:/run/app.sock`. On Windows the
+path starts with a drive instead: `unix:C:/allium/app.sock`.
 
 A backend may be reached over TLS: `https://` speaks HTTP/1.1 and
 `grpcs://` speaks HTTP/2 (gRPC) after agreeing on it by ALPN. The

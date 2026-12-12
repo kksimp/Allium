@@ -176,7 +176,7 @@ fn disk_purge(cache Cache, key str, prefix bool) int
     n
 
 @test fn survives_a_restart()
-    dir := "{env.get("TMPDIR") else "/tmp"}/allium-disk-{proc.pid()}"
+    dir := "{fs.temp_dir()}/allium-disk-{proc.pid()}"
     c := cache_rule("cache\n        ttl 1m\n        disk {dir} max 1mb")
     req := get_req("/d")
     first := new_cache()
