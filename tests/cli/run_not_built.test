@@ -2,6 +2,6 @@
 args: run tests/cli/data/unbuilt.conf
 exit: 1
 ---
-tests/cli/data/unbuilt.conf:4:9: "wss" backends are not built yet; use http, https, h2c, grpc, grpcs or unix
+tests/cli/data/unbuilt.conf:4:9: "wss" backends are not built yet; use http, https, h2c, grpc, grpcs, h3 or unix
 tests/cli/data/unbuilt.conf:7:1: a stream's TLS needs certificate files (`tls CERT KEY`); automatic certificates for streams are not built yet
 allium: tests/cli/data/unbuilt.conf uses settings this build of Allium can't serve yet

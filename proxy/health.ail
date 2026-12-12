@@ -118,6 +118,8 @@ struct Probe
 ## One request to the backend's health path.
 fn probe(c Check) Probe
     t := c.target
+    if h3_scheme(t)
+        return Probe(ok: probe_h3(c))
     conn := dial_target(t, c.opts, c.timeout_ms) else return Probe(ok: false)
     defer conn.close()
     # An extension's protocol is not HTTP: a connection that opens is enough.

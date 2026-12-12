@@ -22,6 +22,12 @@
 ## (retry.ail), so the server loop can tell a client whose connection it
 ## no longer has.
 ##
+## The same connection runs as a client (`connect`) for HTTP/3 to
+## backends (proxy/h3up.ail): it opens with a ClientHello in an Initial
+## padded to 1200 bytes, follows a Retry once, checks the ids the server's
+## transport parameters name (RFC 9000 7.3), opens request streams, and
+## drops its Handshake keys when HANDSHAKE_DONE arrives (RFC 9001 4.9.2).
+##
 ## Not built yet: 0-RTT, and a server preferred address.
 use std.crypto
 
@@ -217,6 +223,23 @@ pub struct Conn
     ## The pacer's budget in bytes and when it was last topped up.
     pace_tokens int = 0
     pace_at int = 0
+    ## Client side (`connect`): the token of a Retry, sent in every Initial;
+    ## whether a Retry was followed and the server's first packet seen; the
+    ## ClientHello, sent again after a Retry; the next request stream id and
+    ## how many the server allows (MAX_STREAMS); whether HANDSHAKE_DONE
+    ## arrived; and when an ack-eliciting packet last went out, for the
+    ## probe that keeps a handshake from stalling (RFC 9002 6.2.2.1).
+    pub client bool = false
+    token bytes = b""
+    retried bool = false
+    retry_scid bytes = b""
+    heard bool = false
+    hello bytes = b""
+    next_bidi int = 0
+    peer_max_bidi int = 0
+    pub confirmed bool = false
+    hs_probe_at int = -1
+    packets_in int = 0
 
 ## A connection for the client whose first Initial is `h`, from `peer`,
 ## answered with the certificates of TLS listener `l` and offering the
@@ -270,6 +293,61 @@ pub fn accept(
         tokens: tokens,
     )
 
+## A client connection to server `host` at address `peer` (`ip:port`),
+## with the TLS options `opts` (their `alpn` names the protocol, `["h3"]`).
+## The ClientHello is queued; `poll` sends it.
+pub fn connect(host str, opts net.TlsOptions, peer str, now int) Conn ! QuicError
+    scid := crypto.random_bytes(CID_LEN)
+    # The first destination id is random and at least 8 bytes (RFC 9000 7.2).
+    odcid := crypto.random_bytes(CID_LEN)
+    p := Params(
+        initial_scid: scid,
+        max_idle_timeout_ms: IDLE_MS,
+        max_udp_payload: 1500,
+        initial_max_data: CONN_WINDOW,
+        stream_data_bidi_local: STREAM_WINDOW,
+        stream_data_bidi_remote: STREAM_WINDOW,
+        stream_data_uni: STREAM_WINDOW,
+        max_streams_bidi: 0,
+        max_streams_uni: 16,
+        active_cid_limit: CID_LIMIT,
+    )
+    tls := net.quic_tls_client(host, opts, params_bytes(p)) else err
+        return qerr(INTERNAL_ERROR, "{err}")
+    mut spaces := [space(), space(), space()]
+    client, server := initial_keys(odcid)
+    spaces[INITIAL].tx = client
+    spaces[INITIAL].rx = server
+    hello := tls.take(0)
+    spaces[INITIAL].queue.push(Frame.Crypto(offset: 0, data: hello))
+    spaces[INITIAL].crypto_off = hello.len()
+    Conn(
+        scid: scid,
+        dcid: odcid,
+        odcid: odcid,
+        peer: peer,
+        tls: tls,
+        spaces: spaces,
+        peer_params: Params(),
+        last_active: now,
+        validated: true,
+        our_cids: [(0, scid)],
+        tokens: token_key(),
+        client: true,
+        hello: hello,
+        next_uni: 2,
+        max_bidi: 0,
+    )
+
+## Handles a datagram that waited unread (a pooled client connection's,
+## from while it was idle): as `on_datagram`, with no RTT samples.
+pub fn Conn.on_late_datagram(mut self, d bytes, now int)
+    for sp in 0..3
+        self.spaces[sp].rec.set_stale(true)
+    self.on_datagram(d, now)
+    for sp in 0..3
+        self.spaces[sp].rec.set_stale(false)
+
 ## Handles one datagram from the client at `now` (microseconds).
 pub fn Conn.on_datagram(mut self, d bytes, now int)
     self.on_datagram_from(d, self.peer, now)
@@ -281,6 +359,9 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
     self.bytes_in += d.len()
     hs := split_datagram(d, CID_LEN) else return
     for h in hs
+        if h.kind == Kind.Retry and self.client
+            self.on_retry(d, h)
+            return
         sp := space_of(h.kind)
         if sp < 0 or h.version != VERSION_1
             continue
@@ -295,7 +376,17 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
         if not self.spaces[sp].recv.add(o.pn)
             continue
         self.last_active = now
-        if sp == HANDSHAKE and not self.validated
+        self.packets_in += 1
+        if self.client
+            if not self.heard
+                # The server's first packet names the id it chose (RFC 9000
+                # 7.2).
+                self.heard = true
+                self.dcid = h.scid
+            if sp == HANDSHAKE and not self.spaces[INITIAL].discarded
+                # Handshake keys are in use: Initial ends (RFC 9001 4.9.1).
+                self.discard(INITIAL)
+        elif sp == HANDSHAKE and not self.validated
             # A Handshake packet proves the address, and ends Initial
             # (RFC 9000 8.1, RFC 9001 4.9.1).
             self.validated = true
@@ -327,6 +418,29 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
                 return
             if self.closed
                 return
+
+## A Retry from the server (RFC 9000 17.2.5): followed once, before any
+## other packet of the server's, when its integrity tag checks. The
+## ClientHello goes again, to the Retry's id, with its token.
+fn Conn.on_retry(mut self, d bytes, h Header)
+    if self.retried or self.heard or h.end - h.pn_at < 16 or h.scid == self.dcid
+        return
+    body := d[h.start..h.end - 16]
+    if retry_tag(self.odcid, body) != d[h.end - 16..h.end]
+        return
+    self.retried = true
+    self.retry_scid = h.scid
+    self.token = d[h.pn_at..h.end - 16]
+    self.dcid = h.scid
+    client, server := initial_keys(h.scid)
+    pn := self.spaces[INITIAL].next_pn
+    mut s := space()
+    s.next_pn = pn
+    s.tx = client
+    s.rx = server
+    s.queue.push(Frame.Crypto(offset: 0, data: self.hello))
+    s.crypto_off = self.hello.len()
+    self.spaces[INITIAL] = s
 
 ## Opens 1-RTT packet `h` (current receive keys `k`) by its key phase: the
 ## current keys, the keys before the last update for a packet sent before
@@ -649,10 +763,23 @@ pub fn Conn.close(mut self, code int, reason str)
         Frame.NewConnectionId(seq, prior, cid, _) => self.on_new_cid(seq, prior, cid)?
         Frame.RetireConnectionId(seq) => self.on_retire_cid(seq)?
         Frame.ConnectionClose(_, _, _, reason) =>
-            self.error = "the client closed the connection: {reason}"
+            who := if self.client then "server" else "client"
+            self.error = "the {who} closed the connection: {reason}"
             self.closed = true
-        Frame.HandshakeDone => return qerr(PROTOCOL_VIOLATION, "HANDSHAKE_DONE from a client")
-        Frame.NewToken(_) => return qerr(PROTOCOL_VIOLATION, "NEW_TOKEN from a client")
+        Frame.HandshakeDone =>
+            if not self.client
+                return qerr(PROTOCOL_VIOLATION, "HANDSHAKE_DONE from a client")
+            if not self.confirmed
+                # The handshake is confirmed: Handshake keys go (RFC 9001
+                # 4.9.2).
+                self.confirmed = true
+                self.discard(HANDSHAKE)
+        Frame.NewToken(_) =>
+            if not self.client
+                return qerr(PROTOCOL_VIOLATION, "NEW_TOKEN from a client")
+        Frame.MaxStreams(bidi, n) =>
+            if bidi and self.client and n > self.peer_max_bidi
+                self.peer_max_bidi = n
         _ => return true
     true
 
@@ -687,7 +814,12 @@ fn Conn.feed(mut self, sp int, data bytes) ! QuicError
                 if s == APP
                     self.rx_secret = r
                     self.next_rx = updated_keys(k, next_secret(suite, r))
-    if q.done() and not self.done
+    if q.done() and not self.done and self.client
+        self.done = true
+        self.peer_params = self.server_params(q.peer_params())?
+        self.max_data_peer = self.peer_params.initial_max_data
+        self.peer_max_bidi = self.peer_params.max_streams_bidi
+    elif q.done() and not self.done
         self.done = true
         self.peer_params = parse_client_params(q.peer_params())?
         self.max_data_peer = self.peer_params.initial_max_data
@@ -701,12 +833,32 @@ fn Conn.feed(mut self, sp int, data bytes) ! QuicError
         # The handshake is confirmed: Handshake keys go (RFC 9001 4.9.2).
         self.discard(HANDSHAKE)
 
-## Stream data from the client.
+## The server's transport parameters, checked against the ids this
+## connection used (RFC 9000 7.3).
+fn Conn.server_params(self, b bytes) Params ! QuicError
+    p := parse_server_params(b)?
+    if (p.original_dcid else b"") != self.odcid
+        return qerr(TRANSPORT_PARAMETER_ERROR, "original_destination_connection_id does not match")
+    if (p.initial_scid else b"") != self.dcid
+        return qerr(TRANSPORT_PARAMETER_ERROR, "initial_source_connection_id does not match")
+    if self.retried and (p.retry_scid else b"") != self.retry_scid
+        return qerr(TRANSPORT_PARAMETER_ERROR, "retry_source_connection_id does not match")
+    if not self.retried and p.retry_scid != none
+        return qerr(TRANSPORT_PARAMETER_ERROR, "retry_source_connection_id with no Retry")
+    p
+
+## Stream data from the peer.
 fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! QuicError
     if sp != APP
         return qerr(PROTOCOL_VIOLATION, "stream data before 1-RTT")
-    if (id & 1) == 1 and (id & 2) == 2
+    ours := if self.client then 0 else 1
+    if (id & 2) == 2 and (id & 1) == ours
         return qerr(STREAM_STATE_ERROR, "data on a stream only Allium sends on")
+    if self.client and (id & 2) == 0 and not self.streams.contains(id)
+        if (id & 1) == 1
+            return qerr(STREAM_STATE_ERROR, "a request stream opened by the server")
+        # A request stream Allium is done with.
+        return
     mut st := self.streams.get(id) else self.open_peer(id)?
     if st.closed
         return
@@ -745,8 +897,38 @@ fn Conn.open_peer(mut self, id int) Stream ! QuicError
         max_send: if bidi then self.peer_params.stream_data_bidi_local else 0,
     )
 
-## Opens a stream from Allium to the client (unidirectional), for the
-## HTTP/3 control stream.
+## Whether the server's stream limit lets the client open another
+## request stream.
+pub fn Conn.can_open_bidi(self) bool
+    self.next_bidi / 4 < self.peer_max_bidi
+
+## The smoothed round-trip time in microseconds (the initial estimate
+## before any sample).
+pub fn Conn.rtt_us(self) int
+    r := self.spaces[APP].rec.rtt.smoothed
+    if r > 0 then r else INITIAL_RTT_US
+
+## Packets received and opened so far (a datagram that no keys of the
+## connection open, such as a stateless reset, doesn't count).
+pub fn Conn.packets_received(self) int
+    self.packets_in
+
+## Opens a request stream (client side); -1 while the server's stream
+## limit (MAX_STREAMS) allows no more.
+pub fn Conn.open_bidi(mut self) int
+    if self.next_bidi / 4 >= self.peer_max_bidi
+        return -1
+    id := self.next_bidi
+    self.next_bidi += 4
+    self.streams[id] = Stream(
+        id: id,
+        recv: reassembly(STREAM_WINDOW),
+        max_send: self.peer_params.stream_data_bidi_remote,
+    )
+    id
+
+## Opens a unidirectional stream from Allium, for the HTTP/3 control
+## stream.
 pub fn Conn.open_uni(mut self) int
     id := self.next_uni
     self.next_uni += 4
@@ -779,6 +961,24 @@ pub fn Conn.writable(self, id int) bool
 ## of the connection.
 pub fn Conn.use_bbr(mut self)
     self.spaces[APP].rec.bbr = true
+
+## Whether anything waits to be sent: stream data or an end, or a queued
+## frame. A client that holds data paced out polls again soon.
+pub fn Conn.pending(self) bool
+    for sp in 0..3
+        if self.spaces[sp].queue.len() > 0 or self.spaces[sp].ack_due
+            return true
+    for id in self.streams.keys()
+        st := self.streams.get(id) else continue
+        if st.out_len > 0 or (st.fin and not st.fin_sent)
+            return true
+    false
+
+## Whether the connection is open and will stay so for `margin_us` more
+## with nothing received: it has not failed, closed or neared its idle
+## timeout.
+pub fn Conn.fresh(self, now int, margin_us int) bool
+    not self.closed and self.closing == none and now + margin_us < self.last_active + self.idle_us()
 
 ## Bytes queued and not yet sent on stream `id`.
 pub fn Conn.unsent(self, id int) int
@@ -844,7 +1044,25 @@ pub fn Conn.timeout(self) int
         pt := s.rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
         if pt >= 0 and pt < t
             t = pt
+    hp := self.handshake_probe_time()
+    if hp >= 0 and hp < t
+        t = hp
     t
+
+## A client whose handshake is not confirmed keeps a probe timer even with
+## nothing in flight, since the server may be waiting for bytes before it
+## can send more (RFC 9002 6.2.2.1); -1 when not needed.
+fn Conn.handshake_probe_time(self) int
+    if not self.client or self.confirmed or self.closed
+        return -1
+    for sp in 0..3
+        s := self.spaces[sp]
+        if not s.discarded and s.tx != none and s.rec.pto_time(0) >= 0
+            return -1
+    if self.hs_probe_at < 0
+        return -1
+    r := self.spaces[INITIAL].rec
+    self.hs_probe_at + r.rtt.pto(0) * (1 << r.pto_count)
 
 ## Runs the timers that are due at `now`.
 pub fn Conn.on_timer(mut self, now int)
@@ -852,6 +1070,13 @@ pub fn Conn.on_timer(mut self, now int)
         self.error = "idle"
         self.closed = true
         return
+    hp := self.handshake_probe_time()
+    if hp >= 0 and hp <= now
+        sp := if self.spaces[HANDSHAKE].tx != none
+            and not self.spaces[HANDSHAKE].discarded then HANDSHAKE else INITIAL
+        self.spaces[INITIAL].rec.pto_count += 1
+        self.spaces[sp].queue.push(Frame.Ping)
+        self.spaces[sp].probes_due = 1
     for sp in 0..3
         if self.spaces[sp].discarded or self.spaces[sp].tx == none
             continue
@@ -960,6 +1185,7 @@ fn Conn.datagram(mut self, now int) bytes
     mut parts := List[(int, List[Frame])]()
     mut used := 0
     mut initial_eliciting := false
+    mut any_eliciting := false
     for sp in 0..3
         s := self.spaces[sp]
         if s.discarded or s.tx == none
@@ -971,8 +1197,11 @@ fn Conn.datagram(mut self, now int) bytes
         frames := self.collect(sp, left)
         if frames.len() == 0
             continue
-        if sp == INITIAL and frames.any(|f| eliciting(f))
+        if sp == INITIAL and (self.client or frames.any(|f| eliciting(f)))
+            # A client pads every datagram with an Initial (RFC 9000 14.1).
             initial_eliciting = true
+        if frames.any(|f| eliciting(f))
+            any_eliciting = true
         used += overhead + frames_bytes(frames).len()
         parts.push((sp, frames))
     if parts.len() == 0
@@ -984,6 +1213,8 @@ fn Conn.datagram(mut self, now int) bytes
         mut fs := parts[last].1
         fs.push(Frame.Padding(MAX_DATAGRAM - used))
         parts[last] = (parts[last].0, fs)
+    if any_eliciting
+        self.hs_probe_at = now
     mut d := List[u8]()
     for p in parts
         d.push_bytes(self.packet(p.0, p.1, 0, now))
@@ -994,7 +1225,7 @@ fn Conn.datagram(mut self, now int) bytes
 fn Conn.overhead(self, sp int) int
     if sp == APP
         return 1 + self.dcid.len() + 4 + 16
-    tok := if sp == INITIAL then 1 else 0
+    tok := if sp == INITIAL then varint_bytes(self.token.len()).len() + self.token.len() else 0
     1 + 4 + 1 + self.dcid.len() + 1 + self.scid.len() + tok + 2 + 4 + 16
 
 @allow("expr.match.3") fn is_app_close(f Frame) bool
@@ -1143,7 +1374,8 @@ fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
         head.push(self.scid.len().to_u8())
         head.push_bytes(self.scid)
         if sp == INITIAL
-            head.push(0.to_u8())
+            put_varint(mut head, self.token.len())
+            head.push_bytes(self.token)
         n := 4 + payload.len() + 16
         head.push((64 | (n >> 8)).to_u8())
         head.push((n & 255).to_u8())

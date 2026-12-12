@@ -181,6 +181,7 @@ fn scrape(conn net.Conn, sh Shared)
     pool := proxy.Pool(
         idle: proxy.new_idle(),
         h2idle: proxy.new_h2idle(),
+        h3idle: proxy.new_h3idle(),
         stats: Mutex(Map[str, proxy.Stat]()),
         stop: Atomic(false),
         mirror: proxy.new_mirror(),

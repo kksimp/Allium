@@ -96,7 +96,7 @@ fn scheme_problem(all List[ext.Extension], t config.Target, name str, stream boo
         if name != "proxy"
             return "{t.scheme}:// is an extension's protocol, which only `proxy` can use"
         return none
-    "\"{t.scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss, or a protocol of an extension built in with `allium build --with DIR`"
+    "\"{t.scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, h3, ws or wss, or a protocol of an extension built in with `allium build --with DIR`"
 
 ## Every `plugin` line of `c`: in sites, their routes, and chains.
 fn plugin_lines(c config.Config) List[config.Setting]

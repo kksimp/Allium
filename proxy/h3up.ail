@@ -1,0 +1,497 @@
+## HTTP/3 to backends (spec 3.3): `h3://` targets get the request over
+## QUIC (RFC 9000) and HTTP/3 (RFC 9114), with Allium's own QUIC
+## connection in client mode (quic/conn.ail) and AIL's QUIC TLS client
+## (`net.quic_tls_client`, std.net.122-124). The TLS settings of the proxy
+## or upstream block apply as for `https://` (backendtls.ail), with ALPN
+## `h3`.
+##
+## Like the HTTP/2 client (h2up.ail), a connection carries one request at
+## a time: the request goes on a new request stream, the reply comes back
+## as it arrives, with its trailers, and a connection whose stream ended
+## cleanly goes back to the pool (up to `keepalive` per backend) for the
+## next request. The client announces no QPACK dynamic table, so the
+## backend's field sections use only the static table and literals
+## (RFC 9204 3.2.3), and it accepts no server push.
+use config
+use h3
+use msg
+use quic
+use route
+use std.net.http2
+
+## An idle connection is reused only while it has this long left before
+## its idle timeout (microseconds).
+H3_IDLE_MARGIN_US := 5000000
+
+## A pooled connection whose backend says nothing at all within this
+## long (or four round trips, if longer) after a request is taken as gone,
+## a restarted backend that no longer knows it, and the request goes on a
+## new connection (milliseconds).
+H3_POOLED_ACK_MS := 1000
+
+## How long a datagram wait lasts at most while paced data waits to go
+## out (milliseconds).
+H3_PACE_MS := 2
+
+## One backend connection and its current request stream.
+pub struct H3Up
+    udp net.Udp
+    q quic.Conn
+    ## The current request stream, -1 before the first.
+    sid int = -1
+    ## The control stream (Allium's), and the backend's once it is known.
+    ctrl int = -1
+    peer_ctrl int = -1
+    ctrl_buf bytes = b""
+    settings bool = false
+    ## The types of the backend's unidirectional streams, by id.
+    uni Map[int, int] = {}
+    ## The backend sent GOAWAY, so no new request may start.
+    gone bool = false
+    ## The connection came from the pool.
+    pooled bool = false
+    ## What the request stream brought: unparsed bytes, the DATA payload
+    ## bytes still to come in the current frame, the reply head, the
+    ## trailers, body pieces not yet taken, and whether it ended or was
+    ## reset.
+    buf bytes = b""
+    data_left int = 0
+    head List[http2.Field] = []
+    trailers List[http2.Field] = []
+    blocks int = 0
+    data List[bytes] = []
+    ended bool = false
+    reset bool = false
+    ## How long a wait for the backend may last (milliseconds).
+    gap_ms int = 60000
+
+fn now_us() int
+    time.mono_ns() / 1000
+
+## Sends what the connection has to send, then waits up to `wait_ms` for
+## one datagram (taking any others already waiting), and runs the timers.
+fn H3Up.step(mut self, wait_ms int) ! Fail
+    mut now := now_us()
+    if self.q.timeout() <= now
+        self.q.on_timer(now)
+    self.flush(now)?
+    if self.q.closed
+        why := if self.q.error == "" then "closed" else self.q.error
+        return Fail(msg: "the QUIC connection ended: {why}")
+    mut wait := wait_ms
+    left := (self.q.timeout() - now + 999) / 1000
+    if left < wait
+        wait = left
+    if self.q.pending() and wait > H3_PACE_MS
+        wait = H3_PACE_MS
+    if wait < 0
+        wait = 0
+    mut got := self.udp.recv(wait) else err
+        return Fail(msg: "{err}")
+    mut n := 0
+    while got != none and n < 64
+        d := got else break
+        self.q.on_datagram(d.data, now_us())
+        n += 1
+        got = self.udp.recv(0) else err
+            return Fail(msg: "{err}")
+    now = now_us()
+    if self.q.timeout() <= now
+        self.q.on_timer(now)
+    self.read_events()?
+    self.flush(now)?
+
+## Reads the datagrams that arrived while the connection was idle in the
+## pool, then runs the timers and sends what is due.
+fn H3Up.catch_up(mut self) ! Fail
+    while true
+        got := self.udp.recv(0) else err
+            return Fail(msg: "{err}")
+        d := got else break
+        self.q.on_late_datagram(d.data, now_us())
+    now := now_us()
+    if self.q.timeout() <= now
+        self.q.on_timer(now)
+    self.read_events()?
+    self.flush(now)?
+
+## Sends the datagrams that are due.
+fn H3Up.flush(mut self, now int) ! Fail
+    for dg in self.q.poll(now)
+        self.udp.send_to(self.q.peer, dg) else err
+            return Fail(msg: "{err}")
+
+## Waits on the connection until `ready` holds, for at most `gap_ms`
+## with nothing arriving.
+fn H3Up.wait_for(mut self, what str, ready fn(H3Up) bool) ! Fail
+    mut quiet_since := time.mono_ns()
+    mut seen := self.q.packets_received()
+    while not ready(self)
+        waited := (time.mono_ns() - quiet_since) / 1000000
+        self.step((self.gap_ms - waited).max(0))?
+        if self.q.packets_received() != seen
+            seen = self.q.packets_received()
+            quiet_since = time.mono_ns()
+        elif (time.mono_ns() - quiet_since) / 1000000 >= self.gap_ms
+            return Fail(msg: "no answer from the backend for {self.gap_ms} ms ({what})")
+
+## Takes the stream data that arrived.
+fn H3Up.read_events(mut self) ! Fail
+    for ev in self.q.take_events()
+        if ev.id == self.sid
+            self.on_request_data(ev)?
+        elif (ev.id & 3) == 3
+            self.on_uni(ev)?
+        if ev.fin and ev.id != self.sid
+            self.q.forget(ev.id)
+
+## Data on the current request stream: the reply's HEADERS, DATA as it
+## comes, and trailing HEADERS.
+fn H3Up.on_request_data(mut self, ev quic.Event) ! Fail
+    if ev.reset
+        self.reset = true
+        self.ended = true
+        return
+    self.buf = self.buf.concat(ev.data)
+    while self.buf.len() > 0
+        if self.data_left > 0
+            n := self.data_left.min(self.buf.len())
+            self.data.push(self.buf[0..n])
+            self.buf = self.buf[n..self.buf.len()]
+            self.data_left -= n
+            continue
+        if start := h3.data_start(self.buf)
+            self.buf = self.buf[start.0..self.buf.len()]
+            self.data_left = start.1
+            if self.blocks == 0
+                return Fail(msg: "DATA before the reply head")
+            continue
+        got := h3.next_frame(self.buf) else err
+            return Fail(msg: "{err}")
+        pair := got else break
+        self.buf = self.buf[pair.1..self.buf.len()]
+        match pair.0
+            h3.H3Frame.Headers(section) =>
+                fields := h3.decode(section) else err
+                    return Fail(msg: "a bad field section: {err}")
+                self.on_block(fields)
+            h3.H3Frame.PushPromise(_, _) => return Fail(msg: "a server push it was not allowed")
+            h3.H3Frame.Data(_) | h3.H3Frame.CancelPush(_) | h3.H3Frame.Settings(_) | h3.H3Frame.Goaway(_) | h3.H3Frame.MaxPushId(_) | h3.H3Frame.Unknown(_) => continue
+    if ev.fin
+        if self.buf.len() > 0 or self.data_left > 0
+            return Fail(msg: "the reply stream ended inside a frame")
+        self.ended = true
+
+## A field section of the reply: an informational head is passed over, the
+## first other one is the head, and one after it the trailers.
+fn H3Up.on_block(mut self, fields List[http2.Field])
+    if self.blocks == 0
+        if fields.any(|f| f.name == ":status" and f.value.starts_with("1"))
+            return
+        self.head = fields
+    else
+        self.trailers.extend(fields)
+    self.blocks += 1
+
+## Data on one of the backend's unidirectional streams: its control
+## stream's SETTINGS and GOAWAY are read; QPACK streams carry nothing this
+## client uses, and other types are ignored (RFC 9114 6.2).
+fn H3Up.on_uni(mut self, ev quic.Event) ! Fail
+    mut data := ev.data
+    if not self.uni.contains(ev.id)
+        if data.len() == 0
+            return
+        mut c := quic.cursor(data)
+        kind := c.varint() else return Fail(msg: "a stream type split across packets")
+        self.uni[ev.id] = kind
+        data = data[c.at..data.len()]
+        if kind == h3.STREAM_CONTROL
+            if self.peer_ctrl >= 0
+                return Fail(msg: "a second control stream")
+            self.peer_ctrl = ev.id
+        if kind == h3.STREAM_PUSH
+            return Fail(msg: "a push stream it was not allowed")
+    if ev.id != self.peer_ctrl
+        return
+    if ev.fin
+        return Fail(msg: "the backend closed its control stream")
+    self.ctrl_buf = self.ctrl_buf.concat(data)
+    while true
+        got := h3.next_frame(self.ctrl_buf) else err
+            return Fail(msg: "{err}")
+        pair := got else break
+        self.ctrl_buf = self.ctrl_buf[pair.1..self.ctrl_buf.len()]
+        match pair.0
+            h3.H3Frame.Settings(_) => self.settings = true
+            h3.H3Frame.Goaway(_) => self.gone = true
+            h3.H3Frame.Data(_) => return Fail(msg: "DATA on the control stream")
+            h3.H3Frame.Headers(_) => return Fail(msg: "HEADERS on the control stream")
+            h3.H3Frame.CancelPush(_) | h3.H3Frame.PushPromise(
+                _,
+                _,
+            ) | h3.H3Frame.MaxPushId(_) | h3.H3Frame.Unknown(_) => continue
+
+## Connects to backend `b` at `addr` (`ip:port`): the QUIC handshake, then
+## Allium's control stream with its SETTINGS.
+fn h3_open(b Backend, addr str, opts List[config.Setting], connect_ms int, gap_ms int) H3Up ! str
+    o := tls_options(opts, ["h3"])?
+    host := b.target.host
+    udp := net.udp("0.0.0.0:0") else err
+        return "{err}"
+    q := quic.connect(host, o, addr, now_us()) else err
+        udp.close()
+        return "{err}"
+    mut up := H3Up(udp: udp, q: q, gap_ms: connect_ms)
+    up.wait_for("the handshake", |u| u.q.done) else err
+        up.udp.close()
+        return err.msg
+    up.gap_ms = gap_ms
+    up.ctrl = up.q.open_uni()
+    mut c := List[u8]()
+    quic.put_varint(mut c, h3.STREAM_CONTROL)
+    # No dynamic table (QPACK_MAX_TABLE_CAPACITY 0, the default), and the
+    # largest field section Allium reads.
+    c.push_bytes(h3.frame_bytes(h3.H3Frame.Settings([(h3.SETTINGS_MAX_FIELD_SECTION_SIZE, h3.FIELDS_MAX)])))
+    up.q.send(up.ctrl, bytes.from_list(c), false)
+    up
+
+## Whether the connection can carry another request: the last one ended
+## cleanly with its whole reply read, the backend has not said GOAWAY,
+## and the connection is well within its idle timeout.
+fn H3Up.reusable(self) bool
+    self.ended and not self.reset and self.data.len() == 0 and not self.gone and self.q.fresh(
+        now_us(),
+        H3_IDLE_MARGIN_US,
+    )
+
+## Starts the next request: a new request stream with the header section
+## and the body, and its end.
+fn H3Up.send(mut self, fields List[http2.Field], body bytes) ! Fail
+    mut id := self.q.open_bidi()
+    if id < 0
+        self.wait_for("a request stream", |u| u.q.can_open_bidi())?
+        id = self.q.open_bidi()
+    self.sid = id
+    self.buf = b""
+    self.data_left = 0
+    self.head = []
+    self.trailers = []
+    self.blocks = 0
+    self.data = []
+    self.ended = false
+    self.reset = false
+    mut out := h3.frame_bytes(h3.H3Frame.Headers(h3.encode(fields)))
+    if body.len() > 0
+        out = out.concat(h3.frame_bytes(h3.H3Frame.Data(body)))
+    self.q.send(id, out, true)
+    self.flush(now_us())?
+
+## Waits for the reply head; its status.
+fn H3Up.read_head(mut self) int ! str
+    self.wait_for("the reply head", |u| u.blocks > 0 or u.ended) else err
+        return err.msg
+    if self.blocks == 0
+        if self.reset
+            return "the backend reset the request stream"
+        return "the backend ended the stream with no reply"
+    for f in self.head
+        if f.name == ":status"
+            return f.value.to_int() else return "a bad :status"
+    return "the reply has no :status"
+
+## The next piece of the body; empty at its end.
+fn H3Up.next_data(mut self) bytes ! str
+    if self.data.len() == 0 and not self.ended
+        self.wait_for("the reply body", |u| u.data.len() > 0 or u.ended) else err
+            return err.msg
+    if self.data.len() == 0
+        if self.reset
+            return "the backend reset the request stream"
+        return b""
+    self.data.remove_at(0)
+
+## Closes the connection, telling the backend (H3_NO_ERROR).
+fn H3Up.shut(mut self)
+    self.q.close(h3.H3_NO_ERROR, "")
+    self.flush(now_us()) else
+        self.udp.close()
+        return
+    self.udp.close()
+
+## The backend state a body source reads from.
+struct H3Body
+    up H3Up
+    trailers Mutex[List[msg.Header]]
+
+## One attempt against an HTTP/3 backend.
+fn h3_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.Reply ! Failed
+    if req.wants_websocket()
+        return failed(502, "{b.key}: WebSocket over an HTTP/3 backend is not supported", false)
+    sent := whole_body(req)?
+    fields := h2_fields(sent, g, b, v)
+    gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
+    begin(pool, b)
+    mut up := h3_connect(pool, b, g.opts, gap_ms) else err
+        end(pool, b)
+        return err
+    mut status := h3_exchange(mut up, fields, sent.body) else err
+        up.shut()
+        # A pooled connection the backend dropped before it answered is
+        # replaced once.
+        if not up.pooled or up.blocks > 0 or up.data.len() > 0
+            end(pool, b)
+            return failed(502, "{b.key}: {err}", false)
+        up = h3_fresh(b, g.opts, gap_ms) else err2
+            end(pool, b)
+            return err2
+        h3_exchange(mut up, fields, sent.body) else err3
+            up.shut()
+            end(pool, b)
+            return failed(502, "{b.key}: {err3}", false)
+    mut r := msg.Reply(status: status, handler: "proxy", upstream: b.target.text(), length: -1)
+    for f in up.head
+        if f.name.starts_with(":") or f.name == "content-length" or HOP.contains(f.name)
+            continue
+        r.headers.push(msg.Header(name: f.name, value: f.value))
+    r.upstream_headers = r.headers
+    edit_headers(mut r.headers, g.opts, "header_down", v)
+    note_load(pool, g, b, r.headers)
+    cell := Mutex(List[msg.Header]())
+    st := ref H3Body(up: up, trailers: cell)
+    r.trailers = msg.Trailers(cell: cell)
+    r.body = msg.Body.Stream(msg.Source(next: || h3_piece(st), done: |ok| h3_done(pool, b, st, ok)))
+    if req.method == "HEAD" or status == 204 or status == 304
+        r.length = 0
+    r
+
+fn h3_exchange(mut up H3Up, fields List[http2.Field], body bytes) int ! str
+    seen := up.q.packets_received()
+    up.send(fields, body) else err
+        return err.msg
+    if up.pooled
+        # A connection from the pool hears back within a few round trips,
+        # if the backend still has it: at least an acknowledgement.
+        gap := up.gap_ms
+        up.gap_ms = H3_POOLED_ACK_MS.max(4 * up.q.rtt_us() / 1000)
+        up.wait_for("a reused connection", |u| u.q.packets_received() != seen) else err
+            up.gap_ms = gap
+            return err.msg
+        up.gap_ms = gap
+    up.read_head()
+
+## A connection to `b` for the next request: an idle one from the pool,
+## or a new one.
+fn h3_connect(pool Pool, b Backend, opts List[config.Setting], gap_ms int) H3Up ! Failed
+    k := pool_key(b)
+    while true
+        mut got := List[H3Up]()
+        with h3_shard(pool, k) as mut idle
+            if list := idle.get(k)
+                if list.len() > 0
+                    mut l := list
+                    c := l.pop() else unreachable("checked")
+                    idle[k] = l
+                    got.push(c)
+        if got.len() == 0
+            break
+        mut up := got[0]
+        # What arrived while it was idle is read first.
+        up.catch_up() else
+            up.shut()
+            continue
+        if not up.q.fresh(now_us(), H3_IDLE_MARGIN_US) or up.gone
+            up.shut()
+            continue
+        up.pooled = true
+        up.gap_ms = gap_ms
+        return up
+    h3_fresh(b, opts, gap_ms)
+
+## A new connection to `b`.
+fn h3_fresh(b Backend, opts List[config.Setting], gap_ms int) H3Up ! Failed
+    t := b.target
+    addrs := net.lookup(t.host) else err
+        return failed(502, "connect to {b.key}: {err}", true)
+    if addrs.len() == 0
+        return failed(502, "connect to {b.key}: {t.host} has no IPv4 address", true)
+    ms := dur_opt(opts, "connect_timeout", CONNECT_MS)
+    up := h3_open(b, "{addrs[0]}:{port_of(t)}", opts, ms, gap_ms) else err
+        return failed(502, "connect to {b.key}: {err}", true)
+    up
+
+## The shard that holds the idle HTTP/3 connections of backend `key`.
+fn h3_shard(pool Pool, key str) Mutex[Map[str, List[H3Up]]]
+    pool.h3idle[hash.hash64(key).abs() % pool.h3idle.len()]
+
+## An empty set of idle HTTP/3 connection shards.
+pub fn new_h3idle() List[Mutex[Map[str, List[H3Up]]]]
+    [Mutex(Map[str, List[H3Up]]()) for _ in 0..IDLE_SHARDS]
+
+## Puts a connection whose request has finished back in the pool, or
+## closes it. Acknowledgements due go out first, so the backend isn't
+## left resending the end of the reply.
+fn h3_finish(pool Pool, b Backend, up H3Up, ok bool)
+    mut c := up
+    if c.sid >= 0
+        c.q.forget(c.sid)
+    if not ok or not c.reusable()
+        c.shut()
+        return
+    c.flush(now_us()) else
+        c.shut()
+        return
+    mut kept := false
+    k := pool_key(b)
+    with h3_shard(pool, k) as mut idle
+        mut l := idle.get(k) else List[H3Up]()
+        if l.len() < b.keep
+            c.pooled = false
+            l.push(c)
+            idle[k] = l
+            kept = true
+    if not kept
+        c.shut()
+
+fn h3_piece(st ref H3Body) bytes ! str
+    p := st.up.next_data()?
+    if p.len() == 0
+        mut ts := List[msg.Header]()
+        for f in st.up.trailers
+            if not f.name.starts_with(":")
+                ts.push(msg.Header(name: f.name, value: f.value))
+        st.trailers.set(ts)
+    p
+
+fn h3_done(pool Pool, b Backend, st ref H3Body, ok bool)
+    h3_finish(pool, b, st.up, ok)
+    end(pool, b)
+
+## A health check over HTTP/3: a new connection, `GET path`, and the
+## status the check expects (any 2xx or 3xx by default). With `health
+## tcp` a completed QUIC handshake is enough.
+pub fn probe_h3(c Check) bool
+    b := Backend(target: c.target, key: c.key)
+    addrs := net.lookup(c.target.host) else return false
+    if addrs.len() == 0
+        return false
+    mut up := h3_open(
+        b,
+        "{addrs[0]}:{port_of(c.target)}",
+        c.opts,
+        c.timeout_ms,
+        c.timeout_ms,
+    ) else return false
+    defer up.shut()
+    if c.tcp
+        return true
+    fields := [
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "https"),
+        http2.Field(name: ":authority", value: backend_host(c.target)),
+        http2.Field(name: ":path", value: c.path),
+        http2.Field(name: "user-agent", value: "allium-health"),
+    ]
+    status := h3_exchange(mut up, fields, b"") else return false
+    if c.expect > 0
+        return status == c.expect
+    status >= 200 and status < 400

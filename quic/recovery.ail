@@ -91,6 +91,14 @@ pub struct Recovery
     delivered int = 0
     delivered_at int = 0
     first_at int = 0
+    ## ACKs are being read late, so they give no RTT sample (`set_stale`).
+    stale bool = false
+
+## Leaves RTT out of the ACKs handled while set: they were read late (a
+## pooled connection's datagrams from while it was idle), so the time
+## they took is not the path's.
+pub fn Recovery.set_stale(mut self, stale bool)
+    self.stale = stale
 
 ## A number space's recovery state before anything was sent.
 pub fn recovery() Recovery
@@ -146,7 +154,7 @@ pub fn Recovery.on_ack(
     # something in the ACK elicited it (RFC 9002 5.1).
     mut rtt := -1
     for p in acked
-        if p.pn == largest and acked.any(|x| x.ack_eliciting)
+        if p.pn == largest and acked.any(|x| x.ack_eliciting) and not self.stale
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
             rtt = now - p.at_us
     mut bytes := 0
