@@ -265,7 +265,9 @@ pub struct Exchange
 
 ## The status line and headers for `r`. `chunked` says the body is sent
 ## chunked; otherwise `Content-Length` is `r.length` unless the reply has no
-## body on the wire.
+## body on the wire. `Server` and `Date` are Allium's own: a reply's copies
+## (a backend's, passed on by the proxy) are left out, as on HTTP/2 and
+## HTTP/3, so the client never gets two.
 pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
     mut s := List[u8]()
     s.push_bytes("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\n".to_bytes())
@@ -276,11 +278,16 @@ pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
         # Switching protocols (RFC 9110 15.2.2): the reply's own `upgrade`
         # and `connection` headers, and nothing about a body.
         for h in r.headers
-            s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
+            if h.name != "server" and h.name != "date"
+                s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
         s.push_bytes(b"\r\n")
         return bytes.from_list(s)
     for h in r.headers
-        if h.name == "content-length" or h.name == "transfer-encoding" or h.name == "connection"
+        if h.name == "content-length"
+            or h.name == "transfer-encoding"
+            or h.name == "connection"
+            or h.name == "server"
+            or h.name == "date"
             continue
         s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
     no_body := r.status < 200 or r.status == 204 or r.status == 304
@@ -404,3 +411,23 @@ fn pump(conn net.Conn, src msg.Source, chunked bool) int ! Bad
     if chunked
         wr(conn, b"0\r\n\r\n")?
     sent
+
+## A backend's `server` and `date` don't reach the client beside Allium's.
+@test fn one_server_and_date()
+    mut r := msg.Reply(status: 200, length: 2)
+    r.headers = [
+        msg.Header(name: "server", value: "nginx"),
+        msg.Header(name: "date", value: "Mon, 01 Jan 2024 00:00:00 GMT"),
+        msg.Header(name: "x-app", value: "1"),
+    ]
+    x := Exchange(
+        method: "GET",
+        version: "HTTP/1.1",
+        keep_alive: true,
+        date: "Sat, 12 Dec 2026 00:00:00 GMT",
+    )
+    head := head_bytes(r, x, false).to_str() else unreachable("utf-8")
+    assert_eq(
+        head,
+        "HTTP/1.1 200 OK\r\nserver: allium\r\ndate: Sat, 12 Dec 2026 00:00:00 GMT\r\nx-app: 1\r\ncontent-length: 2\r\n\r\n",
+    )

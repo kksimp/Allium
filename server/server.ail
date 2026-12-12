@@ -1481,6 +1481,8 @@ fn h2_websocket(s http2.Stream, sh Shared, live Live, t Target, req msg.Request,
     hs["server"] = "allium"
     hs["date"] = msg.http_date(time.now_ms())
     for h in reply.headers
+        if h.name == "server" or h.name == "date"
+            continue
         if prior := hs.get(h.name)
             hs[h.name] = "{prior}, {h.value}"
         else
@@ -1526,7 +1528,12 @@ fn h2_send(s http2.Stream, method str, r msg.Reply) int
     hs["server"] = "allium"
     hs["date"] = msg.http_date(time.now_ms())
     for h in r.headers
-        if h.name == "connection" or h.name == "transfer-encoding" or h.name == "keep-alive"
+        # Allium's own `server` and `date` stand; a backend's are left out.
+        if h.name == "connection"
+            or h.name == "transfer-encoding"
+            or h.name == "keep-alive"
+            or h.name == "server"
+            or h.name == "date"
             continue
         if prior := hs.get(h.name)
             sep := if h.name == "set-cookie" then "\n" else ", "
