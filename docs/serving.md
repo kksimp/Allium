@@ -678,7 +678,10 @@ a lot: at 1% loss and a 50 ms round trip it moves about 2.5 Mbit/s. BBR
 sends at that rate and keeps about two bandwidth-delay products in flight,
 so random loss costs it little. Its startup, which doubles the rate each
 round trip, stops once the bandwidth stops growing or a round trip loses
-more than 2% of what it sent. In exchange it can fill a short queue that
+more than 2% of what it sent. Its window also leaves room for
+acknowledgements that arrive in bursts, as they do from a busy or
+delay-acknowledging client, so a short round trip doesn't leave it waiting
+on its own window. In exchange it can fill a short queue that
 NewReno would leave room in. The setting applies to every HTTP/3
 connection on the site's port.
 

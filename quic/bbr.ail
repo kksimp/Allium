@@ -7,6 +7,8 @@
 ## products in flight. Random loss that is not congestion doesn't slow it
 ## down. Startup also ends on a round trip that loses more than 2% of what
 ## it sent, as in BBR version 2 (a receiver or queue that can't keep up).
+## After Startup the window also covers ACKs that arrive in bursts (a slow
+## or delayed receiver), as Linux's BBR does.
 ## Rates are bytes per second, times microseconds, gains thousandths.
 
 ## Startup's gain, 2/ln 2: the rate doubles each round trip.
@@ -18,6 +20,17 @@ BBR_MIN_RTT_US := 10000000
 ## How long ProbeRTT holds the window at `BBR_MIN_PACKETS`.
 BBR_PROBE_RTT_US := 200000
 BBR_MIN_PACKETS := 4
+## Rounds in each half of the ACK burst filter, the longest burst covered
+## (in microseconds of bandwidth, and in bytes), and the bytes after which a
+## burst epoch starts again. Linux caps the burst at 100 ms of bandwidth
+## only; the byte cap keeps the allowance to paths with a short round trip,
+## where a window of two BDPs is a few dozen datagrams and bursty ACKs can
+## starve it. On a long path a larger allowance only queues more at a slow
+## receiver (on a delay emulator, 10% slower at 50 ms and 1% loss).
+BBR_EXTRA_ROUNDS := 5
+BBR_EXTRA_MAX_US := 100000
+BBR_EXTRA_MAX_BYTES := 65536
+BBR_EPOCH_RESET := 1048576
 
 ## BBR's states.
 BBR_STARTUP := 0
@@ -51,6 +64,16 @@ pub struct Bbr
     ## began.
     pub round_lost int = 0
     round_delivered int = 0
+    ## ACK bursts: the most acknowledged beyond what the bandwidth explains,
+    ## in two halves of `BBR_EXTRA_ROUNDS` rounds each, which half is
+    ## current, its rounds so far, and the round last seen. The epoch is
+    ## when the current burst began and the bytes acknowledged since.
+    extra List[int] = [0, 0]
+    extra_idx int = 0
+    extra_rounds int = 0
+    extra_round int = 0
+    epoch_at int = -1
+    epoch_acked int = 0
     pub pacing_gain int = 2885
     pub cwnd_gain int = 2885
 
@@ -160,15 +183,52 @@ fn Bbr.add_sample(mut self, rate int)
     self.samples = keep
     self.bw = keep[0].1
 
+## Measures ACK bursts after an ACK of `acked` bytes at `now`, with the
+## window at `cwnd` (Linux's `bbr_update_ack_aggregation`).
+pub fn Bbr.on_acked(mut self, acked int, cwnd int, now int)
+    if self.round != self.extra_round
+        self.extra_round = self.round
+        self.extra_rounds += 1
+        if self.extra_rounds >= BBR_EXTRA_ROUNDS
+            self.extra_rounds = 0
+            self.extra_idx = 1 - self.extra_idx
+            self.extra[self.extra_idx] = 0
+    mut expected := if self.epoch_at < 0 then 0 else self.bw * (now - self.epoch_at) / 1000000
+    if self.epoch_at < 0
+        or self.epoch_acked <= expected
+        or self.epoch_acked + acked >= BBR_EPOCH_RESET
+        self.epoch_acked = 0
+        self.epoch_at = now
+        expected = 0
+    self.epoch_acked += acked
+    mut extra := self.epoch_acked - expected
+    if extra > cwnd
+        extra = cwnd
+    if extra > self.extra[self.extra_idx]
+        self.extra[self.extra_idx] = extra
+
+## The window that covers ACK bursts: the largest burst in the last
+## `2 * BBR_EXTRA_ROUNDS` rounds, at most `BBR_EXTRA_MAX_US` of bandwidth
+## and `BBR_EXTRA_MAX_BYTES`.
+fn Bbr.burst(self) int
+    mut b := if self.extra[0] > self.extra[1] then self.extra[0] else self.extra[1]
+    mut most := self.bw * BBR_EXTRA_MAX_US / 1000000
+    if most > BBR_EXTRA_MAX_BYTES
+        most = BBR_EXTRA_MAX_BYTES
+    if b > most
+        b = most
+    b
+
 ## The window BBR wants after `acked` more bytes were acknowledged, from
 ## `cwnd`.
 pub fn Bbr.window(self, cwnd int, acked int, mss int, initial int) int
     floor := BBR_MIN_PACKETS * mss
     if self.state == BBR_PROBE_RTT
         return floor
-    target := self.bdp(initial) * self.cwnd_gain / 1000 + 3 * mss
+    mut target := self.bdp(initial) * self.cwnd_gain / 1000 + 3 * mss
     mut w := cwnd
     if self.filled
+        target += self.burst()
         # Up to the target, or down to it at once.
         w = if cwnd + acked < target then cwnd + acked else target
     elif cwnd < target
@@ -231,3 +291,22 @@ pub fn Bbr.pace(self, srtt int) int
     target := 100000 * BBR_HIGH_GAIN / 1000 + 3 * 1200
     assert_eq(b.window(200000, 20000, 1200, 12000), 220000)
     assert_eq(b.window(target + 5000, 20000, 1200, 12000), target + 5000)
+
+@test fn bbr_window_covers_ack_bursts()
+    mut b := Bbr()
+    b.bw = 1000000
+    b.min_rtt = 1000
+    b.filled = true
+    b.state = BBR_PROBE_BW
+    b.cwnd_gain = 2000
+    # Target without bursts: 2 BDP (2000) plus three datagrams.
+    assert_eq(b.window(100000, 0, 1200, 12000), 5600)
+    b.on_acked(1000, 100000, 0)
+    # 20000 bytes in one ACK 1 ms later, where the bandwidth explains 1000.
+    b.on_acked(20000, 100000, 1000)
+    assert_eq(b.window(100000, 0, 1200, 12000), 5600 + 20000)
+    # A burst counts for at most 100 ms of bandwidth and 64 KiB.
+    b.on_acked(900000, 100000, 1001)
+    assert_eq(b.window(1000000, 0, 1200, 12000), 5600 + BBR_EXTRA_MAX_BYTES)
+    b.bw = 100000
+    assert_eq(b.window(1000000, 0, 1200, 12000), 200 + 3600 + 10000)
