@@ -332,9 +332,7 @@ pub fn write_reply(conn net.Conn, r msg.Reply, x Exchange) int ! Bad
             pump(conn, src, chunked)?
 
 ## Files up to this size are read and sent with their head in one write,
-## not with `sendfile`: one system call instead of two for small files, and
-## a client that hangs up can't stop the server with SIGPIPE (Linux
-## `sendfile` raises it, kksimp/ail#2421).
+## not with `sendfile`: one system call instead of two for small files.
 SMALL_FILE := 65536
 
 fn write_file(conn net.Conn, head bytes, skip bool, fd int, off int, n int) int ! Bad
