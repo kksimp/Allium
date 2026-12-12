@@ -6,7 +6,10 @@ use msg
 ## A connection being read: the bytes received and not yet used.
 pub struct Reader
     pub conn net.Conn
+    ## Bytes received; those before `pos` are used already. Reading moves
+    ## `pos` instead of slicing off what was used, which would copy the rest.
     buf bytes = b""
+    pos int = 0
     ## How long to wait for a new request on an idle connection, and for the
     ## rest of a head or body once it has started (milliseconds).
     pub idle_ms int = 75000
@@ -31,23 +34,47 @@ fn Reader.more(mut self) bool ! Bad
         return bad(0, "read failed: {err}")
     if got.len() == 0
         return false
-    if self.buf.len() == 0
+    if self.pos == self.buf.len()
         self.buf = got
     else
-        self.buf = self.buf + got
+        self.buf = self.buf[self.pos..] + got
+    self.pos = 0
     true
+
+## How many bytes are buffered and not yet used.
+fn Reader.avail(self) int
+    self.buf.len() - self.pos
+
+## The next `n` buffered bytes, which are then used.
+fn Reader.cut(mut self, n int) bytes
+    out := if self.pos == 0
+        and n == self.buf.len() then self.buf else self.buf[self.pos..self.pos + n]
+    self.pos += n
+    if self.pos == self.buf.len()
+        self.buf = b""
+        self.pos = 0
+    out
+
+## Where the next LF is in the unused bytes, as an index into `buf`.
+fn Reader.next_lf(self) int?
+    mut i := self.pos
+    while i < self.buf.len()
+        if self.buf[i] == 10
+            return i
+        i += 1
+    none
 
 ## Whether the connection starts with `prefix`: reads only until the bytes
 ## differ from it or there are enough, and keeps them all for the next read.
 pub fn Reader.starts_with(mut self, prefix bytes) bool ! Bad
     self.conn.set_timeout(self.idle_ms)
-    while self.buf.len() < prefix.len()
-        n := self.buf.len()
-        if self.buf != prefix[0..n]
+    while self.avail() < prefix.len()
+        n := self.avail()
+        if self.buf[self.pos..] != prefix[0..n]
             return false
         if not self.more()?
             return false
-    self.buf[0..prefix.len()] == prefix
+    self.buf[self.pos..self.pos + prefix.len()] == prefix
 
 ## The next request head, or none when the client closed the connection
 ## between requests.
@@ -60,27 +87,26 @@ pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad
 ## when the peer closed the connection before sending any. Leading empty
 ## lines are skipped when `skip_blank`.
 pub fn Reader.head_bytes(mut self, max int, skip_blank bool) bytes? ! Bad
-    mut started := self.buf.len() > 0
+    mut started := self.avail() > 0
+    # `from` counts from `pos`, which `more` may move.
     mut from := 0
     while true
         if skip_blank
-            skip := leading_blank(self.buf)
+            skip := blank_at(self.buf, self.pos)
             if skip > 0
-                self.buf = self.buf[skip..]
+                self.cut(skip)
                 from = 0
-        got := head_end_from(self.buf, from)
+        got := head_end_at(self.buf, self.pos, self.pos + from)
         if end := got.0
-            h := self.buf[0..end]
-            self.buf = self.buf[end..]
-            return h
-        from = got.1
-        if self.buf.len() > max
-            if self.buf.find(b"\n") == none
+            return self.cut(end - self.pos)
+        from = got.1 - self.pos
+        if self.avail() > max
+            if self.next_lf() == none
                 return bad(414, "request line too long")
             return bad(431, "head too large")
         self.conn.set_timeout(if started then self.read_ms else self.idle_ms)
         if not self.more()?
-            if self.buf.len() == 0
+            if self.avail() == 0
                 return none
             return bad(0, "the peer closed the connection inside a head")
         started = true
@@ -89,35 +115,25 @@ pub fn Reader.head_bytes(mut self, max int, skip_blank bool) bytes? ! Bad
 ## Up to `max` bytes of what comes next: what is buffered, or else one read
 ## from the connection. Empty when the peer has closed its side.
 pub fn Reader.piece(mut self, max int) bytes ! Bad
-    if self.buf.len() == 0
+    if self.avail() == 0
         if not self.more()?
             return b""
-    if self.buf.len() <= max
-        out := self.buf
-        self.buf = b""
-        return out
-    out := self.buf[0..max]
-    self.buf = self.buf[max..]
-    out
+    self.cut(if self.avail() <= max then self.avail() else max)
 
 ## Exactly `n` bytes, or a failure when the peer closes first.
 pub fn Reader.exact(mut self, n int) bytes ! Bad
-    while self.buf.len() < n
+    while self.avail() < n
         if not self.more()?
             return bad(0, "the peer closed the connection early")
-    out := self.buf[0..n]
-    self.buf = self.buf[n..]
-    out
+    self.cut(n)
 
 ## Whether bytes are buffered and not yet used.
 pub fn Reader.pending(self) int
-    self.buf.len()
+    self.avail()
 
 ## Takes what is buffered and not yet read, leaving the buffer empty.
 pub fn Reader.take(mut self) bytes
-    out := self.buf
-    self.buf = b""
-    out
+    self.cut(self.avail())
 
 ## The size of the next chunk of a chunked body (RFC 9112 7.1); 0 is the
 ## last, after which the trailers have been read too.
@@ -163,10 +179,9 @@ pub fn Reader.read_body(mut self, f Framing, max int) bytes ! Bad
 fn Reader.copy_into(mut self, mut out List[u8], n int, closed str) ! Bad
     mut left := n
     while true
-        take := if self.buf.len() < left then self.buf.len() else left
+        take := if self.avail() < left then self.avail() else left
         if take > 0
-            out.push_bytes(self.buf[0..take])
-            self.buf = self.buf[take..]
+            out.push_bytes(self.cut(take))
             left -= take
         if left == 0
             return
@@ -177,16 +192,16 @@ fn Reader.copy_into(mut self, mut out List[u8], n int, closed str) ! Bad
 ## bytes long.
 fn Reader.line(mut self, limit int) bytes ! Bad
     while true
-        if i := self.buf.find(b"\n")
+        if i := self.next_lf()
             mut end := i
-            if end > 0 and self.buf[end - 1] == 13
+            if end > self.pos and self.buf[end - 1] == 13
                 end -= 1
-            l := self.buf[0..end]
-            self.buf = self.buf[i + 1..]
+            l := self.buf[self.pos..end]
+            self.cut(i + 1 - self.pos)
             if l.find(b"\r") != none
                 return bad(400, "bare CR in chunked framing")
             return l
-        if self.buf.len() > limit
+        if self.avail() > limit
             return bad(400, "chunked framing line too long")
         if not self.more()?
             return bad(0, "the client closed the connection inside a chunked body")
@@ -316,11 +331,23 @@ pub fn write_reply(conn net.Conn, r msg.Reply, x Exchange) int ! Bad
                 return 0
             pump(conn, src, chunked)?
 
+## Files up to this size are read and sent with their head in one write,
+## not with `sendfile`: one system call instead of two for small files.
+SMALL_FILE := 65536
+
 fn write_file(conn net.Conn, head bytes, skip bool, fd int, off int, n int) int ! Bad
     defer fs.fd_close(fd)
-    wr(conn, head)?
     if skip
+        wr(conn, head)?
         return 0
+    if n <= SMALL_FILE
+        body := fs.fd_read(fd, "", off, n) else err
+            return bad(0, "read failed: {err}")
+        if body.len() != n
+            return bad(0, "the file ended early")
+        wr(conn, head + body)?
+        return n
+    wr(conn, head)?
     send_range(conn, fd, off, n)?
     n
 

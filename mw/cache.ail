@@ -110,14 +110,12 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
         size: 0,
     )
     mut hit := false
+    # In place, so the lock is held for one copy of the entry, not four.
     with shard_of(cache, key) as mut m
-        if e := m.get(key)
-            if e.stale_until > now and vary_matches(e.vary, req)
-                mut u := e
-                u.used = cache.tick.add(1)
-                m[key] = u
-                got = u
-                hit = true
+        if m.contains(key) and m[key].stale_until > now and vary_matches(m[key].vary, req)
+            m[key].used = cache.tick.add(1)
+            got = m[key]
+            hit = true
     if not hit
         d := disk_of(c) else return Found.Miss(key)
         e := disk_get(cache, d, key) else return Found.Miss(key)

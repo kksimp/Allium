@@ -12,33 +12,51 @@ use route
 pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
     now := time.now_ms()
     policy := policy_of(g.opts)
-    stats := pool.stats.get()
+    # One lock for the whole choice: the shared stats are read and, for
+    # round-robin, updated in place.
+    mut i := -1
+    with pool.stats as mut m
+        i = pick(mut m, g, req, tried, policy, now)
+    if i < 0
+        return none
+    g.backends[i]
+
+## The index of the backend to use, or -1; `m` is the locked stats.
+fn pick(
+    mut m Map[str, Stat],
+    g Group,
+    req msg.Request,
+    tried List[str],
+    policy (str, str),
+    now int,
+) int
     mut live := List[int]()
     for i in 0..g.backends.len()
         b := g.backends[i]
         if tried.contains(b.key) or b.backup
             continue
-        if up(stats.get(b.key) else Stat(), now)
+        if not m.contains(b.key) or up(m[b.key], now)
             live.push(i)
     if live.len() == 0
         for i in 0..g.backends.len()
             b := g.backends[i]
-            if not tried.contains(b.key) and b.backup and up(stats.get(b.key) else Stat(), now)
+            if not tried.contains(b.key)
+                and b.backup
+                and (not m.contains(b.key) or up(m[b.key], now))
                 live.push(i)
     if live.len() == 0
-        return none
+        return -1
     if si := sticky_pick(g, live, req)
-        return g.backends[si]
-    i := match policy.0
-        "least-conn" => least(pool, g, live, stats, now)
-        "least-time" => least_time(g, live, stats, now)
-        "queue-depth" => shortest_queue(g, live, stats, now)
+        return si
+    match policy.0
+        "least-conn" => least(mut m, g, live, now)
+        "least-time" => least_time(g, live, m, now)
+        "queue-depth" => shortest_queue(g, live, m, now)
         "first" => live[0]
-        "random" => two_choices(g, live, stats)
+        "random" => two_choices(g, live, m)
         "ip-hash" => hashed(g, live, req.remote_ip())
         "hash" => hashed(g, live, route.expand(policy.1, route.Vars(req: req)))
-        _ => smooth(pool, g, live, now)
-    g.backends[i]
+        _ => smooth(mut m, g, live, now)
 
 fn up(s Stat, now int) bool
     s.healthy and s.down_until <= now
@@ -50,38 +68,34 @@ fn policy_of(opts List[config.Setting])(str, str)
 
 ## Smooth weighted round-robin (as nginx): each pick adds every weight to
 ## its backend's running total, takes the largest, and subtracts the sum.
-fn smooth(pool Pool, g Group, live List[int], now int) int
+fn smooth(mut m Map[str, Stat], g Group, live List[int], now int) int
     mut best := live[0]
     ramp := ramp_of(g.opts)
-    with pool.stats as mut m
-        mut total := 0
-        mut best_cur := -1
-        for i in live
-            b := g.backends[i]
-            mut s := m.get(b.key) else Stat()
-            w := weight_now(b, s, now, ramp)
-            s.current += w
-            total += w
-            if best_cur < 0 or s.current > best_cur
-                best_cur = s.current
-                best = i
-            m[b.key] = s
-        k := g.backends[best].key
-        mut s := m.get(k) else Stat()
-        s.current -= total
-        m[k] = s
+    mut total := 0
+    mut best_cur := -1
+    for i in live
+        b := g.backends[i]
+        if not m.contains(b.key)
+            m[b.key] = Stat()
+        w := weight_now(b, m[b.key], now, ramp)
+        m[b.key].current += w
+        total += w
+        if best_cur < 0 or m[b.key].current > best_cur
+            best_cur = m[b.key].current
+            best = i
+    m[g.backends[best].key].current -= total
     best
 
 ## The live backend with the fewest requests in flight per unit of weight;
 ## ties are shared by weighted round-robin, as nginx's `least_conn` does, so
 ## an idle group still spreads its requests by weight.
-fn least(pool Pool, g Group, live List[int], stats Map[str, Stat], now int) int
+fn least(mut m Map[str, Stat], g Group, live List[int], now int) int
     mut best := List[int]()
     mut best_load := -1.0
     ramp := ramp_of(g.opts)
     for i in live
         b := g.backends[i]
-        s := stats.get(b.key) else Stat()
+        s := m.get(b.key) else Stat()
         load := s.active.to_float() / weight_now(b, s, now, ramp).to_float()
         if best_load < 0.0 or load < best_load
             best_load = load
@@ -90,7 +104,7 @@ fn least(pool Pool, g Group, live List[int], stats Map[str, Stat], now int) int
             best.push(i)
     if best.len() == 1
         return best[0]
-    smooth(pool, g, best, now)
+    smooth(mut m, g, best, now)
 
 ## How long a backend's load report counts (`balance queue-depth`).
 pub LOAD_FRESH_MS := 10000

@@ -50,6 +50,10 @@ pub fn head_end(buf bytes) int?
 ## once more has arrived: a head that comes a byte at a time is then read
 ## in time proportional to its size, not to its square.
 pub fn head_end_from(buf bytes, from int)(int?, int)
+    head_end_at(buf, 0, from)
+
+## `head_end_from` for a head that starts at `start` in `buf`.
+pub fn head_end_at(buf bytes, start int, from int)(int?, int)
     mut i := from
     n := buf.len()
     mut line_start := from
@@ -57,7 +61,7 @@ pub fn head_end_from(buf bytes, from int)(int?, int)
         if buf[i] == 10
             len := i - line_start
             if len == 0 or (len == 1 and buf[line_start] == 13)
-                if line_start > 0
+                if line_start > start
                     return (i + 1, line_start)
             line_start = i + 1
         i += 1
@@ -66,7 +70,11 @@ pub fn head_end_from(buf bytes, from int)(int?, int)
 ## Leading empty lines before a request line, which RFC 9112 2.2 says a
 ## server should ignore: how many bytes of them `buf` starts with.
 pub fn leading_blank(buf bytes) int
-    mut i := 0
+    blank_at(buf, 0)
+
+## `leading_blank` for the bytes of `buf` from `start`.
+pub fn blank_at(buf bytes, start int) int
+    mut i := start
     while i < buf.len()
         c := buf[i]
         if c == 10
@@ -75,7 +83,7 @@ pub fn leading_blank(buf bytes) int
             i += 2
         else
             break
-    i
+    i - start
 
 ## Splits a head into its lines, without line ends. A CR that is not
 ## right before the LF is refused.

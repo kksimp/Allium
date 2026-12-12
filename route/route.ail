@@ -14,8 +14,11 @@ pub HANDLER_NAMES := {"proxy", "files", "fastcgi", "scgi", "uwsgi", "respond", "
 ## A compiled route (or a site's top level).
 pub struct Node
     ## The settings in force here: the parent's, replaced by name with this
-    ## route's own.
+    ## route's own. `build_plan` moves them to `Plan.routes`.
     pub settings List[config.Setting] = []
+    ## Where `settings` is in the plan's `routes` (`Plan.routes`), set by
+    ## `build_plan`.
+    pub id int = 0
     ## The matchers, as written (for logs and `allium explain`).
     pub label str = ""
     pub children List[Node] = []
@@ -38,10 +41,12 @@ struct Pat
     child int
     len int
 
-## The route chosen for a request: its settings, and the groups its
+## The route chosen for a request: where its settings are, and the groups its
 ## pattern captured (for `{1}` to `{9}`).
 pub struct Chosen
-    pub settings List[config.Setting]
+    ## The route's settings are `plan.routes[id]`: a request carries the
+    ## index, never a copy of the settings. 0 is a route with none.
+    pub id int = 0
     pub captures List[str] = []
     pub label str = ""
 
@@ -130,24 +135,23 @@ pub fn is_handler(s config.Setting) bool
     HANDLER_NAMES.contains(s.name) or (s.name == "redirect" and not s.has("from"))
 
 ## The route for `req` under `n`, walking down as long as a child matches.
+## Recursive, so that no node is copied on the way down (a `mut node`
+## walk copied the whole subtree at each step); the deepest captures win.
 pub fn Node.choose(self, req msg.Request) Chosen
-    mut caps := List[str]()
-    mut node := self
-    while true
-        i, got := node.pick(req)
-        if i < 0
-            break
-        if got.len() > 0
-            caps = got
-        node = node.children[i]
-    Chosen(settings: node.settings, captures: caps, label: node.label)
+    i, got := self.pick(req)
+    if i < 0
+        return Chosen(id: self.id, label: self.label)
+    mut c := self.children[i].choose(req)
+    if c.captures.len() == 0
+        c.captures = got
+    c
 
 ## The named route `name` (`@app`, without the @) of this site, if it has
 ## one.
 pub fn Node.named_route(self, name str) Chosen?
     i := self.named.get(name)?
     c := self.children[i]
-    Chosen(settings: c.settings, label: c.label)
+    Chosen(id: c.id, label: c.label)
 
 ## The child of this node that matches `req`, with any captures; -1 when
 ## none does.

@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer on plain ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | a PROXY protocol header before TLS ([kksimp/ail#2392](https://github.com/kksimp/ail/issues/2392)) |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer, on plain and TLS ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -497,7 +497,9 @@ global
 
 `max` is how many paths are kept and `valid` how long each is trusted: a
 file that appears where there was none, or a link that changes, is seen
-within that time. `file_cache off` asks the file system every time.
+within that time. `file_cache off` asks the file system every time. The
+same cache keeps static files compressed on the fly (see
+[Compression](#compression)).
 
 `try` lists paths to test in order; the first that names an existing file (or,
 ending in `/`, a directory with an index) is served. The last entry is not
@@ -649,6 +651,42 @@ packets for the same reply. A lost probe is tried at most three times and
 never counts as congestion (RFC 8899). A client that moves to a new
 address starts again at 1,200.
 
+After the handshake Allium paces what it sends (RFC 9002 7.7): about the
+congestion window per round trip, twice that while the window is still
+growing and 1.25 times it after, instead of a whole window in one burst.
+A burst is at most 5 ms worth at that rate, and never less than ten
+datagrams. Pacing keeps a link with a short queue, such as a home router,
+from dropping the end of each burst, which the sender would then take for
+congestion.
+When no acknowledgement comes in time (a probe timeout), Allium sends
+again what its two oldest unacknowledged packets carried, past the
+congestion window, rather than everything in flight; the rest waits for an
+acknowledgement or for loss detection.
+
+Congestion control is NewReno (RFC 9002 7) unless a site asks for BBR:
+
+```
+example.com
+    http3 on
+    http3_congestion bbr
+```
+
+NewReno halves its window on each loss, so a path that drops packets for
+reasons other than congestion, such as a weak wireless link, slows it down
+a lot: at 1% loss and a 50 ms round trip it moves about 2.5 Mbit/s. BBR
+(version 1) instead measures the path's bandwidth and shortest round trip,
+sends at that rate and keeps about two bandwidth-delay products in flight,
+so random loss costs it little. In exchange it can fill a short queue
+that NewReno would leave room in. The setting applies to every HTTP/3
+connection on the site's port.
+
+An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
+backend's reply, 64 KiB at a time, and only while less than 256 KiB of the
+reply waits to be sent. A large download holds about that much memory, not
+the whole file, and a backend that answers faster than the client reads is
+slowed to the client's pace. When the client cancels the request or goes
+away, Allium stops reading.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and
@@ -681,6 +719,13 @@ JavaScript, XML, SVG, WebAssembly and the like, or exactly `types` when
 given), at least `min_size` (512 bytes by default), and not already encoded.
 Compressed replies carry `Vary: Accept-Encoding` and a weak `ETag`. Files over
 16 MiB are not compressed on the fly; use `precompressed on` for those.
+
+A static file is compressed once per algorithm and level, and the result is
+kept with the [open-file cache](#the-open-file-cache) for as long as the
+file's size and modification time stay the same. The next request for it is
+answered from memory, with no compression work. Up to 64 MiB of compressed
+files are kept, each up to 4 MiB, and `file_cache off` turns this off too.
+Proxied and generated replies are compressed again for every request.
 A reply whose length isn't known in advance (a streamed proxy reply, over
 64 KiB or chunked) can only be gzipped: each piece is compressed as it
 passes, so the client gets the start of the body before the backend sends

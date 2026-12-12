@@ -44,6 +44,11 @@ certificate through DNS-01 and serves HTTPS with it.
 virtual environment and asks a running Allium for replies over HTTP/3, and
 opens a WebSocket over HTTP/3 through it (`tests/h3/ws.py`). WebSockets over
 HTTP/2 are part of the end-to-end tests (`tests/e2e/h2ws.ail`).
+`tests/h3/netem.sh` times 20 MB HTTP/3 downloads with Linux `tc netem` on
+the loopback device: no change, a 50 ms round trip, the same with 1% loss,
+and a 50 Mbit/s link with a short queue. `--compare REF` runs each profile
+on the commit `REF` too. It needs root and the netem and tbf qdiscs, so it
+runs on a test machine (cloud containers have no netem).
 
 `tests/nginx/run.sh` is the v1 acceptance suite (spec section 8). It serves
 each reference nginx configuration with nginx, converted by `allium import`

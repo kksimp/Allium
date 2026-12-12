@@ -13,7 +13,7 @@ struct Uploading
 
 ## Whether the route's `proxy` (or its upstream) has `stream_requests on`.
 fn streams_requests(t Target, live Live) bool
-    p := config.find(t.chosen.settings, "proxy") else return false
+    p := config.find(live.plan.routes[route_of(t, live)], "proxy") else return false
     st := config.find(proxy.group_of(live.pool, p).opts, "stream_requests") else return false
     st.on("bool", false)
 
