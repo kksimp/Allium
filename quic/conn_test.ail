@@ -282,7 +282,7 @@ fn client_opts() net.TlsOptions
     assert_eq(first.len(), 1)
     assert(first[0].len() >= 1200)
     h := split_datagram(first[0], CID_LEN)?[0]
-    mut s := accept(l, h, "127.0.0.1:5555", ["h3"], none, token_key(), 1000)?
+    mut s := accept(l, h, "127.0.0.1:5555", ["h3"], none, token_key(), false, 1000)?
     s.on_datagram(first[0], 1000)
     mut now := 2000
     for dg in s.poll(now)
@@ -324,7 +324,7 @@ fn client_opts() net.TlsOptions
     h2 := split_datagram(again[0], CID_LEN)?[0]
     assert_eq(h2.dcid, b"retry-id")
     retried := check_token(tokens, h2, peer, 2) else unreachable("no token")
-    mut s := accept(l, h2, peer, ["h3"], retried, tokens, 2000)?
+    mut s := accept(l, h2, peer, ["h3"], retried, tokens, false, 2000)?
     s.on_datagram(again[0], 2000)
     mut now := 3000
     for dg in s.poll(now)
