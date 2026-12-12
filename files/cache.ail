@@ -7,10 +7,15 @@
 ## missing or refused. Missing paths are kept too, so a flood of requests for
 ## files that do not exist, or for precompressed neighbours that were never
 ## made, costs one lookup per path. Each entry is trusted for `valid` (one
-## second by default). A file's own size and modification time are read
-## again for every request and it is opened for every request (the
-## descriptor is the writer's to close), so what is sent always matches its
-## headers.
+## second by default).
+##
+## A small file (up to 64 KiB) is kept whole, with the size and modification
+## time it had when it was read, so while its entry is trusted it is sent
+## from memory with no system call at all, as nginx's open file cache does.
+## Its body, size and validators always come from one reading, so they agree;
+## a change shows within `valid`. Up to 32 MiB of bodies are kept. A larger
+## file is looked up and opened for every request (the descriptor is the
+## writer's to close), so what is sent always matches its headers.
 ##
 ## It also keeps static files compressed on the fly (server/compress.ail),
 ## keyed by path, size, modification time, coding and level, so a busy file
@@ -20,6 +25,7 @@
 ## `file_cache off` in the global block turns both off; `file_cache on [max
 ## N] [valid DURATION]` tunes it.
 use config
+use std.test
 
 ## Many small shards, so requests in parallel seldom wait on one another.
 FILE_SHARDS := 64
@@ -32,6 +38,10 @@ pub FILE_CACHE_VALID := 1000
 ## The most bytes of compressed bodies kept, and the largest one kept.
 PACKED_MAX := 67108864
 PACKED_ONE := 4194304
+
+## The largest file kept whole, and the most bytes of them kept.
+pub BODY_ONE := 65536
+BODY_MAX := 33554432
 
 ## What a path is.
 STAT_MISSING := 0
@@ -49,6 +59,8 @@ pub struct Cache
     ## Compressed static files, by `packed_key`, and their total size.
     packed List[Mutex[Map[str, bytes]]]
     packed_bytes Atomic[int]
+    ## The bytes of the small files kept whole (`Stat.kept`).
+    body_bytes Atomic[int]
 
 ## What a lookup found: a path's kind, size and modification time, or the
 ## file system path a request path resolved to (`path`, "" for refused).
@@ -58,6 +70,9 @@ struct Stat
     size int = 0
     mtime int = 0
     path str = ""
+    ## A small file's whole body, read with `size` and `mtime`.
+    kept bool = false
+    body bytes = b""
 
 pub fn new_cache() Cache
     Cache(
@@ -66,6 +81,7 @@ pub fn new_cache() Cache
         max: Atomic(FILE_CACHE_MAX),
         packed: [Mutex(Map[str, bytes]()) for _ in 0..FILE_SHARDS],
         packed_bytes: Atomic(0),
+        body_bytes: Atomic(0),
     )
 
 ## Puts the `file_cache` setting `st` (none for the defaults) in force.
@@ -83,6 +99,7 @@ pub fn Cache.configure(self, st config.Setting?)
     if valid <= 0
         for sh in self.shards
             sh.set(Map[str, Stat]())
+        self.body_bytes.store(0)
         for sh in self.packed
             sh.set(Map[str, bytes]())
         self.packed_bytes.store(0)
@@ -126,27 +143,43 @@ fn Cache.find(self, key str) Stat?
     valid := self.valid.load()
     if valid <= 0
         return none
-    got := (self.shards[shard_of(key)].get()).get(key)?
-    if time.now_ms() - got.at >= valid
+    # Only the entry is copied out, not the shard's map.
+    mut got := Stat(at: 0, kind: -1)
+    with self.shards[shard_of(key)] as mut m
+        if g := m.get(key)
+            got = g
+    if got.kind < 0 or time.now_ms() - got.at >= valid
         return none
     got
 
 ## Keeps `s` under `key`. A full shard drops what has expired, or else
-## everything, so the cache never outgrows `max`.
-fn Cache.keep(self, key str, s Stat)
+## everything, so the cache never outgrows `max`; a body past the budget
+## is left out.
+fn Cache.keep(self, key str, s0 Stat)
     valid := self.valid.load()
     if valid <= 0
         return
+    mut s := s0
+    if s.kept and self.body_bytes.load() + s.body.len() > BODY_MAX
+        s.kept = false
+        s.body = b""
     room := self.max.load() / FILE_SHARDS
     now := s.at
+    mut freed := 0
     with self.shards[shard_of(key)] as mut m
         if m.len() >= room and not m.contains(key)
             for k in m.keys()
                 if now - m[k].at >= valid
+                    freed += m[k].body.len()
                     m.remove(k)
             if m.len() >= room
+                for k in m.keys()
+                    freed += m[k].body.len()
                 m.clear()
+        if m.contains(key)
+            freed += m[key].body.len()
         m[key] = s
+    self.body_bytes.add(s.body.len() - freed)
 
 ## FNV-1a over the key's bytes.
 fn shard_of(key str) int
@@ -174,6 +207,47 @@ fn stat_of(c Cache?, path str) Stat
         return got
     stat_now(path)
 
+## What `path` is, for the file a request names: a small file's entry
+## carries its body, so while it is trusted nothing is asked of the file
+## system; a larger file is looked up again every time, as `stat_of` does.
+fn file_of(c Cache?, path str) Stat
+    cc := c else return stat_now(path)
+    key := "m{path}"
+    mut trusted := false
+    if got := cc.find(key)
+        if got.kind != STAT_FILE or got.kept
+            return got
+        trusted = true
+    now := stat_now(path)
+    if now.kind == STAT_FILE and now.size <= BODY_ONE
+        if whole := read_whole(path, now)
+            cc.keep(key, whole)
+            return whole
+    # A large file's trusted entry stays as it is while it is still a file,
+    # as with `stat_of`: nothing to write for every request.
+    if not trusted or now.kind != STAT_FILE
+        cc.keep(key, now)
+    now
+
+## `m`'s file read whole, when it did not change while it was read: its
+## size and modification time are the same after the read as before.
+fn read_whole(path str, m Stat) Stat?
+    fd := fs.fd_open(path, 0) else return none
+    body := fs.fd_read(fd, path, 0, m.size + 1) else
+        fs.fd_close(fd)
+        return none
+    fs.fd_close(fd)
+    again := stat_now(path)
+    if body.len() != m.size
+        or again.kind != STAT_FILE
+        or again.size != m.size
+        or again.mtime != m.mtime
+        return none
+    mut out := m
+    out.kept = true
+    out.body = body
+    out
+
 fn stat_now(path str) Stat
     now := time.now_ms()
     m := fs.metadata(path) else err
@@ -194,6 +268,25 @@ fn stat_now(path str) Stat
     assert(c.find("my") == none)
     c.configure(none)
     assert_eq(c.valid.load(), FILE_CACHE_VALID)
+
+@test fn keeps_small_files_whole()
+    p := "{test.temp_dir()}/small.txt"
+    fs.write_text(p, "hello") else return
+    c := new_cache()
+    got := file_of(c, p)
+    assert(got.kept)
+    assert_eq(got.body, b"hello")
+    assert_eq(c.body_bytes.load(), 5)
+    # While the entry is trusted, a change is not seen.
+    fs.write_text(p, "bye") else return
+    assert_eq(file_of(c, p).body, b"hello")
+    # Once it is not, it is.
+    c.keep("m{p}", Stat(at: time.now_ms() - 5000, kind: STAT_FILE))
+    assert_eq(file_of(c, p).body, b"bye")
+    assert_eq(c.body_bytes.load(), 3)
+    fs.remove(p) else return
+    c.configure(none)
+    assert(file_of(none, p).kind == STAT_MISSING)
 
 @test fn stays_within_its_size()
     c := new_cache()
