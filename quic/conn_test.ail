@@ -12,7 +12,7 @@
     d := rfc_client_initial()
     hs := split_datagram(d, CID_LEN)?
     assert_eq(hs[0].dcid.hex(), "8394c8f03e515708")
-    mut c := accept(l, hs[0], "127.0.0.1:4433", ["h3"], none, token_key(), 1000)?
+    mut c := accept(l, hs[0], "127.0.0.1:4433", ["h3"], none, token_key(), false, 1000)?
     c.on_datagram(d, 1000)
     out := c.poll(2000)
     assert_eq(out.len(), 1)
@@ -40,7 +40,7 @@
     defer l.close()
     d := rfc_client_initial()
     hs := split_datagram(d, CID_LEN)?
-    mut c := accept(l, hs[0], "127.0.0.1:4433", ["alpn"], none, token_key(), 1000)?
+    mut c := accept(l, hs[0], "127.0.0.1:4433", ["alpn"], none, token_key(), false, 1000)?
     c.on_datagram(d, 1000)
     out := c.poll(2000)
     assert(not c.closed)
@@ -97,6 +97,7 @@ fn split_case(cut int, first_half bool) ! QuicError
         ["alpn"],
         none,
         token_key(),
+        false,
         1000,
     )?
     c.on_datagram(one, 1000)
@@ -281,7 +282,7 @@ fn client_opts() net.TlsOptions
     assert_eq(first.len(), 1)
     assert(first[0].len() >= 1200)
     h := split_datagram(first[0], CID_LEN)?[0]
-    mut s := accept(l, h, "127.0.0.1:5555", ["h3"], none, token_key(), 1000)?
+    mut s := accept(l, h, "127.0.0.1:5555", ["h3"], none, token_key(), false, 1000)?
     s.on_datagram(first[0], 1000)
     mut now := 2000
     for dg in s.poll(now)
@@ -323,7 +324,7 @@ fn client_opts() net.TlsOptions
     h2 := split_datagram(again[0], CID_LEN)?[0]
     assert_eq(h2.dcid, b"retry-id")
     retried := check_token(tokens, h2, peer, 2) else unreachable("no token")
-    mut s := accept(l, h2, peer, ["h3"], retried, tokens, 2000)?
+    mut s := accept(l, h2, peer, ["h3"], retried, tokens, false, 2000)?
     s.on_datagram(again[0], 2000)
     mut now := 3000
     for dg in s.poll(now)

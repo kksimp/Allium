@@ -28,7 +28,19 @@
 ## transport parameters name (RFC 9000 7.3), opens request streams, and
 ## drops its Handshake keys when HANDSHAKE_DONE arrives (RFC 9001 4.9.2).
 ##
-## Not built yet: 0-RTT, and a server preferred address.
+## 0-RTT (RFC 9001 4.6, RFC 9000 7.4.1): with `early` on, the session
+## tickets Allium issues allow early data, and a client that resumes with
+## one may send requests in 0-RTT packets before the handshake is done.
+## The TLS handshake (std.net.126-127) decides whether to take them and
+## refuses a ticket used for early data before, so a recorded first flight
+## can't be replayed to this server. Allium answers early requests in
+## 1-RTT packets at once (0.5-RTT data, within the anti-amplification
+## limit), and keeps the 0-RTT keys until the first 1-RTT packet arrives.
+## Its flow-control limits are constants, so the limits a client
+## remembered with its ticket are never above the new ones; the ticket
+## carries them, and a mismatch fails the connection.
+##
+## Not built yet: a server preferred address.
 use std.crypto
 
 ## The number spaces (RFC 9000 12.3), and their TLS levels.
@@ -223,6 +235,14 @@ pub struct Conn
     ## The pacer's budget in bytes and when it was last topped up.
     pace_tokens int = 0
     pace_at int = 0
+    ## 0-RTT: the client's early data was accepted, and the keys of its
+    ## 0-RTT packets until the first 1-RTT packet arrives; how many 0-RTT
+    ## packets were read.
+    pub early bool = false
+    early_rx Keys? = none
+    pub early_packets int = 0
+    ## The client's transport parameters arrived (with its ClientHello).
+    params_known bool = false
     ## Client side (`connect`): the token of a Retry, sent in every Initial;
     ## whether a Retry was followed and the server's first packet seen; the
     ## ClientHello, sent again after a Retry; the next request stream id and
@@ -245,7 +265,9 @@ pub struct Conn
 ## answered with the certificates of TLS listener `l` and offering the
 ## application `protocols` (`["h3"]`). `retried` is what the Initial's
 ## Retry token said, when it came after a Retry: the client's address is
-## then validated, and the handshake names both ids (RFC 9000 7.3).
+## then validated, and the handshake names both ids (RFC 9000 7.3). With
+## `early`, the session ticket allows 0-RTT and a resuming client's early
+## data is taken.
 pub fn accept(
     l net.Listener,
     h Header,
@@ -253,6 +275,7 @@ pub fn accept(
     protocols List[str],
     retried Retried?,
     tokens TokenKey,
+    early bool,
     now int,
 ) Conn ! QuicError
     scid := crypto.random_bytes(CID_LEN)
@@ -273,8 +296,13 @@ pub fn accept(
     if r := retried
         p.original_dcid = r.odcid
         p.retry_scid = r.retry_scid
-    tls := net.quic_tls(l, protocols, params_bytes(p)) else err
+    mut tls := net.quic_tls(l, protocols, params_bytes(p)) else err
         return qerr(INTERNAL_ERROR, "{err}")
+    if early
+        tls.allow_early_data(true) else err
+            return qerr(INTERNAL_ERROR, "{err}")
+        tls.set_ticket_data(limits_tag()) else err
+            return qerr(INTERNAL_ERROR, "{err}")
     mut spaces := [space(), space(), space()]
     client, server := initial_keys(h.dcid)
     spaces[INITIAL].rx = client
@@ -292,6 +320,14 @@ pub fn accept(
         our_cids: [(0, scid)],
         tokens: tokens,
     )
+
+## The limits a client remembers with a ticket for 0-RTT (RFC 9000 7.4.1),
+## as the ticket carries them.
+fn limits_tag() bytes
+    mut out := List[u8]()
+    for v in [CONN_WINDOW, STREAM_WINDOW, STREAM_WINDOW, STREAM_WINDOW, BIDI_STREAMS, 16]
+        put_varint(mut out, v)
+    bytes.from_list(out)
 
 ## A client connection to server `host` at address `peer` (`ip:port`),
 ## with the TLS options `opts` (their `alpn` names the protocol, `["h3"]`).
@@ -367,11 +403,22 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
             continue
         if self.spaces[sp].discarded
             continue
-        keys := self.spaces[sp].rx else continue
+        zero := h.kind == Kind.ZeroRtt
         mut o := Opened(first: 0, pn: 0, payload: b"")
-        if sp == APP
+        if zero
+            # 0-RTT packets share the 1-RTT number space, with keys of
+            # their own (RFC 9001 5.6); without them they are dropped.
+            early := self.early_rx else continue
+            o = unprotect(d, h, early, self.spaces[APP].recv.largest()) else continue
+            self.early_packets += 1
+        elif sp == APP
+            keys := self.spaces[sp].rx else continue
             o = self.open_app(d, h, keys) else continue
+            # The client has 1-RTT keys: it sends no more 0-RTT (RFC 9001
+            # 4.9.3).
+            self.early_rx = none
         else
+            keys := self.spaces[sp].rx else continue
             o = unprotect(d, h, keys, self.spaces[sp].recv.largest()) else continue
         if not self.spaces[sp].recv.add(o.pn)
             continue
@@ -393,6 +440,9 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
             self.discard(INITIAL)
         frames := parse_frames(o.payload) else err
             self.fail(err)
+            return
+        if zero and frames.any(|f| not zero_rtt_ok(f))
+            self.fail(qerr(PROTOCOL_VIOLATION, "a frame 0-RTT can't carry"))
             return
         if from != self.peer
             if sp != APP or not self.done
@@ -521,6 +571,17 @@ fn Conn.maybe_update_keys(mut self)
     if self.spaces[APP].rec.largest_acked < self.phase_tx_pn
         return
     self.update_keys(-1)
+
+## Frames a 0-RTT packet may carry (RFC 9000 12.4, 17.2.3): not ACK,
+## CRYPTO, NEW_TOKEN, PATH_RESPONSE or HANDSHAKE_DONE.
+@allow("expr.match.3") fn zero_rtt_ok(f Frame) bool
+    match f
+        Frame.Ack(_, _, _, _, _, _) => false
+        Frame.Crypto(_, _) => false
+        Frame.NewToken(_) => false
+        Frame.PathResponse(_) => false
+        Frame.HandshakeDone => false
+        _ => true
 
 ## Frames that may probe a path without moving the connection to it
 ## (RFC 9000 9.1).
@@ -671,6 +732,7 @@ pub fn Conn.take_probes(mut self) List[(str, bytes)]
 @allow("expr.match.3") fn space_of(k Kind) int
     match k
         Kind.Initial => INITIAL
+        Kind.ZeroRtt => APP
         Kind.Handshake => HANDSHAKE
         Kind.OneRtt => APP
         _ => -1
@@ -790,13 +852,30 @@ fn Conn.feed(mut self, sp int, data bytes) ! QuicError
     q := self.tls
     q.feed(level, data) else err
         return qerr(0x100 + q.alert(), "TLS: {err.message}")
-    for pair in [(0, INITIAL), (2, HANDSHAKE)]
+    # Level 3 carries the session ticket, once the handshake is done (RFC
+    # 9001 4.6.1).
+    for pair in [(0, INITIAL), (2, HANDSHAKE), (3, APP)]
         out := q.take(pair.0)
         if out.len() > 0
             s := pair.1
             self.spaces[s].queue.push(Frame.Crypto(offset: self.spaces[s].crypto_off, data: out))
             self.spaces[s].crypto_off += out.len()
+    # The client's transport parameters come with its ClientHello; with
+    # 0-RTT its streams open before the handshake is done.
+    if not self.params_known and not self.client
+        pp := q.peer_params()
+        if pp.len() > 0
+            self.peer_params = parse_client_params(pp)?
+            self.max_data_peer = self.peer_params.initial_max_data
+            self.params_known = true
     suite := q.suite()
+    if not self.client and q.early() and not self.early
+        if q.ticket_data() != limits_tag()
+            return qerr(PROTOCOL_VIOLATION, "0-RTT under limits Allium no longer has")
+        k := q.secret(1, false)
+        if k.len() > 0
+            self.early = true
+            self.early_rx = keys_from(suite, k)
     for pair in [(2, HANDSHAKE), (3, APP)]
         s := pair.1
         if self.spaces[s].tx == none
@@ -821,8 +900,6 @@ fn Conn.feed(mut self, sp int, data bytes) ! QuicError
         self.peer_max_bidi = self.peer_params.max_streams_bidi
     elif q.done() and not self.done
         self.done = true
-        self.peer_params = parse_client_params(q.peer_params())?
-        self.max_data_peer = self.peer_params.initial_max_data
         self.spaces[APP].queue.push(Frame.HandshakeDone)
         # Spare connection ids, for the client to move with (RFC 9000 5.1.1).
         mut n := self.peer_params.active_cid_limit
@@ -1041,6 +1118,10 @@ pub fn Conn.timeout(self) int
         lt := s.rec.loss_time()
         if lt >= 0 and lt < t
             t = lt
+        if sp == APP and not self.done
+            # No probe timer for 1-RTT data (replies to 0-RTT requests)
+            # until the handshake is confirmed (RFC 9002 6.2.1).
+            continue
         pt := s.rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
         if pt >= 0 and pt < t
             t = pt
@@ -1084,6 +1165,8 @@ pub fn Conn.on_timer(mut self, now int)
         if lt >= 0 and lt <= now
             lost := self.spaces[sp].rec.detect_lost(now)
             self.requeue(sp, lost)
+            continue
+        if sp == APP and not self.done
             continue
         pt := self.spaces[sp].rec.pto_time(self.peer_params.max_ack_delay_ms * 1000)
         if pt >= 0 and pt <= now
@@ -1273,7 +1356,8 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
         if r := parts.1
             rest.push(r)
     self.spaces[sp].queue = rest
-    if sp == APP and self.done
+    # Replies to 0-RTT requests go before the handshake is done (0.5-RTT).
+    if sp == APP and (self.done or self.early)
         self.stream_frames(mut out, mut size, left)
     out
 

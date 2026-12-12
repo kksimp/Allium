@@ -22,7 +22,12 @@ Usage: client.py PORT CA [OPTION...] PATH...
   --migrate     before each round after the first, move to a new local port
                 with a new connection id, closing the old socket, and after
                 it print `moved`
-  --wait S      wait at most S seconds for each GET's reply (10 by default)"""
+  --wait S      wait at most S seconds for each GET's reply (10 by default)
+  --zero-rtt N  first connect once and keep Allium's session ticket, then
+                connect N more times with it, sending the requests in 0-RTT
+                before the handshake is done; after each such round print
+                `early accepted` or `early rejected` (the same ticket again
+                is a replay, which Allium refuses early data for)"""
 import asyncio, sys
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
@@ -107,6 +112,7 @@ async def main():
     port, ca, args = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
     rounds, stats, key_update, migrate, post, open_, paths = 1, False, False, False, -1, False, []
     wait = 10.0
+    zero_rtt = 0
     while args:
         a = args.pop(0)
         if a == "--rounds":
@@ -123,6 +129,8 @@ async def main():
             open_ = True
         elif a == "--wait":
             wait = float(args.pop(0))
+        elif a == "--zero-rtt":
+            zero_rtt = int(args.pop(0))
         else:
             paths.append(a)
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
@@ -130,6 +138,9 @@ async def main():
     # Over IPv4 on its own: aioquic's connect() needs IPv6, which some hosts lack.
     addr = ("127.0.0.1", port)
     loop = asyncio.get_running_loop()
+    if zero_rtt:
+        await early_rounds(loop, cfg, addr, wait, zero_rtt, paths, post)
+        return
     transport, c = await loop.create_datagram_endpoint(
         lambda: Client(QuicConnection(configuration=cfg)), remote_addr=addr)
     c.wait = wait
@@ -161,6 +172,48 @@ async def main():
         await c.wait_closed()
     finally:
         transport.close()
+
+
+async def early_rounds(loop, cfg, addr, wait, n, paths, post):
+    """Connects once for a session ticket, then `n` times with it, sending the
+    requests in 0-RTT."""
+    tickets = []
+    transport, c = await loop.create_datagram_endpoint(
+        lambda: Client(QuicConnection(configuration=cfg, session_ticket_handler=tickets.append)),
+        remote_addr=addr)
+    c.wait = wait
+    try:
+        c.connect(addr)
+        await c.wait_connected()
+        await c.get("/")
+        for _ in range(100):
+            if tickets:
+                break
+            await asyncio.sleep(0.02)
+        c.close()
+        await c.wait_closed()
+    finally:
+        transport.close()
+    if not tickets:
+        print("no session ticket")
+        return
+    print("ticket early-data", tickets[0].max_early_data_size is not None and tickets[0].max_early_data_size > 0)
+    for _ in range(n):
+        cfg.session_ticket = tickets[0]
+        transport, c = await loop.create_datagram_endpoint(
+            lambda: Client(QuicConnection(configuration=cfg)), remote_addr=addr)
+        c.wait = wait
+        try:
+            c.connect(addr)
+            # Sent at once: these requests go in 0-RTT packets.
+            results = await asyncio.gather(*[c.get(p, post) for p in paths])
+            for r in results:
+                print(r["status"], len(r["body"]), r["body"][:20].decode(errors="replace").replace("\n", " "))
+            print("early", "accepted" if c._quic.tls.early_data_accepted else "rejected")
+            c.close()
+            await c.wait_closed()
+        finally:
+            transport.close()
 
 
 asyncio.run(main())

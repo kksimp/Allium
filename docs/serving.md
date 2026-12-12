@@ -33,7 +33,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer, on plain and TLS ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | |
+| Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer, on plain and TLS ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new) with session resumption and 0-RTT (`http3_early_data`), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | |
 | TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
@@ -697,6 +697,38 @@ the whole file, and a backend that answers faster than the client reads is
 slowed to the client's pace. When the client cancels the request or goes
 away, Allium stops reading.
 
+Clients that come back resume their TLS session. After each handshake
+Allium gives the client a session ticket (valid for two hours, sealed with
+a key that never leaves the process), so the next connection
+skips the certificate and key exchange. With `http3_early_data on`, the
+ticket also lets the client send its first requests in 0-RTT, together
+with its first handshake packet, which saves a whole round trip:
+
+```
+example.com
+    http3 on
+    http3_early_data on
+```
+
+Early data has a cost: an attacker who records a client's first flight
+can send it again (RFC 8446 8). Allium limits what a replay can do in
+three ways:
+
+- Each ticket is good for early data once. A second connection with the
+  same ticket gets a normal handshake, and its requests wait for it.
+- Only `GET`, `HEAD` and `OPTIONS` requests are answered straight from
+  early data. Any other request that arrives in 0-RTT waits until the
+  handshake is done, which a replayed flight never reaches.
+- A request answered early is proxied with `Early-Data: 1` (RFC 8470), so
+  a backend can refuse it with `425 Too Early`. Allium then waits for the
+  handshake and asks the backend again, instead of passing the 425 on.
+
+Replies to early requests go out at once, before the handshake is done,
+within the three-times limit that applies until the client's address is
+proved. Early data is off by default, and nginx's `ssl_early_data on`
+imports to it. Allium takes early data over QUIC only, never over TLS on
+TCP, and a port with `client_ca` gives no tickets, so it has none.
+
 When Allium stops, each HTTP/3 connection gets a GOAWAY: the requests it
 already sent are answered, then the connection closes, and the server
 waits for this within its `grace` period, as it does for HTTP/1.1 and
@@ -706,15 +738,15 @@ instead of waiting for its own timeout (RFC 9000 10.3; at most 100 a
 second). The idle timeout is 30 seconds, or the client's own when it
 asks for less.
 
-Not built yet: 0-RTT. WebSockets over HTTP/3 (RFC 9220) are proxied as
+WebSockets over HTTP/3 (RFC 9220) are proxied as
 [proxy.md](proxy.md#over-http2-and-http3) describes. The same QUIC code
 also runs as a client, for backends that speak HTTP/3
 ([proxy.md](proxy.md#http3-backends)). The packet
 protection is checked against RFC 9001's test vectors, Retry against its
 Retry example, and QPACK against RFC 9204's examples; `tests/h3/run.sh`
 tests the server against aioquic, a full HTTP/3 client, including key
-updates, a client that moves twice, Retry, and a request still running
-when the server stops.
+updates, a client that moves twice, Retry, 0-RTT with a replayed ticket,
+and a request still running when the server stops.
 
 ## Compression
 
