@@ -681,8 +681,13 @@ reasons other than congestion, such as a weak wireless link, slows it down
 a lot: at 1% loss and a 50 ms round trip it moves about 2.5 Mbit/s. BBR
 (version 1) instead measures the path's bandwidth and shortest round trip,
 sends at that rate and keeps about two bandwidth-delay products in flight,
-so random loss costs it little. In exchange it can fill a short queue
-that NewReno would leave room in. The setting applies to every HTTP/3
+so random loss costs it little. Its startup, which doubles the rate each
+round trip, stops once the bandwidth stops growing or a round trip loses
+more than 2% of what it sent. Its window also leaves room for
+acknowledgements that arrive in bursts, as they do from a busy or
+delay-acknowledging client, so a short round trip doesn't leave it waiting
+on its own window. In exchange it can fill a short queue that
+NewReno would leave room in. The setting applies to every HTTP/3
 connection on the site's port.
 
 An HTTP/3 reply is read as the client takes it: Allium reads a file, or a
@@ -734,7 +739,9 @@ second). The idle timeout is 30 seconds, or the client's own when it
 asks for less.
 
 WebSockets over HTTP/3 (RFC 9220) are proxied as
-[proxy.md](proxy.md#over-http2-and-http3) describes. The packet
+[proxy.md](proxy.md#over-http2-and-http3) describes. The same QUIC code
+also runs as a client, for backends that speak HTTP/3
+([proxy.md](proxy.md#http3-backends)). The packet
 protection is checked against RFC 9001's test vectors, Retry against its
 Retry example, and QPACK against RFC 9204's examples; `tests/h3/run.sh`
 tests the server against aioquic, a full HTTP/3 client, including key

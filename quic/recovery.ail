@@ -91,6 +91,14 @@ pub struct Recovery
     delivered int = 0
     delivered_at int = 0
     first_at int = 0
+    ## ACKs are being read late, so they give no RTT sample (`set_stale`).
+    stale bool = false
+
+## Leaves RTT out of the ACKs handled while set: they were read late (a
+## pooled connection's datagrams from while it was idle), so the time
+## they took is not the path's.
+pub fn Recovery.set_stale(mut self, stale bool)
+    self.stale = stale
 
 ## A number space's recovery state before anything was sent.
 pub fn recovery() Recovery
@@ -146,7 +154,7 @@ pub fn Recovery.on_ack(
     # something in the ACK elicited it (RFC 9002 5.1).
     mut rtt := -1
     for p in acked
-        if p.pn == largest and acked.any(|x| x.ack_eliciting)
+        if p.pn == largest and acked.any(|x| x.ack_eliciting) and not self.stale
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
             rtt = now - p.at_us
     mut bytes := 0
@@ -185,6 +193,8 @@ pub fn Recovery.detect_lost(mut self, now int) List[Sent]
         for p in lost
             if p.ack_eliciting
                 self.in_flight -= p.size
+                if not p.probe
+                    self.b.round_lost += p.size
             if p.at_us > newest and not p.probe
                 newest = p.at_us
         if newest >= 0
@@ -242,6 +252,7 @@ fn Recovery.on_acked_bbr(mut self, acked List[Sent], bytes int, rtt int, now int
     rate := if span > 0 then (self.delivered - newest.delivered) * 1000000 / span else -1
     self.first_at = newest.at_us
     self.b.on_ack(rate, rtt, self.delivered, newest.delivered, self.in_flight, self.mss, now)
+    self.b.on_acked(bytes, self.cwnd, now)
     self.cwnd = self.b.window(self.cwnd, bytes, self.mss, 10 * self.mss)
 
 ## The pacing rate in bytes a round trip of `srtt` (RFC 9002 7.7): BBR's,

@@ -32,7 +32,8 @@ A `proxy` line names its backends directly, or names an `upstream` whose
 upstream's. A target is `host:port`, or `http://` or `https://` with an
 optional path; an `https` backend is reached over TLS with its certificate
 verified. `h2c://` and `grpc://` backends speak HTTP/2 (see
-[HTTP/2 and gRPC backends](#http2-and-grpc-backends)).
+[HTTP/2 and gRPC backends](#http2-and-grpc-backends)), and `h3://` backends
+HTTP/3 over QUIC (see [HTTP/3 backends](#http3-backends)).
 
 A `server` marked `down` is left out. One marked `backup` gets requests only
 when every other backend is down.
@@ -593,8 +594,62 @@ understand: `200` with `grpc-status` 14 (UNAVAILABLE) and the HTTP status in
   (`grpc.health.v1.Health/Check`), which must answer SERVING;
   `health grpc service NAME` asks about one service.
 
+## HTTP/3 backends
+
+```
+upstream edge
+    server h3://edge-1.internal
+    server h3://edge-2.internal:8443
+    tls_ca /etc/allium/internal-ca.pem
+    health /healthz every 5s
+
+app.example.com
+    proxy -> edge
+```
+
+An `h3://` backend gets the request over HTTP/3 (RFC 9114) on QUIC (RFC
+9000), on UDP port 443 unless the target names another. Clients reach Allium
+over any protocol: a request that arrived over HTTP/1.1, HTTP/2 or HTTP/3
+goes on to the backend the same way. Use it for backends that serve only
+HTTP/3, or to keep QUIC's loss recovery on a lossy path between Allium and a
+distant backend.
+
+- QUIC always runs TLS 1.3, and the backend's certificate is checked as for
+  `https://`, with the same four settings (`tls_verify`, `tls_ca`,
+  `tls_server_name`, `tls_client`; see
+  [Connections to backends](#connections-to-backends)) and ALPN `h3`.
+- The reply is passed on as it arrives, with the backend's trailers for
+  clients that speak HTTP/2 or HTTP/3. Balancing, retries, breakers,
+  `header_up`, `header_down` and `pass_host` work as for any backend.
+- Connections are reused: after a reply has been read to its end, the
+  connection goes back to the pool (up to `keepalive` idle connections per
+  backend) and carries the next request on a new stream. A connection
+  carries one request at a time. One near its idle timeout, or one the
+  backend sent `GOAWAY` on, is not reused. A pooled connection that the
+  backend no longer knows (it restarted) gets no answer at all; after a
+  second, or four round trips if that is longer, the request goes on a new
+  connection instead.
+- A backend that answers with a Retry (RFC 9000 8.1.2) is followed once, as
+  Allium's own `http3_retry on` does.
+- The request body is read whole before it is sent, as for HTTP/2 backends.
+  WebSocket requests are refused with `502`.
+- `health PATH` checks open a new QUIC connection each time and send
+  `GET PATH`; with `health tcp` a completed QUIC handshake is enough.
+- Allium announces no QPACK dynamic table to the backend, so the backend's
+  field sections use only the static table and literals (RFC 9204 3.2.3),
+  and it accepts no server push.
+- The address is IPv4: a host name is resolved to its first IPv4 address
+  when a connection opens.
+
+Not built yet: 0-RTT to backends, and several requests at once on one
+connection.
+
+`tests/h3/upstream.sh` tests the client against Allium's own HTTP/3 server
+and against aioquic's, with Retry, large bodies both ways, trailers,
+connection reuse, a backend that restarts, and health checks.
+
 ## Not built yet
 
 `allium run` refuses backends with a scheme other than `http`, `https`,
-`h2c`, `grpc`, `grpcs` or `unix` (`ws://` and the like) that is not an
+`h2c`, `grpc`, `grpcs`, `h3` or `unix` (`ws://` and the like) that is not an
 extension's protocol ([extensions.md](extensions.md#backend-protocols)).

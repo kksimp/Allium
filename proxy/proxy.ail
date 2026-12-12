@@ -83,6 +83,8 @@ pub struct Pool
     pub idle List[Mutex[Map[str, List[net.Conn]]]]
     ## Idle HTTP/2 connections (proxy/h2up.ail), sharded the same way.
     pub h2idle List[Mutex[Map[str, List[H2Up]]]]
+    ## Idle HTTP/3 connections (proxy/h3up.ail), sharded the same way.
+    pub h3idle List[Mutex[Map[str, List[H3Up]]]]
     pub stats Mutex[Map[str, Stat]]
     pub upstreams Map[str, config.Upstream] = {}
     pub stop Atomic[bool]
@@ -114,6 +116,7 @@ pub fn new_pool(plan route.Plan) Pool
     Pool(
         idle: new_idle(),
         h2idle: new_h2idle(),
+        h3idle: new_h3idle(),
         stats: Mutex(Map[str, Stat]()),
         upstreams: ups,
         stop: Atomic(false),
@@ -188,10 +191,11 @@ pub fn forward(
         r.headers.push(msg.Header(name: "retry-after", value: "{(left + 999) / 1000}"))
         return r
     mirror_out(pool, g.opts, req)
-    # HTTP/2 and extension backends take a streamed body whole: read it once, here, so
-    # any backend of the group may be tried with it.
+    # HTTP/2, HTTP/3 and extension backends take a streamed body whole: read it once,
+    # here, so any backend of the group may be tried with it.
     mut sent := req
-    if has_upload(req) and g.backends.any(|x| h2_scheme(x.target) or is_ext_scheme(x.target))
+    if has_upload(req)
+        and g.backends.any(|x| h2_scheme(x.target) or h3_scheme(x.target) or is_ext_scheme(x.target))
         sent = whole_body(req) else err
             return proxy_error(req, err.status)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
@@ -252,6 +256,8 @@ fn attempt_one(
 ) msg.Reply ! Failed
     if h2_scheme(b.target)
         return h2_attempt(pool, g, b, req, v)
+    if h3_scheme(b.target)
+        return h3_attempt(pool, g, b, req, v)
     if is_ext_scheme(b.target)
         return ext_attempt(pool, g, b, req)
     # With `proxy_protocol on` every connection starts with the client's
