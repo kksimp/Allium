@@ -13,7 +13,16 @@
 ## request task gets the backend's answer, then hands the backend
 ## connection to the loop, which carries the stream both ways from then on.
 ##
-## Not built yet: server push (never needed), and connection migration.
+## 0-RTT (`http3_early_data on`, RFC 9114 4.2.1 with RFC 8470): a client
+## that resumes a session may send requests in early data, before the
+## handshake is done. Early data can be replayed, so only GET, HEAD and
+## OPTIONS are answered from it at once; any other request waits until the
+## handshake is done, which a replayed first flight never gets to. A request
+## answered early carries `Early-Data: 1` to the backend, and when the
+## backend answers 425 Too Early, Allium waits for the handshake and asks
+## again instead of passing the 425 on (RFC 8470 5.2).
+##
+## Not built yet: server push (never needed).
 use config
 use h3
 use http1
@@ -36,6 +45,10 @@ struct Resets
 ## Handshakes that may be pending (the client's address not yet
 ## validated) before every new client gets a Retry first.
 RETRY_PENDING := 64
+
+## How long a request answered early waits for the handshake before it
+## asks a backend that said 425 Too Early again.
+H3_CONFIRM_MS := 10000
 
 ## The longest the loop waits for a datagram before it looks at its timers
 ## and the replies of request tasks.
@@ -116,10 +129,16 @@ struct H3Req
     carried bool = false
     ## The largest body its route takes (`max_body`), once HEADERS came.
     limit int = -1
+    ## It came in 0-RTT and is not safe to repeat: it waits for the
+    ## handshake to be done.
+    held bool = false
 
 ## One HTTP/3 connection.
 struct H3Conn
     q quic.Conn
+    ## Set once the handshake is done, for request tasks answering early
+    ## data (a replayed first flight never gets there).
+    confirmed Atomic[bool]
     ## Allium's control stream, opened once the handshake is done.
     control int = -1
     ## The QPACK decoder of the client's field sections, and Allium's
@@ -374,14 +393,15 @@ fn h3_datagram(
             )
             u.send_to(d.from, pkt) else return
             return
-        mut q := quic.accept(l, h, d.from, ["h3"], retried, tokens, now) else err
+        port := sh.live.get().plan.ports[index]
+        mut q := quic.accept(l, h, d.from, ["h3"], retried, tokens, port.http3_early, now) else err
             io.eprint("allium: http3: {err.reason}")
             return
-        if sh.live.get().plan.ports[index].http3_bbr
+        if port.http3_bbr
             q.use_bbr()
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
-        conns[key] = H3Conn(q: q, qpack: h3.decoder(h3.TABLE_CAPACITY))
+        conns[key] = H3Conn(q: q, confirmed: Atomic(false), qpack: h3.decoder(h3.TABLE_CAPACITY))
     if conns.contains(key)
         h3_conn_datagram(mut conns[key], mut first_ids, d, now, key, index, sh, out, g)
 
@@ -405,9 +425,9 @@ fn h3_conn_datagram(
         first_ids[cid.hex()] = key
     for cid in old_ids
         first_ids.remove(cid.hex())
-    if hc.q.done and not was_done
+    if (hc.q.done or hc.q.early) and hc.control < 0
         # Every endpoint opens a control stream and sends SETTINGS first
-        # (RFC 9114 6.2.1).
+        # (RFC 9114 6.2.1); with early data, before the handshake is done.
         hc.control = hc.q.open_uni()
         mut first := List[u8]()
         quic.put_varint(mut first, h3.STREAM_CONTROL)
@@ -417,6 +437,13 @@ fn h3_conn_datagram(
         hc.q.send(hc.decoder, quic.varint_bytes(h3.STREAM_QPACK_DECODER), false)
     for ev in hc.q.take_events()
         h3_event(mut hc, ev, key, index, sh, out, g)
+    if hc.q.done and not was_done
+        hc.confirmed.store(true)
+        # The requests that came in 0-RTT and waited can go now.
+        for id in hc.reqs.keys()
+            if r := hc.reqs.get(id)
+                if r.held
+                    h3_progress(mut hc, id, key, index, sh, out, g)
     if hc.decoder >= 0
         acks := hc.qpack.take_out()
         if acks.len() > 0
@@ -573,6 +600,13 @@ fn h3_read(
             hc.bodies.remove(id)
         return
     if fields := r.fields
+        if not hc.q.done and not safe_method(fields)
+            # Early data can be replayed (RFC 8470): this request waits
+            # for the handshake.
+            r.held = true
+            hc.reqs[id] = r
+            return
+        r.held = false
         if is_ws(fields)
             # An extended CONNECT is answered at once: its stream stays open.
             r.sent = true
@@ -600,6 +634,7 @@ fn h3_read(
             index,
             sh,
             H3Sink(out: out, key: key, id: id, go: h3_credit(mut hc, id)),
+            if hc.q.done then none else hc.confirmed,
         ))
     hc.reqs[id] = r
 
@@ -707,6 +742,12 @@ fn h3_uni(
     match f
         h3.H3Frame.Settings(_) => true
         _ => false
+
+## Whether a request's method is safe to repeat, so it may be answered from
+## early data (RFC 9110 9.2.1): GET, HEAD or OPTIONS.
+fn safe_method(fields List[http2.Field]) bool
+    m := fields.find(|f| f.name == ":method") else return false
+    m.value == "GET" or m.value == "HEAD" or m.value == "OPTIONS"
 
 ## Whether a request's fields are an extended CONNECT (RFC 9220 3).
 fn is_ws(fields List[http2.Field]) bool
@@ -917,8 +958,18 @@ fn h3_limit(fields List[http2.Field], peer str, index int, sh Shared) int
 fn h3_too_large(sink H3Sink)
     h3_reply(sink, "POST", msg.error_page(413))
 
-## Answers one request and hands the reply to the loop.
-fn h3_answer(fields List[http2.Field], body bytes, peer str, index int, sh Shared, sink H3Sink)
+## Answers one request and hands the reply to the loop. `early` is the
+## connection's handshake flag when the request came in 0-RTT before the
+## handshake was done.
+fn h3_answer(
+    fields List[http2.Field],
+    body bytes,
+    peer str,
+    index int,
+    sh Shared,
+    sink H3Sink,
+    early Atomic[bool]?,
+)
     live := sh.live.get()
     prepared := h3_prepare(live, fields, peer, index, sh) else err
         h3_reply(sink, "GET", msg.error_page(400))
@@ -934,11 +985,42 @@ fn h3_answer(fields List[http2.Field], body bytes, peer str, index int, sh Share
         h3_reply(sink, req.method, msg.error_page(413))
         return
     req.body = body
+    # A request answered from early data says so to backends (RFC 8470
+    # 5.1), unless the client marked it already.
+    own := is_early(early) and req.header_all("early-data").len() == 0
+    if own
+        req.headers.push(msg.Header(name: "early-data", value: "1"))
     sh.inflight.add(1)
-    reply := answer(ctx, req, t)
+    mut reply := answer(ctx, req, t)
+    if own and reply.status == 425
+        if confirmed := early
+            # Too Early: asked again once the handshake is done (RFC 8470
+            # 5.2), as the client didn't say it understands 425.
+            _ := h3_body(sink, reply.body, true)
+            if h3_wait_confirmed(confirmed)
+                req.headers = req.headers.filter(|h| h.name != "early-data")
+                reply = answer(ctx, req, t)
+            else
+                # Never confirmed: perhaps a replay, so not asked again.
+                reply = msg.error_page(425)
     sent := h3_reply(sink, req.method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
+
+fn is_early(early Atomic[bool]?) bool
+    _ := early else return false
+    true
+
+## Waits until the connection's handshake is done (true), or
+## `H3_CONFIRM_MS` (false).
+fn h3_wait_confirmed(confirmed Atomic[bool]) bool
+    mut waited := 0
+    while not confirmed.load()
+        if waited >= H3_CONFIRM_MS
+            return false
+        time.sleep_ms(H3_TICK_MS)
+        waited += H3_TICK_MS
+    true
 
 ## Sends `r` on stream `id` in HEADERS and DATA frames; returns the body
 ## bytes sent.

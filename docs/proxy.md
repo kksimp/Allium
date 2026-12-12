@@ -240,6 +240,10 @@ without failing the request. A reload keeps the pool.
 - With `forwarded on`, the standard `Forwarded` header (RFC 7239) as well:
   `for=203.0.113.9;proto=https;host="example.com"` appended to any the
   client sent. An IPv6 address is written `for="[2001:db8::1]"`.
+- `Early-Data: 1` on a request answered from HTTP/3 early data, before
+  the client's handshake was done (RFC 8470). A backend that answers
+  `425 Too Early` gets the request again once the handshake is done; see
+  [serving.md](serving.md#https-and-http2).
 - The `header_up` edits: `header_up X-Real-IP {remote_ip}` sets a header,
   `header_up -Cookie` removes one.
 

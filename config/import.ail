@@ -105,7 +105,6 @@ pub NOT_NEEDED := {
     "resolver": "Allium uses the system's DNS resolver",
     "resolver_timeout": "Allium uses the system's DNS resolver",
     "real_ip_recursive": "Allium always reads past trusted addresses",
-    "ssl_early_data": "Allium doesn't accept TLS early data",
     "ssl_session_ticket_key": "Allium rotates its session ticket keys itself",
     "ssl_conf_command": "Allium's TLS is not OpenSSL and takes no OpenSSL commands",
     "msie_padding": "Allium sends no padding for old Internet Explorer versions",
@@ -1422,6 +1421,8 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
             "http2" => out.push(self.mapped(d, ["http2", a[0]]))
             "http3" => out.push(self.mapped(d, ["http3", a[0]]))
             "quic_retry" => out.push(self.mapped(d, ["http3_retry", a[0]]))
+            # Allium takes early data over QUIC only; TLS over TCP never has it.
+            "ssl_early_data" => out.push(self.mapped(d, ["http3_early_data", a[0]]))
             "sub_filter" =>
                 if a.len() == 2
                     out.push(self.mapped(d, ["replace", a[0], a[1]]))

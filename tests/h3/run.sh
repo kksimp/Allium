@@ -4,8 +4,9 @@
 # a static file of 2 MB, several requests at once on one connection,
 # requests whose headers use the QPACK dynamic table, a WebSocket over
 # HTTP/3 (tests/h3/ws.py), key updates started by the client, a client
-# that moves to a new address, Retry, and a request that is still running
-# when the server stops.
+# that moves to a new address, Retry, 0-RTT (early data on a resumed
+# session, refused for a replayed ticket), and a request that is still
+# running when the server stops.
 # Needs python3 with venv and network access to PyPI. Run from the
 # repository root: tests/h3/run.sh
 set -euo pipefail
@@ -25,11 +26,15 @@ head -c 2000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
 port=$(( 20000 + RANDOM % 20000 ))
 back=$((port + 1))
 retry_port=$((port + 2))
+early_port=$((port + 3))
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n    /slow\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
     "$port" "$work" "$work" "$back" "$back" "$work" > "$work/allium.conf"
 # The second port checks every new client's address with a Retry first.
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_retry on\n    respond 200 "after a retry"\n' \
     "$retry_port" "$work" "$work" >> "$work/allium.conf"
+# The third port takes requests in 0-RTT.
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_early_data on\n    /hello\n        respond 200 "hello early"\n    /early-data\n        proxy -> 127.0.0.1:%s\n    /too-early\n        proxy -> 127.0.0.1:%s\n' \
+    "$early_port" "$work" "$work" "$back" "$back" >> "$work/allium.conf"
 "$work/backend" one "127.0.0.1:$back" & bpid=$!
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; kill "$bpid" 2>/dev/null; rm -rf "$work"' EXIT
 "$work/allium" run "$work/allium.conf" 2> "$work/allium.err" & pid=$!
@@ -63,6 +68,20 @@ check "key updates" "$(client --rounds 3 --key-update /big.txt | cut -d' ' -f1,2
 check "connection migration" "$(client --rounds 3 --migrate /hello /big.txt | cut -d' ' -f1,2 | tr '\n' ' ')" "200 13 200 2000000 200 13 200 2000000 moved 200 13 200 2000000 moved "
 # Retry: the handshake starts again with the token, and the request works.
 check "Retry" "$(client_on "$retry_port" --stats / | grep -v '^qpack\|^largest' | tr '\n' ' ')" "200 13 after a retry retries 1 "
+# 0-RTT: the first connection gets a ticket that allows early data; the
+# next sends its requests in 0-RTT and they are answered, a proxied one
+# with Early-Data: 1, and a backend's 425 is asked again after the
+# handshake. The same ticket again is a replay: no early data, the requests
+# go after the handshake.
+check "0-RTT" "$(client_on "$early_port" --zero-rtt 2 /hello /early-data /too-early | tr '\n' ' ')" \
+    "ticket early-data True 200 11 hello early 200 1 1 200 5 later early accepted 200 11 hello early 200 4 none 200 5 later early rejected "
+# A POST in 0-RTT waits for the handshake, so it reaches the backend
+# without Early-Data.
+check "0-RTT POST" "$(client_on "$early_port" --zero-rtt 1 --post 10 /early-data /hello | tr '\n' ' ')" \
+    "ticket early-data True 200 4 none 200 11 hello early early accepted "
+# Without http3_early_data, tickets allow no early data.
+check "no 0-RTT by default" "$(client --zero-rtt 1 /hello | tr '\n' ' ')" \
+    "ticket early-data False 200 13 hello over h3 early rejected "
 # A body over the route's max_body (1 MB by default) gets 413 as soon as
 # it passes the limit, before the request ends, and the client is asked to
 # stop sending; a small one is read.
