@@ -74,6 +74,9 @@ pub fn compress_reply(req msg.Request, c config.Setting, packed files.Cache, mut
     if lm := r.header("last-modified")
         match r.body
             msg.Body.File(_, p, off, n) => key = files.packed_key(p, off, n, lm, pick, level)
+            msg.Body.Data(b) =>
+                if r.file != ""
+                    key = files.packed_key(r.file, 0, b.len(), lm, pick, level)
             _ => key = ""
     mut out := b""
     mut kept := false
@@ -99,6 +102,7 @@ pub fn compress_reply(req msg.Request, c config.Setting, packed files.Cache, mut
         if key != ""
             packed.packed_keep(key, out)
     r.body = msg.Body.Data(out)
+    r.file = ""
     r.length = out.len()
     r.set("content-encoding", pick)
     r.remove("accept-ranges")

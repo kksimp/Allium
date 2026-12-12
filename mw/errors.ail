@@ -53,6 +53,7 @@ fn page_reply(
         text := page_text(mut got) else return orig
         out := fill(text, v, orig.status).to_bytes()
         got.body = msg.Body.Data(out)
+        got.file = ""
         got.length = out.len()
         got.set("content-length", "{out.len()}")
     got.status = orig.status

@@ -25,14 +25,27 @@ BUCKETS := [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 
 ## Counters shared by every connection, kept across reloads.
 pub struct Metrics
-    ## One lock for both maps, so a request takes it once.
+    ## Every counter, by name; a scrape reads these.
     counts Mutex[Counts]
+    ## The same counters' cells, looked up through one of several locks
+    ## picked at random, so requests on different threads seldom wait on
+    ## one another; a miss goes to `counts`. Copies of an `Atomic` share
+    ## its cell, so the stripes count into the same cells.
+    stripes List[Mutex[Counts]]
     started_ms int
+
+## How many stripes `count` spreads requests over.
+STRIPES := 16
 
 struct Counts
     ## `site|code` to request count.
-    codes Map[str, int] = {}
+    codes Map[str, Cell] = {}
     sites Map[str, Hist] = {}
+
+## One counter. (A map of `Atomic` cells is not in AIL's native subset
+## yet; a struct holding one is.)
+struct Cell
+    n Atomic[int]
 
 ## One site's duration histogram and byte count.
 struct Hist
@@ -43,7 +56,11 @@ struct Hist
     bytes Atomic[int]
 
 pub fn new_metrics() Metrics
-    Metrics(counts: Mutex(Counts()), started_ms: time.now_ms())
+    Metrics(
+        counts: Mutex(Counts()),
+        stripes: [Mutex(Counts()) for _ in 0..STRIPES],
+        started_ms: time.now_ms(),
+    )
 
 fn new_hist() Hist
     Hist(
@@ -57,12 +74,18 @@ fn new_hist() Hist
 pub fn count(m Metrics, site str, status int, ms float, sent int)
     key := "{site}|{status}"
     secs := ms / 1000.0
-    # In place, under one lock: nothing is copied and no histogram is made
-    # unless the site is new.
-    with m.counts as mut c
-        c.codes[key] = (c.codes.get(key) else 0) + 1
-        if not c.sites.contains(site)
-            c.sites[site] = new_hist()
+    # In place, under one stripe's lock: nothing is copied, and the shared
+    # lock is taken only the first time a stripe sees a site or a status.
+    with m.stripes[time.mono_ns() % STRIPES] as mut c
+        if not c.codes.contains(key) or not c.sites.contains(site)
+            with m.counts as mut all
+                if not all.codes.contains(key)
+                    all.codes[key] = Cell(n: Atomic(0))
+                if not all.sites.contains(site)
+                    all.sites[site] = new_hist()
+                c.codes[key] = all.codes[key]
+                c.sites[site] = all.sites[site]
+        c.codes[key].n.add(1)
         for i in 0..BUCKETS.len()
             if secs <= BUCKETS[i]
                 c.sites[site].buckets[i].add(1)
@@ -79,7 +102,7 @@ pub fn render(m Metrics, inflight int, reloads int, pool proxy.Pool) str
     codes := counts.codes
     for key in codes.keys().sorted()
         bar := key.rfind("|") else continue
-        n := codes.get(key) else 0
+        n := (codes.get(key) else continue).n.load()
         out.push("allium_requests_total\{site=\"{esc(key.slice(0, bar))}\",code=\"{key.slice(bar + 1, key.len())}\"} {n}")
     sites := counts.sites
     names := sites.keys().sorted()

@@ -191,10 +191,20 @@ fn go(o Options, r msg.Request) msg.Reply
     c.valid.store(60000)
     o.cache = c
     assert_eq(go(o, req("/a.txt", [])).length, 10)
-    # A deploy replaces the file: its new size is sent at once.
+    # A deploy replaces the file. A small file is kept whole, so while its
+    # entry is trusted the old one is sent, with its own length: the length
+    # and the body always come from one reading.
     fs.write_text("{dir}/a.new", "01234")?
     fs.rename("{dir}/a.new", "{dir}/a.txt")?
+    old := go(o, req("/a.txt", []))
+    assert_eq(old.length, 10)
+    match old.body
+        msg.Body.Data(b) => assert_eq(b.len(), 10)
+        _ => unreachable("a small file is sent from memory")
+    # Once the entry is no longer trusted, the new file is sent.
+    c.valid.store(0)
     assert_eq(go(o, req("/a.txt", [])).length, 5)
+    c.valid.store(60000)
     # A missing file stays missing while its entry is trusted...
     assert_eq(go(o, req("/late.txt", [])).status, 404)
     fs.write_text("{dir}/late.txt", "here")?
