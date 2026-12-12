@@ -707,7 +707,9 @@ second). The idle timeout is 30 seconds, or the client's own when it
 asks for less.
 
 Not built yet: 0-RTT. WebSockets over HTTP/3 (RFC 9220) are proxied as
-[proxy.md](proxy.md#over-http2-and-http3) describes. The packet
+[proxy.md](proxy.md#over-http2-and-http3) describes. The same QUIC code
+also runs as a client, for backends that speak HTTP/3
+([proxy.md](proxy.md#http3-backends)). The packet
 protection is checked against RFC 9001's test vectors, Retry against its
 Retry example, and QPACK against RFC 9204's examples; `tests/h3/run.sh`
 tests the server against aioquic, a full HTTP/3 client, including key

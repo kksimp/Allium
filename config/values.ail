@@ -236,7 +236,7 @@ pub CIPHERS := [
     "ECDHE-RSA-CHACHA20-POLY1305",
 ]
 
-pub SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "ws", "wss"]
+pub SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "h3", "ws", "wss"]
 
 ## Whether `s` is written as a URL scheme: a letter, then letters, digits,
 ## `+`, `-` or `.` (RFC 3986), in lower case.
@@ -253,11 +253,11 @@ fn is_scheme_name(s str) bool
 
 fn default_port(scheme str) int
     match scheme
-        "https" | "grpcs" | "wss" => 443
+        "https" | "grpcs" | "wss" | "h3" => 443
         _ => 80
 
 ## A backend: `host:port`, `:port` (this machine), `SCHEME://host[:port][/path]`
-## with scheme http, https, h2c, grpc, grpcs, ws, wss or an extension's,
+## with scheme http, https, h2c, grpc, grpcs, h3, ws, wss or an extension's,
 ## `unix:/path`, `h2c://unix:/path` or `grpc://unix:/path` (HTTP/2 over a
 ## Unix socket), or the name of an upstream.
 pub fn read_target(s str) Target ! str
@@ -271,7 +271,7 @@ pub fn read_target(s str) Target ! str
         scheme := parts[0]
         builtin := SCHEMES.contains(scheme)
         if not builtin and not is_scheme_name(scheme)
-            return "\"{scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, ws or wss"
+            return "\"{scheme}\" is not a scheme Allium proxies to; use http, https, h2c, grpc, grpcs, h3, ws or wss"
         rest := parts[1]
         if sock := rest.strip_prefix("unix:")
             if scheme != "h2c" and scheme != "grpc"

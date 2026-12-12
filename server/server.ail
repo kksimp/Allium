@@ -277,7 +277,7 @@ pub fn not_built(c config.Config) List[str]
         for sv in u.servers
             sc := sv.target.scheme
             if not BACKEND_SCHEMES.contains(sc) and not proxy.is_ext_scheme(sv.target)
-                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c, grpc, grpcs or unix")
+                out.push("{sv.at.file}:{sv.at.line}:{sv.at.col}: \"{sc}\" backends are not built yet; use http, https, h2c, grpc, grpcs, h3 or unix")
     for ch in c.chains
         unbuilt(ch.settings, mut out)
     for st in c.streams
@@ -348,7 +348,7 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
         elif s.name == "protocols" and not s.texts("versions").contains("tls1.3")
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: TLS 1.3 can't be turned off; list it beside tls1.2")
         elif s.name == "proxy" and bad_scheme(s, BACKEND_SCHEMES) != ""
-            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c, grpc, grpcs or unix")
+            out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, BACKEND_SCHEMES)}\" backends are not built yet; use http, https, h2c, grpc, grpcs, h3 or unix")
         elif s.name == "mcp" and bad_scheme(s, ["http", "https"]) != ""
             out.push("{s.at.file}:{s.at.line}:{s.at.col}: \"{bad_scheme(s, ["http", "https"])}\" backends are not built yet; use http or https")
         elif ["fastcgi", "scgi", "uwsgi"].contains(s.name) and bad_scheme(s, [
@@ -360,7 +360,7 @@ fn unbuilt(ss List[config.Setting], mut out List[str])
         unbuilt(s.children, mut out)
 
 ## The backend schemes `proxy` serves.
-BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "unix"]
+BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "h3", "unix"]
 
 ## The first backend scheme of setting `s` that is not in `allowed`, or "".
 @allow("expr.match.3") fn bad_scheme(s config.Setting, allowed List[str]) str
@@ -773,6 +773,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
     nl.pool = proxy.Pool(
         idle: old.pool.idle,
         h2idle: old.pool.h2idle,
+        h3idle: old.pool.h3idle,
         stats: old.pool.stats,
         upstreams: nl.pool.upstreams,
         stop: Atomic(false),

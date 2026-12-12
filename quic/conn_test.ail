@@ -247,3 +247,87 @@ fn test_key() str
     assert_eq(take_unsent(mut st, 10).to_str(), "ghi")
     assert_eq(st.out_len, 0)
     assert_eq(st.out.len(), 0)
+
+## A client connection (`connect`) and a server connection hand each
+## other their datagrams until both are done; how many rounds it took.
+fn shake(mut c Conn, mut s Conn, mut now int, rounds int) int
+    for i in 0..rounds
+        now += 1000
+        for dg in c.poll(now)
+            s.on_datagram(dg, now)
+        now += 1000
+        for dg in s.poll(now)
+            c.on_datagram(dg, now)
+        if c.confirmed and s.done
+            return i
+    rounds
+
+fn client_opts() net.TlsOptions
+    mut o := net.tls_options()
+    o.verify = false
+    o.alpn = ["h3"]
+    o
+
+## Allium's QUIC client and server: the handshake completes (the client
+## checks the ids in the server's transport parameters), HANDSHAKE_DONE
+## confirms it, and a request stream carries data both ways.
+@needs(net.serve) @test fn client_talks_to_server() !
+    certs := [net.TlsCert(cert: test_pem(), key: test_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"]) else err
+        unreachable("{err}")
+    defer l.close()
+    mut c := connect("localhost", client_opts(), "127.0.0.1:4433", 1000)?
+    first := c.poll(1000)
+    assert_eq(first.len(), 1)
+    assert(first[0].len() >= 1200)
+    h := split_datagram(first[0], CID_LEN)?[0]
+    mut s := accept(l, h, "127.0.0.1:5555", ["h3"], none, token_key(), 1000)?
+    s.on_datagram(first[0], 1000)
+    mut now := 2000
+    for dg in s.poll(now)
+        c.on_datagram(dg, now)
+    shake(mut c, mut s, mut now, 10)
+    assert(c.done and c.confirmed and s.done)
+    assert_eq(c.error, "")
+    id := c.open_bidi()
+    assert_eq(id, 0)
+    c.send(id, b"ping", true)
+    shake(mut c, mut s, mut now, 2)
+    evs := s.take_events()
+    assert_eq(evs.len(), 1)
+    assert_eq((evs[0].id, evs[0].data, evs[0].fin), (0, b"ping", true))
+    s.send(id, b"pong", true)
+    shake(mut c, mut s, mut now, 2)
+    got := c.take_events()
+    assert_eq(got.len(), 1)
+    assert_eq((got[0].id, got[0].data, got[0].fin), (0, b"pong", true))
+    assert_eq(c.open_bidi(), 4)
+
+## A Retry is followed: the client sends its ClientHello again with the
+## token, to the Retry's id, and checks retry_source_connection_id.
+@needs(net.serve) @test fn client_follows_a_retry() !
+    certs := [net.TlsCert(cert: test_pem(), key: test_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"]) else err
+        unreachable("{err}")
+    defer l.close()
+    tokens := token_key()
+    peer := "127.0.0.1:5555"
+    mut c := connect("localhost", client_opts(), "127.0.0.1:4433", 1000)?
+    first := c.poll(1000)
+    h := split_datagram(first[0], CID_LEN)?[0]
+    assert(check_token(tokens, h, peer, 1) == none)
+    c.on_datagram(retry_packet(tokens, h, peer, b"retry-id", 1), 1500)
+    again := c.poll(2000)
+    assert_eq(again.len(), 1)
+    assert(again[0].len() >= 1200)
+    h2 := split_datagram(again[0], CID_LEN)?[0]
+    assert_eq(h2.dcid, b"retry-id")
+    retried := check_token(tokens, h2, peer, 2) else unreachable("no token")
+    mut s := accept(l, h2, peer, ["h3"], retried, tokens, 2000)?
+    s.on_datagram(again[0], 2000)
+    mut now := 3000
+    for dg in s.poll(now)
+        c.on_datagram(dg, now)
+    shake(mut c, mut s, mut now, 10)
+    assert_eq(c.error, "")
+    assert(c.confirmed and s.done)

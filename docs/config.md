@@ -248,7 +248,7 @@ proxy /v1/* -> app:8080
 | List | values separated by commas | `gzip, br`, `app1:8080, app2:8080` |
 
 Units are lower case; `10MB` is an error with a hint. A target's scheme is
-`http`, `https`, `h2c`, `grpc`, `grpcs`, `ws` or `wss`, and a host name with no
+`http`, `https`, `h2c`, `grpc`, `grpcs`, `h3`, `ws` or `wss`, and a host name with no
 port needs one (`app.internal:80`) or a scheme (`http://app.internal`), so a
 typo can't silently become an upstream name.
 
