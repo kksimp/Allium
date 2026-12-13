@@ -23,7 +23,7 @@ root="$(cd "$here/.." && pwd)"
 # shellcheck source=versions.env
 . "$here/versions.env"
 
-ALL_ROWS="1 2 3 4 5 9 10 11 16 17 18"
+ALL_ROWS="1 2 3 4 5 8 9 10 11 16 17 18"
 rows="$ALL_ROWS"; only_tools=""; runs=5; duration=30; warmup=5; label="$(hostname -s 2>/dev/null || hostname)"; out=""
 die() { echo "bench: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -52,6 +52,8 @@ row_tools() {
         3) echo "haproxy nginx envoy traefik caddy allium" ;;
         4) echo "haproxy nginx h2o allium" ;;
         5) echo "h2o nginx envoy haproxy allium" ;;
+        # OpenLiteSpeed (v1 spec 7.2) joins when its HTTP/3 listener has a setup here.
+        8) echo "h2o nginx caddy allium" ;;
         9) echo "varnish nginx allium" ;;
         10) echo "nginx h2o caddy allium" ;;
         11) echo "haproxy envoy nginx allium" ;;
@@ -63,7 +65,7 @@ row_tools() {
     esac
 }
 row_kind() {
-    case "$1" in 1 | 2) echo static ;; 3) echo proxy ;; 4 | 5) echo tls ;; 9) echo cache ;; 10) echo gzip ;; 11) echo balance ;; 16) echo llm ;; 17) echo tokens ;; 18) echo mcp ;; esac
+    case "$1" in 1 | 2) echo static ;; 3) echo proxy ;; 4 | 5) echo tls ;; 8) echo quic ;; 9) echo cache ;; 10) echo gzip ;; 11) echo balance ;; 16) echo llm ;; 17) echo tokens ;; 18) echo mcp ;; esac
 }
 row_title() {
     case "$1" in
@@ -72,6 +74,7 @@ row_title() {
         3) echo "Reverse proxy to a minimal upstream, HTTP/1.1, 256 connections" ;;
         4) echo "New TLS 1.3 connections (ECDSA P-256), one request each" ;;
         5) echo "HTTP/2 over TLS, 64 connections x 100 streams" ;;
+        8) echo "HTTP/3 over QUIC, 64 connections x 100 streams" ;;
         9) echo "Proxy cache hit, 1 KB object, 256 connections" ;;
         10) echo "On-the-fly gzip (level 6) of a 100 KB HTML file, 256 connections" ;;
         11) echo "Least-connections balancing across 8 upstreams, 256 connections" ;;
@@ -152,6 +155,22 @@ build_h2o() {
     rm -rf "$ctx"
 }
 
+# Row 8's load tool: h2load with HTTP/3, built once from the release tarballs (bench/images/h2load-h3).
+h3load_image="allium-bench/h2load-h3:$H2LOAD_NGHTTP2-$H2LOAD_NGTCP2"
+build_h3load() {
+    docker image inspect "$h3load_image" >/dev/null 2>&1 && return 0
+    echo "bench: building h2load with HTTP/3 (a few minutes, once)" >&2
+    local ctx="$work/h2load-build"
+    rm -rf "$ctx"; mkdir -p "$ctx/src"
+    curl -fsSL -o "$ctx/src/openssl.tar.gz" "https://github.com/openssl/openssl/releases/download/openssl-$H2LOAD_OPENSSL/openssl-$H2LOAD_OPENSSL.tar.gz"
+    curl -fsSL -o "$ctx/src/nghttp3.tar.xz" "https://github.com/ngtcp2/nghttp3/releases/download/v$H2LOAD_NGHTTP3/nghttp3-$H2LOAD_NGHTTP3.tar.xz"
+    curl -fsSL -o "$ctx/src/ngtcp2.tar.xz" "https://github.com/ngtcp2/ngtcp2/releases/download/v$H2LOAD_NGTCP2/ngtcp2-$H2LOAD_NGTCP2.tar.xz"
+    curl -fsSL -o "$ctx/src/nghttp2.tar.xz" "https://github.com/nghttp2/nghttp2/releases/download/v$H2LOAD_NGHTTP2/nghttp2-$H2LOAD_NGHTTP2.tar.xz"
+    cp "$here/images/h2load-h3/Dockerfile" "$ctx/"
+    docker build -q --network host -t "$h3load_image" "$ctx" >/dev/null
+    rm -rf "$ctx"
+}
+
 # ---------------------------------------------------------------- servers
 PREFIX=allium-bench
 cleanup() { docker ps -aq --filter "name=$PREFIX-" | xargs -r docker rm -f >/dev/null 2>&1 || true; }
@@ -203,7 +222,7 @@ start_tool() {
         nginx:*)
             drun server "$SERVER_CPUS" -v "$here/tools/nginx:/etc/nginx/bench:ro" "$NGINX_IMAGE" \
                 nginx -c "/etc/nginx/bench/$kind.conf" -g "daemon off;" ;;
-        h2o:static | h2o:tls | h2o:gzip)
+        h2o:static | h2o:tls | h2o:gzip | h2o:quic)
             build_h2o; f="$(conf "h2o/$kind.conf")"
             drun server "$SERVER_CPUS" -v "$f:/etc/h2o.conf:ro" "$h2o_image" -c /etc/h2o.conf ;;
         openlitespeed:static)
@@ -213,7 +232,7 @@ start_tool() {
                     c=/usr/local/lsws/conf; cp /bench/httpd_config.conf $c/; mkdir -p $c/vhosts/bench
                     cp /bench/vhconf.conf $c/vhosts/bench/; chown -R lsadm:lsadm $c
                     /usr/local/lsws/bin/lswsctrl start; exec sleep infinity' ;;
-        caddy:static | caddy:proxy | caddy:gzip)
+        caddy:static | caddy:proxy | caddy:gzip | caddy:quic)
             drun server "$SERVER_CPUS" -e GOMAXPROCS="$threads" -v "$here/tools/caddy/$kind.Caddyfile:/etc/caddy/Caddyfile:ro" \
                 "$CADDY_IMAGE" caddy run --config /etc/caddy/Caddyfile --adapter caddyfile ;;
         haproxy:proxy | haproxy:balance | haproxy:tls)
@@ -320,7 +339,7 @@ wait_ready() { # URL NAME: wait up to 30 s for a 200
 row_url() {
     case "$1" in
         2) echo "http://127.0.0.1:8080/100m.bin" ;;
-        4 | 5) echo "https://127.0.0.1:8443/1k.bin" ;;
+        4 | 5 | 8) echo "https://127.0.0.1:8443/1k.bin" ;;
         10) echo "http://127.0.0.1:8080/page.html" ;;
         16 | 17) echo "http://127.0.0.1:8080/v1/chat/completions" ;;
         18) echo "http://127.0.0.1:8080/mcp" ;;
@@ -388,6 +407,9 @@ check_response() {
     case "$row" in
         10) grep -qi '^content-encoding: gzip' "$work/headers.tmp" || echo "response is not gzip-encoded" ;;
         # nginx says X-Cache (its config adds it), Varnish two request ids, Allium Cache-Status (RFC 9211).
+        # Row 8: 100 requests over QUIC must all succeed as HTTP/3; curl above only saw the TCP side.
+        8) docker run --rm --network host "$h3load_image" --alpn-list=h3 -n 100 -c 1 "$url" > "$work/body.tmp" 2>&1
+           grep -q 'Application protocol: h3' "$work/body.tmp" && grep -q ' 100 succeeded' "$work/body.tmp" || echo "no HTTP/3 replies over QUIC" ;;
         9) curl -sk -D - -o /dev/null "$url" | tr -d '\r' | grep -qiE '^x-cache: HIT|^x-varnish: [0-9]+ [0-9]+|^cache-status: allium; hit' || echo "second request was not a cache hit" ;;
     esac
 }
@@ -432,7 +454,7 @@ run_load() {
     load_cmd "$@" || code=$?
     if [ "$code" = 124 ] || [ "$code" = 137 ]; then
         echo "bench: the load tool did not finish within $(($2 + 60)) s; stopped" >&2
-        rm -f "$work/h2load.log"
+        rm -f "$work/h2load.log"; docker rm -f "$PREFIX-load" >/dev/null 2>&1 || true
         [ "$3" = /dev/null ] || echo "errors: 1" >> "$3"
     fi
     return 0
@@ -448,6 +470,12 @@ load_cmd() {
             # h2load prints no percentiles; its log has each request's time in microseconds (third column).
             awk '{ print $3 }' "$work/h2load.log" | sort -n | awk '{ v[NR] = $1 } END { if (NR) { i = int(NR * 0.99); if (i < 1) i = 1; printf "p99_us: %d\n", v[i] } }' >> "$file"
             rm -f "$work/h2load.log" ;;
+        8)
+            # The same load as row 5 over HTTP/3, from the h2load image; its log has the same columns.
+            "${cap[@]}" docker run --rm --name "$PREFIX-load" --network host --cpuset-cpus "$cpus" -v "$work:/work" \
+                "$h3load_image" --alpn-list=h3 -t "$n" -c 64 -m 100 -D "$secs" --log-file /work/h2load.log "$url" > "$file" 2>&1 || return $?
+            awk '{ print $3 }' "$work/h2load.log" | sort -n | awk '{ v[NR] = $1 } END { if (NR) { i = int(NR * 0.99); if (i < 1) i = 1; printf "p99_us: %d\n", v[i] } }' >> "$file"
+            rm -f "$work/h2load.log" ;;
         10) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -H 'Accept-Encoding: gzip' "$url" > "$file" 2>&1 ;;
         16) "${cap[@]}" taskset -c "$cpus" "$aiload" stream "$url" 1000 "$secs" 64 > "$file" 2>&1 ;;
         17) "${cap[@]}" taskset -c "$cpus" wrk -t "$n" -c 256 -d "${secs}s" --timeout 10s --latency -s "$here/tools/wrk/keys.lua" "$url" > "$file" 2>&1 ;;
@@ -458,6 +486,7 @@ load_cmd() {
 
 # ---------------------------------------------------------------- run
 aiload=""
+if [[ " $rows " == *" 8 "* ]]; then build_h3load || die "could not build h2load with HTTP/3"; fi
 if [[ " $rows " == *" 16 "* || " $rows " == *" 18 "* ]]; then
     aiload="$(ail_bin aiload bench/aiload/aiload.ail)" || die "could not build bench/aiload"
 fi
@@ -477,6 +506,7 @@ mkdir -p "$out"
     echo "runs: $runs x ${duration}s after ${warmup}s warm-up"
     echo "wrk: $(wrk -v 2>&1 | head -n 1)"
     echo "h2load: $(h2load --version 2>&1 | head -n 1)"
+    [[ " $rows " != *" 8 "* ]] || echo "h2load_h3: $(docker run --rm "$h3load_image" --version 2>&1 | head -n 1) (ngtcp2 $H2LOAD_NGTCP2, nghttp3 $H2LOAD_NGHTTP3, OpenSSL $H2LOAD_OPENSSL)"
     echo "allium: $(git -C "$root" rev-parse --short HEAD)"
     grep -E '^[A-Z_]+=' "$here/versions.env" | sed 's/=/: /'
 } > "$out/meta.txt"

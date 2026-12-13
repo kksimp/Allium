@@ -128,13 +128,20 @@ pub fn fastcgi(
     file, name, info := match sc
         Script.Run(f, n, i) => (f, n, i)
         _ => return msg.error_page(404)
-    g := group_of(pool, h)
+    params := cgi_params(req, h, s, v, file, name, info)
+    i := cached_group(pool, h)
+    if i >= 0
+        # In parameter position the cached group is lent, not copied.
+        return cgi_to(pool, pool.gtab[i], req, params, h.name)
+    cgi_to(pool, group_of(pool, h), req, params, h.name)
+
+## `fastcgi` to the servers of group `g`.
+fn cgi_to(pool Pool, g Group, req msg.Request, params List[(str, str)], proto str) msg.Reply
     if g.backends.len() == 0
         return msg.error_page(502)
     left := circuit_open(pool, g)
     if left > 0
         return circuit_reply(left)
-    params := cgi_params(req, h, s, v, file, name, info)
     retries := int_opt(g.opts, "retries", "int", g.backends.len() - 1)
     mut tried := List[str]()
     mut last := 502
@@ -144,7 +151,7 @@ pub fn fastcgi(
         b := choose(pool, g, req, tried) else break
         tried.push(b.key)
         began := time.mono_ns()
-        mut r := attempt_cgi(pool, g, b, req, params, h.name) else err
+        mut r := attempt_cgi(pool, g, b, req, params, proto) else err
             note_failure(pool, g, b)
             last = if err.status == 504 then 504 else 502
             if not err.retry

@@ -140,13 +140,24 @@ pub fn new_pool(plan route.Plan) Pool
 ## changes as answers come, so it is made per request instead.
 fn cache_groups(mut p Pool, list List[config.Setting])
     for st in list
-        if st.name == "proxy" and not discovers(p, st)
+        if HANDLERS.contains(st.name) and not discovers(p, st)
             k := pos_key(st.at)
             if not p.gidx.contains(k)
                 p.gidx[k] = p.gtab.len()
                 p.gtab.push(group_of(p, st))
                 p.gsrc.push(st)
         cache_groups(mut p, st.children)
+
+## The settings whose backends form a group (`group_of`).
+HANDLERS := {"proxy", "fastcgi", "scgi", "uwsgi"}
+
+## Whether the group of proxy setting `h` has `stream_requests on`, read
+## from the cached group when there is one: no group is made or copied.
+pub fn stream_requests_on(pool Pool, h config.Setting) bool
+    i := cached_group(pool, h)
+    if i >= 0
+        return bool_opt(pool.gtab[i].opts, "stream_requests", false)
+    bool_opt(group_of(pool, h).opts, "stream_requests", false)
 
 ## Whether proxy setting `h` sends to an upstream with `discover` lines.
 @allow("expr.match.3") fn discovers(p Pool, h config.Setting) bool
