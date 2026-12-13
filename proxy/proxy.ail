@@ -236,13 +236,7 @@ pub fn forward(
     forward_to(pool, group_of(pool, h), req, s, v)
 
 ## `forward` to the backends of group `g`.
-fn forward_to(
-    pool Pool,
-    g Group,
-    req msg.Request,
-    s List[config.Setting],
-    v route.Vars,
-) msg.Reply
+fn forward_to(pool Pool, g Group, req msg.Request, s List[config.Setting], v route.Vars) msg.Reply
     if g.backends.len() == 0
         return proxy_error(req, 502)
     left := circuit_open(pool, g)
