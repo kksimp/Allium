@@ -22,6 +22,12 @@ pub struct Ctx
     pub ai ai.State
     ## The open-file cache of static files (files/cache.ail).
     pub files files.Cache
+    ## Per route of the plan (by `Chosen.id`): the options of its `files`
+    ## handler and where that handler is written (`files_of`), so a request
+    ## does not read them from the settings again. A route without one has
+    ## a position of line 0.
+    pub files_opts List[files.Options] = []
+    pub files_at List[config.Pos] = []
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -136,6 +142,7 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
         return msg.error_page(if ctx.port.tls then 421 else 404)
     v := route.Vars(
         req: req,
+        route: t.chosen.id,
         captures: t.chosen.captures,
         root: text_setting(ctx.plan.routes[t.chosen.id], "root", "path", ""),
     )
@@ -359,7 +366,11 @@ fn run_handler(
     match handler.name
         "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)
-        "files" => files.serve_with(req, files_options(ctx, s, handler), v, ctx.files)
+        "files" =>
+            if v.route >= 0 and v.route < ctx.files_at.len() and ctx.files_at[v.route] == handler.at
+                files.serve_with(req, ctx.files_opts[v.route], v, ctx.files)
+            else
+                files.serve_with(req, files_options(ctx, s, handler), v, ctx.files)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
         "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
@@ -423,6 +434,24 @@ fn redirect_to(st config.Setting, req msg.Request, v route.Vars, keep bool) msg.
     msg.redirect(code, "{req.scheme()}://{to}{req.target}")
 
 ## The options of a `files` handler from the settings in force.
+## Fills in `ctx.files_opts` and `ctx.files_at` from its plan.
+pub fn with_files(mut ctx Ctx)
+    mut opts := List[files.Options]()
+    mut at := List[config.Pos]()
+    for s in ctx.plan.routes
+        mut found := false
+        for st in s
+            if st.name == "files"
+                opts.push(files_options(ctx, s, st))
+                at.push(st.at)
+                found = true
+                break
+        if not found
+            opts.push(files.Options(root: ""))
+            at.push(config.Pos())
+    ctx.files_opts = opts
+    ctx.files_at = at
+
 fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Options
     mut root := text_setting(s, "root", "path", ".")
     if h.has("path")

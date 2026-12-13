@@ -1132,7 +1132,12 @@ fn conn_ctx(live Live, index int, sh Shared) Ctx
 
 ## Fills in `live.ctxs`, once the pool it shares with them is final.
 fn with_ctxs(mut live Live, sh Shared)
-    live.ctxs = [conn_ctx(live, i, sh) for i in 0..live.plan.ports.len()]
+    mut ctxs := List[Ctx]()
+    for i in 0..live.plan.ports.len()
+        mut ctx := conn_ctx(live, i, sh)
+        with_files(mut ctx)
+        ctxs.push(ctx)
+    live.ctxs = ctxs
 
 fn serve_h1_with(
     conn net.Conn,

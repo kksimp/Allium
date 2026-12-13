@@ -8,6 +8,8 @@ pub struct Vars
     pub captures List[str] = []
     pub root str = ""
     pub request_id str = ""
+    ## The route's id in the plan (`Chosen.id`), or -1 when not known.
+    pub route int = -1
 
 ## `t` with each placeholder replaced. An unknown placeholder is left as
 ## written, so a typo shows in the output rather than vanishing (the

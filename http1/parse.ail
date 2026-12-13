@@ -261,8 +261,18 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
     if hash := raw_path.find("#")
         return bad(400, "fragment in the request target")
     req.path = normalize(raw_path)?
+    # The fields the checks below need, in one pass over the headers.
+    mut hosts := List[str]()
+    mut tes := List[str]()
+    mut cls := List[str]()
+    for h in req.headers
+        if h.name == "host"
+            hosts.push(h.value)
+        elif h.name == "transfer-encoding"
+            tes.push(h.value)
+        elif h.name == "content-length"
+            cls.push(h.value)
     # Host (RFC 9112 3.2): exactly one in HTTP/1.1.
-    hosts := req.header_all("host")
     if hosts.len() > 1
         return bad(400, "more than one Host header")
     if version == "HTTP/1.1" and hosts.len() == 0 and host_from_target == ""
@@ -272,8 +282,6 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
         == 1 then hosts[0] else ""
     req.host = host_name(host_text)?
     # Framing (RFC 9112 6.1-6.3).
-    tes := req.header_all("transfer-encoding")
-    cls := req.header_all("content-length")
     mut framing := Framing.NoBody
     if tes.len() > 0
         if cls.len() > 0
@@ -357,6 +365,8 @@ fn valid_port(s str) bool
 pub fn normalize(raw str) str ! Bad
     if not raw.starts_with("/")
         return bad(400, "the path does not start with /")
+    if plain_path(raw)
+        return raw
     decoded := percent_decode(raw) else return bad(400, "malformed percent-encoding in the path")
     mut segs := List[str]()
     parts := decoded.split("/")
@@ -375,6 +385,28 @@ pub fn normalize(raw str) str ! Bad
     if trailing
         out = "{out}/"
     out
+
+## Whether `raw` (which starts with `/`) is already normal: no escape, no
+## empty segment but a trailing one, and no `.` or `..` segment. Most
+## paths are, and `normalize` then gives them back as they are.
+fn plain_path(raw str) bool
+    b := raw.to_bytes()
+    n := b.len()
+    mut seg := 1
+    for i in 1..n + 1
+        c := if i < n then b[i] else 47
+        if c == 37
+            return false
+        if c == 47
+            len := i - seg
+            if len == 0 and i < n
+                return false
+            if len == 1 and b[seg] == 46
+                return false
+            if len == 2 and b[seg] == 46 and b[seg + 1] == 46
+                return false
+            seg = i + 1
+    true
 
 fn hexval(c u8) int
     if c >= 48 and c <= 57
