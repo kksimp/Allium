@@ -1197,20 +1197,26 @@ fn h1_rounds(
     peer := on.peer
     # The body being streamed for the request in hand (`stream_requests`).
     mut uploads := List[ref Uploading]()
+    # The `Date` value, made again only when the second changes.
+    mut date_sec := -1
+    mut date := ""
     while not sh.stopping.load()
-        mut hs := next
-        next = []
-        if hs.len() == 0
+        if next.len() == 0
             got := rd.next_head(live.limits) else err
                 refuse(conn, err, sh, live, peer, index)
                 break
             h0 := got else break
+            next.push(h0)
             if sh.version.load() != ver
                 ver = sh.version.load()
-                next.push(h0)
                 return true
-            hs.push(h0)
-        h := hs[0]
+        # Taken out of the list, not copied out of it.
+        h := next.pop() else break
+        next = []
+        framing := h.framing
+        expect_continue := h.expect_continue
+        keep_alive := h.keep_alive
+        # The last use of `h`: the request is moved out of it, not copied.
         mut req := h.req
         req.peer = peer
         req.tls = ctx.port.tls
@@ -1223,25 +1229,25 @@ fn h1_rounds(
         req.country = mw.country_of(live.geo, req.remote_ip())
         begin_trace(mut req, live.plan.global)
         t := target_of(ctx, req)
-        if h.framing != http1.Framing.NoBody
-            if h.expect_continue
+        if framing != http1.Framing.NoBody
+            if expect_continue
                 # A body declared over the limit gets its 413 instead of a
                 # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
                 # client is still sending, and Windows resets the
                 # connection, losing the 413, when it closes with data unread.
-                if over := declared_over(h.framing, max_body(t, live))
+                if over := declared_over(framing, max_body(t, live))
                     refuse(conn, over, sh, live, peer, index)
                     break
                 http1.send_continue(conn) else break
             rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
             if streams_requests(t, live)
-                st := start_upload(rd, h.framing, max_body(t, live)) else err
+                st := start_upload(rd, framing, max_body(t, live)) else err
                     refuse(conn, err, sh, live, peer, index)
                     break
                 uploads.push(st)
-                req.upload = upload_of(st, h.framing)
+                req.upload = upload_of(st, framing)
             else
-                req.body = rd.read_body(h.framing, max_body(t, live)) else err
+                req.body = rd.read_body(framing, max_body(t, live)) else err
                     refuse(conn, err, sh, live, peer, index)
                     break
         if live.h2c[index] and uploads.len() == 0
@@ -1252,7 +1258,7 @@ fn h1_rounds(
         mut reply := challenge(sh, req) else answer(ctx, req, t)
         if alt := alt_svc(ctx.port)
             reply.headers.push(alt)
-        mut keep := h.keep_alive and not sh.stopping.load()
+        mut keep := keep_alive and not sh.stopping.load()
         for st in uploads
             # The connection goes on only if the body was read to its end.
             if st.bs.done
@@ -1262,12 +1268,11 @@ fn h1_rounds(
         uploads = []
         if reply.length < 0 and req.version == "HTTP/1.0"
             keep = false
-        x := http1.Exchange(
-            method: req.method,
-            version: req.version,
-            keep_alive: keep,
-            date: msg.http_date(time.now_ms()),
-        )
+        now := time.now_ms()
+        if now / 1000 != date_sec
+            date_sec = now / 1000
+            date = msg.http_date(now)
+        x := http1.Exchange(method: req.method, version: req.version, keep_alive: keep, date: date)
         sent := http1.write_reply(conn, reply, x) else err
             sh.inflight.add(-1)
             if tun := reply.tunnel

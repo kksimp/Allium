@@ -86,9 +86,13 @@ pub fn count(m Metrics, site str, status int, ms float, sent int)
                 c.codes[key] = all.codes[key]
                 c.sites[site] = all.sites[site]
         c.codes[key].n.add(1)
-        for i in 0..BUCKETS.len()
-            if secs <= BUCKETS[i]
-                c.sites[site].buckets[i].add(1)
+        # Only the first bucket that holds the time counts it; `render` adds
+        # them up, so a request costs one counter here, not one per bucket.
+        mut i := 0
+        while i < BUCKETS.len() and secs > BUCKETS[i]
+            i += 1
+        if i < BUCKETS.len()
+            c.sites[site].buckets[i].add(1)
         c.sites[site].sum_us.add((ms * 1000.0).to_int())
         c.sites[site].count.add(1)
         c.sites[site].bytes.add(sent)
@@ -111,8 +115,11 @@ pub fn render(m Metrics, inflight int, reloads int, pool proxy.Pool) str
     for name in names
         h := sites.get(name) else continue
         l := esc(name)
+        # Each bucket counts the requests no earlier bucket holds (`count`).
+        mut upto := 0
         for i in 0..BUCKETS.len()
-            out.push("allium_request_duration_seconds_bucket\{site=\"{l}\",le=\"{BUCKETS[i]}\"} {h.buckets[i].load()}")
+            upto += h.buckets[i].load()
+            out.push("allium_request_duration_seconds_bucket\{site=\"{l}\",le=\"{BUCKETS[i]}\"} {upto}")
         out.push("allium_request_duration_seconds_bucket\{site=\"{l}\",le=\"+Inf\"} {h.count.load()}")
         out.push("allium_request_duration_seconds_sum\{site=\"{l}\"} {h.sum_us.load().to_float() / 1000000.0}")
         out.push("allium_request_duration_seconds_count\{site=\"{l}\"} {h.count.load()}")

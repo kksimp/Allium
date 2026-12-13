@@ -1,0 +1,1 @@
+On-the-fly gzip (level 6) of a 100 KB HTML file, 256 connections
