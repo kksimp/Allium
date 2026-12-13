@@ -15,79 +15,217 @@ pub struct RespHead
 
 ## The bytes of a request head.
 pub fn request_head(method str, target str, headers List[msg.Header]) bytes
-    mut s := List[u8]()
-    s.push_bytes("{method} {target} HTTP/1.1\r\n".to_bytes())
+    # The pieces joined once: one string, not two per header.
+    mut parts := List[str]()
+    parts.reserve(4 + 4 * headers.len())
+    parts.push(method)
+    parts.push(" ")
+    parts.push(target)
+    parts.push(" HTTP/1.1\r\n")
     for h in headers
-        s.push_bytes("{h.name}: {h.value}\r\n".to_bytes())
-    s.push_bytes(b"\r\n")
-    bytes.from_list(s)
+        parts.push(h.name)
+        parts.push(": ")
+        parts.push(h.value)
+        parts.push("\r\n")
+    parts.push("\r\n")
+    parts.join("").to_bytes()
 
 ## Reads a response head. `method` is the request's, since a response to
 ## HEAD has no body whatever its headers say (RFC 9112 6.3).
+##
+## One pass over `head` by index: no list of lines, and a header name that
+## is one of `KNOWN` costs no allocation (this runs once per proxied
+## request).
 pub fn parse_response(head bytes, method str) RespHead ! Bad
-    # Found by fuzzing: the head checks are those of a request, whose
-    # failures are 400s that name the request.
-    ls := lines_of(head) else err
-        return bad(502, "{err.message.replace("request head", "response head")} from the backend")
-    if ls.len() == 0
+    n := head.len()
+    # The status line: `HTTP/1.x SP 3DIGIT [SP reason]`.
+    mut e := 0
+    while e < n and head[e] != 10
+        if head[e] == 0
+            return bad(502, "NUL in the response head from the backend")
+        if head[e] == 13 and (e + 1 >= n or head[e + 1] != 10)
+            return bad(502, "bare CR in the response head from the backend")
+        e += 1
+    if n == 0
         return bad(502, "empty response from the backend")
-    line := ls[0].to_str() else return bad(502, "malformed status line from the backend")
+    le := if e > 0 and head[e - 1] == 13 then e - 1 else e
+    line := head[0..le].to_str() else return bad(502, "malformed status line from the backend")
     if not line.starts_with("HTTP/1.")
         return bad(502, "the backend did not answer HTTP/1.x")
-    parts := line.split(" ", 3)
-    if parts.len() < 2 or parts[1].len() != 3
+    sp := head.find(b" ") else return bad(502, "malformed status line from the backend")
+    if sp + 4 > le or (sp + 4 < le and head[sp + 4] != 32)
         return bad(502, "malformed status line from the backend")
-    status := parts[1].to_int() else return bad(502, "malformed status code from the backend")
-    if status < 100 or status > 999
+    mut status := 0
+    for k in sp + 1..sp + 4
+        c := head[k]
+        if c < 48 or c > 57
+            return bad(502, "malformed status code from the backend")
+        status = status * 10 + (c - 48).to_int()
+    if status < 100
         return bad(502, "malformed status code from the backend")
     mut headers := List[msg.Header]()
-    for k in 1..ls.len()
-        l := ls[k]
-        if l.len() == 0
+    mut close := false
+    mut te := ""
+    mut tes := 0
+    mut cl := -1
+    mut cls := 0
+    mut at := e + 1
+    while at < n
+        # One field line, from `at` to `lf` (or the end).
+        mut lf := at
+        mut colon := -1
+        while lf < n and head[lf] != 10
+            c := head[lf]
+            if c == 13 and (lf + 1 >= n or head[lf + 1] != 10)
+                return bad(502, "bare CR in the response head from the backend")
+            if c == 0
+                return bad(502, "NUL in the response head from the backend")
+            if colon < 0 and c == 58
+                colon = lf
+            lf += 1
+        end := if lf > at and head[lf - 1] == 13 then lf - 1 else lf
+        next := lf + 1
+        if end == at
+            at = next
             continue
-        if l[0] == 32 or l[0] == 9
+        if head[at] == 32 or head[at] == 9
             return bad(502, "obsolete line folding from the backend")
-        colon := l.find(b":") else return bad(502, "malformed header from the backend")
-        nb := l[0..colon]
-        if not is_token(nb)
+        if colon < 0 or colon >= end
+            return bad(502, "malformed header from the backend")
+        if colon == at
             return bad(502, "malformed header name from the backend")
-        for c in l[colon + 1..]
+        for k in at..colon
+            if not tchar(head[k])
+                return bad(502, "malformed header name from the backend")
+        mut vs := colon + 1
+        mut ve := end
+        for k in vs..ve
+            c := head[k]
             if (c < 32 and c != 9) or c == 127
                 return bad(502, "control character in a header from the backend")
-        headers.push(msg.Header(name: nb.text().to_lower(), value: l[colon + 1..].text().trim()))
+        while vs < ve and (head[vs] == 32 or head[vs] == 9)
+            vs += 1
+        while ve > vs and (head[ve - 1] == 32 or head[ve - 1] == 9)
+            ve -= 1
+        name := known_name(head, at, colon) else head[at..colon].text().to_lower()
+        value := if ve > vs then head[vs..ve].text() else ""
+        if name == "connection"
+            if msg.token_in(value, "close")
+                close = true
+        elif name == "transfer-encoding"
+            te = if tes == 0 then value else "{te},{value}"
+            tes += 1
+        elif name == "content-length"
+            for part in value.split(",")
+                k := content_length(part.trim()) else return bad(
+                    502,
+                    "malformed Content-Length from the backend",
+                )
+                if cl >= 0 and k != cl
+                    return bad(502, "conflicting Content-Length from the backend")
+                cl = k
+            cls += 1
+        headers.push(msg.Header(name: name, value: value))
+        at = next
     mut r := RespHead(status: status, headers: headers, framing: Framing.NoBody)
-    r.keep_alive = not line.starts_with("HTTP/1.0") and not has_close(headers)
+    r.keep_alive = not line.starts_with("HTTP/1.0") and not close
     if method == "HEAD" or status < 200 or status == 204 or status == 304
         return r
-    tes := [h.value for h in headers if h.name == "transfer-encoding"]
-    cls := [h.value for h in headers if h.name == "content-length"]
-    if tes.len() > 0
-        last := tes.join(",").split(",").last() else ""
+    if tes > 0
+        last := te.split(",").last() else ""
         if last.trim().to_lower() != "chunked"
             r.until_close = true
             r.keep_alive = false
             return r
         r.framing = Framing.Chunked
         return r
-    if cls.len() > 0
-        mut n := -1
-        for v in cls
-            for part in v.split(",")
-                k := content_length(part.trim()) else return bad(
-                    502,
-                    "malformed Content-Length from the backend",
-                )
-                if n >= 0 and k != n
-                    return bad(502, "conflicting Content-Length from the backend")
-                n = k
-        r.framing = if n > 0 then Framing.Length(n) else Framing.NoBody
+    if cls > 0
+        r.framing = if cl > 0 then Framing.Length(cl) else Framing.NoBody
         return r
     r.until_close = true
     r.keep_alive = false
     r
 
-fn has_close(headers List[msg.Header]) bool
-    headers.any(|h| h.name == "connection" and msg.token_in(h.value, "close"))
+## The lower-case name of the header field at `head[a..b]` when it is one
+## that backends send on most replies, as a constant: no allocation. The
+## bytes are compared a word at a time with ASCII case folded (`| 0x20`
+## maps only `A`-`Z` onto letters among token characters, and leaves `-`).
+fn known_name(head bytes, a int, b int) str?
+    n := b - a
+    if n == 4
+        if head.u32_le(a).bit_or(538976288) == 1702125924
+            return "date"
+        if head.u32_le(a).bit_or(538976288) == 1734440037
+            return "etag"
+        if head.u32_le(a).bit_or(538976288) == 2037539190
+            return "vary"
+    if n == 6
+        if head.u32_le(a).bit_or(538976288) == 1987208563
+            and head.u16_le(a + 4).bit_or(8224) == 29285
+            return "server"
+    if n == 7
+        if head.u32_le(a).bit_or(538976288) == 1768978533
+            and head.u16_le(a + 4).bit_or(8224) == 25970
+            and head[a + 6].to_int().bit_or(32) == 115
+            return "expires"
+    if n == 8
+        if head.u32_le(a).bit_or(538976288) == 1633906540
+            and head.u32_le(a + 4).bit_or(538976288) == 1852795252
+            return "location"
+    if n == 10
+        if head.u32_le(a).bit_or(538976288) == 1852731235
+            and head.u32_le(a + 4).bit_or(538976288) == 1769235301
+            and head.u16_le(a + 8).bit_or(8224) == 28271
+            return "connection"
+        if head.u32_le(a).bit_or(538976288) == 1885693291
+            and head.u32_le(a + 4).bit_or(538976288) == 1768710445
+            and head.u16_le(a + 8).bit_or(8224) == 25974
+            return "keep-alive"
+        if head.u32_le(a).bit_or(538976288) == 762602867
+            and head.u32_le(a + 4).bit_or(538976288) == 1802465123
+            and head.u16_le(a + 8).bit_or(8224) == 25961
+            return "set-cookie"
+    if n == 12
+        if head.u32_le(a).bit_or(538976288) == 1953394531
+            and head.u32_le(a + 4).bit_or(538976288) == 762605157
+            and head.u32_le(a + 8).bit_or(538976288) == 1701869940
+            return "content-type"
+    if n == 13
+        if head.u32_le(a).bit_or(538976288) == 1953718636
+            and head.u32_le(a + 4).bit_or(538976288) == 1685024045
+            and head.u32_le(a + 8).bit_or(538976288) == 1701406313
+            and head[a + 12].to_int().bit_or(32) == 100
+            return "last-modified"
+        if head.u32_le(a).bit_or(538976288) == 1701012321
+            and head.u32_le(a + 4).bit_or(538976288) == 1915581552
+            and head.u32_le(a + 8).bit_or(538976288) == 1701277281
+            and head[a + 12].to_int().bit_or(32) == 115
+            return "accept-ranges"
+        if head.u32_le(a).bit_or(538976288) == 1751343459
+            and head.u32_le(a + 4).bit_or(538976288) == 1868770661
+            and head.u32_le(a + 8).bit_or(538976288) == 1869771886
+            and head[a + 12].to_int().bit_or(32) == 108
+            return "cache-control"
+    if n == 14
+        if head.u32_le(a).bit_or(538976288) == 1953394531
+            and head.u32_le(a + 4).bit_or(538976288) == 762605157
+            and head.u32_le(a + 8).bit_or(538976288) == 1735288172
+            and head.u16_le(a + 12).bit_or(8224) == 26740
+            return "content-length"
+    if n == 16
+        if head.u32_le(a).bit_or(538976288) == 1953394531
+            and head.u32_le(a + 4).bit_or(538976288) == 762605157
+            and head.u32_le(a + 8).bit_or(538976288) == 1868787301
+            and head.u32_le(a + 12).bit_or(538976288) == 1735289188
+            return "content-encoding"
+    if n == 17
+        if head.u32_le(a).bit_or(538976288) == 1851880052
+            and head.u32_le(a + 4).bit_or(538976288) == 1919247987
+            and head.u32_le(a + 8).bit_or(538976288) == 1668179245
+            and head.u32_le(a + 12).bit_or(538976288) == 1852400751
+            and head[a + 16].to_int().bit_or(32) == 103
+            return "transfer-encoding"
+    none
 
 @test fn response_heads()
     r := parse_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\n".to_bytes(), "GET")?
@@ -98,6 +236,18 @@ fn has_close(headers List[msg.Header]) bool
     assert_eq(c.framing, Framing.Chunked)
     h := parse_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_bytes(), "HEAD")?
     assert_eq(h.framing, Framing.NoBody)
+    m := parse_response(
+        "HTTP/1.1 200 OK\r\nCONTENT-length:  7 \r\nX-Up: A\r\nConnection: Close\r\nETag:\r\n\r\n".to_bytes(),
+        "GET",
+    )?
+    assert_eq(m.framing, Framing.Length(7))
+    assert(not m.keep_alive)
+    assert_eq(m.headers[0], msg.Header(name: "content-length", value: "7"))
+    assert_eq(m.headers[1], msg.Header(name: "x-up", value: "A"))
+    assert_eq(m.headers[3], msg.Header(name: "etag", value: ""))
+    assert_eq(resp_status("HTTP/1.1 200 OK\r\nA: b\rc\r\n\r\n"), 502)
+    assert_eq(resp_status("HTTP/1.1 20x OK\r\n\r\n"), 502)
+    assert_eq(resp_status("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n"), 200)
     e := parse_response("HTTP/1.0 200 OK\r\n\r\n".to_bytes(), "GET")?
     assert(e.until_close)
     assert(not e.keep_alive)

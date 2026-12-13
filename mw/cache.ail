@@ -124,10 +124,13 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
         if e.body.len() <= cache_size(c) / ENTRY_SHARE
             keep(cache, c, key, e)
         got = e
-    r := reply_of(got, now)
+    # Marked in place: a copy of the reply costs as much as the lookup.
+    mut r := reply_of(got, now)
     if got.fresh_until > now
-        return Found.Fresh(key, with_status(r, "hit"))
-    Found.Stale(key, with_status(r, "fwd=stale"))
+        r.set("cache-status", "allium; hit")
+        return Found.Fresh(key, r)
+    r.set("cache-status", "allium; fwd=stale")
+    Found.Stale(key, r)
 
 ## Marks `key` as being fetched. False when another request already is.
 pub fn begin_fill(cache Cache, key str) bool
