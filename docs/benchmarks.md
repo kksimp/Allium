@@ -51,6 +51,13 @@ to add a sticky-session cookie or a cache status.
 | 9 | Proxy cache hit | 55,000 | 55,000 req/s | 34 µs, unchanged |
 | 11 | Least-connections balancing | 20,500 | 25,800 req/s | 90 → 72 µs |
 
+HTTP/3 requests no longer copy the configuration. Each request copied it
+twice (once to find the route's body limit when its headers arrived, once
+to answer it) and built a context of its own, a third copy of the route
+plan. Now the HTTP/3 loop copies the configuration once, and again after a
+reload, and requests read it and the port's shared context in place, as
+HTTP/1.1 and HTTP/2 requests do.
+
 What remains is mostly the AIL runtime. Garbage collection takes about a
 fifth of the proxy row's CPU (with a heap goal of 256 MB, `AIL_GC_GOAL_MB`,
 the same build needs 18% less CPU per request), each wait for a socket
