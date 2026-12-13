@@ -54,6 +54,12 @@ H3_CONFIRM_MS := 10000
 ## and the replies of request tasks.
 H3_TICK_MS := 5
 
+## How often, in microseconds, the loop runs every connection's timers and
+## sending (loss and probe timers, pacing, WebSocket tunnels, the idle
+## timeout). In between, a datagram or a reply runs only its own connection,
+## so a busy port does not visit every connection for every datagram.
+H3_SWEEP_US := 1000
+
 ## A reply's body goes to the loop a piece at a time (at most 64 KiB from
 ## a file), and only while less than this much of it waits unsent on its
 ## stream, with at most `H3_CREDITS` pieces on the way: a large reply is
@@ -208,6 +214,7 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
     mut ver := sh.version.load()
     mut env := h3_env(sh.live.get(), index, sh)
     mut resets := Resets()
+    mut swept := 0
     # When the server stops, connections get a GOAWAY, finish the requests
     # they have, and close; the server waits for them within its grace.
     mut draining := false
@@ -226,8 +233,10 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
             io.eprint("allium: http3: {err}")
             break
         now := time.mono_ns() / 1000
+        # The connections that have something new: a datagram or a reply.
+        mut touched := Map[str, bool]()
         if d := got
-            h3_datagram(
+            fed := h3_datagram(
                 u,
                 l,
                 index,
@@ -244,6 +253,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 mut resets,
                 not draining,
             )
+            if fed != ""
+                touched[fed] = true
         # Replies from request tasks.
         while true
             piece := out.try_recv() else break
@@ -251,12 +262,19 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
             # a copy of it would copy every request body it holds.
             if conns.contains(piece.conn)
                 h3_piece(mut conns[piece.conn], piece)
+                touched[piece.conn] = true
             elif tun := piece.tun
                 ws_drop(tun)
         mut gone := List[str]()
-        for key in conns.keys()
-            if h3_tick(mut conns[key], u, now, draining)
-                gone.push(key)
+        if got == none or now - swept >= H3_SWEEP_US or draining
+            swept = now
+            for key in conns.keys()
+                if h3_tick(mut conns[key], u, now, draining)
+                    gone.push(key)
+        else
+            for key in touched.keys()
+                if conns.contains(key) and h3_tick(mut conns[key], u, now, draining)
+                    gone.push(key)
         for key in gone
             if hc := conns.get(key)
                 h3_end_credits(hc)
@@ -329,6 +347,10 @@ fn h3_tick(mut hc H3Conn, u net.Udp, now int, draining bool) bool
         hc.q.close(h3.H3_NO_ERROR, "")
     for dg in hc.q.poll(now)
         u.send_to(hc.q.peer, dg) else break
+    # Requests whose streams are done with: nothing more comes for them.
+    for id in hc.q.take_retired()
+        hc.reqs.remove(id)
+        hc.bodies.remove(id)
     for pr in hc.q.take_probes()
         u.send_to(pr.0, pr.1) else break
     if not hc.q.closed
@@ -358,10 +380,10 @@ fn h3_datagram(
     retry_all bool,
     mut resets Resets,
     accepting bool,
-)
-    hs := quic.split_datagram(d.data, quic.CID_LEN) else return
+) str
+    hs := quic.split_datagram(d.data, quic.CID_LEN) else return ""
     if hs.len() == 0
-        return
+        return ""
     h := hs[0]
     mut key := h.dcid.hex()
     if not conns.contains(key)
@@ -371,8 +393,8 @@ fn h3_datagram(
         if h.version != quic.VERSION_1
             # Another version: say which one Allium speaks (RFC 9000 6).
             if d.data.len() >= 1200
-                u.send_to(d.from, quic.version_negotiation(h.dcid, h.scid)) else return
-            return
+                u.send_to(d.from, quic.version_negotiation(h.dcid, h.scid)) else return ""
+            return ""
         if h.kind == quic.Kind.OneRtt
             # A packet for a connection Allium no longer has: a Stateless
             # Reset tells the client at once (RFC 9000 10.3).
@@ -382,12 +404,12 @@ fn h3_datagram(
             r := quic.stateless_reset(tokens, h.dcid, d.data.len())
             if r.len() > 0 and resets.left > 0
                 resets.left -= 1
-                u.send_to(d.from, r) else return
-            return
+                u.send_to(d.from, r) else return ""
+            return ""
         # Only a client's first Initial, padded to 1200 bytes, opens one,
         # and none while the server stops.
         if h.kind != quic.Kind.Initial or d.data.len() < 1200 or not accepting
-            return
+            return ""
         # Retry (RFC 9000 8.1.2): an Initial with a token Allium made for
         # this address is validated; without one, the client gets a Retry
         # first when the port asks for it or many handshakes are pending.
@@ -400,19 +422,21 @@ fn h3_datagram(
                 crypto.random_bytes(quic.CID_LEN),
                 now / 1000,
             )
-            u.send_to(d.from, pkt) else return
-            return
+            u.send_to(d.from, pkt) else return ""
+            return ""
         port := env.live.plan.ports[index]
         mut q := quic.accept(l, h, d.from, ["h3"], retried, tokens, port.http3_early, now) else err
             io.eprint("allium: http3: {err.reason}")
-            return
+            return ""
         if port.http3_bbr
             q.use_bbr()
         key = q.scid.hex()
         first_ids[h.dcid.hex()] = key
         conns[key] = H3Conn(q: q, confirmed: Atomic(false), qpack: h3.decoder(h3.TABLE_CAPACITY))
-    if conns.contains(key)
-        h3_conn_datagram(mut conns[key], mut first_ids, d, now, key, index, sh, env, out, g)
+    if not conns.contains(key)
+        return ""
+    h3_conn_datagram(mut conns[key], mut first_ids, d, now, key, index, sh, env, out, g)
+    key
 
 ## The work of h3_datagram on connection `hc`.
 fn h3_conn_datagram(

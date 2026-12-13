@@ -171,6 +171,8 @@ pub struct Conn
     ## end out of order), so late data on them opens nothing.
     gone_below int = 0
     gone Map[int, bool] = {}
+    ## Streams retired since the last `take_retired`.
+    retired_new List[int] = []
     events List[Event] = []
     peer_params Params
     ## Flow control: the peer's limit on all stream data Allium sends and
@@ -972,6 +974,7 @@ fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! Qui
 ## its frames, which need no stream.
 fn Conn.retire(mut self, id int)
     self.streams.remove(id)
+    self.retired_new.push(id)
     self.gone[id] = true
     while self.gone.contains(self.gone_below)
         self.gone.remove(self.gone_below)
@@ -1107,6 +1110,14 @@ pub fn Conn.forget(mut self, id int)
     if st := self.streams.get(id)
         if st.out_len == 0 and (st.fin_sent or st.closed)
             self.streams.remove(id)
+
+## The request streams retired since the last call (server side): their
+## replies went out and their requests were read, so the application can
+## drop what it kept for them.
+pub fn Conn.take_retired(mut self) List[int]
+    out := self.retired_new
+    self.retired_new = []
+    out
 
 ## The stream data that arrived since the last call.
 pub fn Conn.take_events(mut self) List[Event]
