@@ -129,6 +129,20 @@ fn is_token(b bytes) bool
 ## Reads a head (as `head_end` found it) into a `Head`, checking every rule
 ## above. `tls` and `port` describe the connection, `peer` the client.
 pub fn parse_head(head bytes, lim Limits) Head ! Bad
+    mut h := blank_head()
+    parse_into(head, lim, mut h)?
+    h
+
+## A head with nothing in it yet, for `parse_into` to fill.
+pub fn blank_head() Head
+    Head(
+        req: msg.Request(method: "", target: "", path: "/", query: "", version: ""),
+        framing: Framing.NoBody,
+    )
+
+## `parse_head` into `h`, a `blank_head`: the request is built where the
+## caller reads it, so it is never copied (a struct built from a local is).
+pub fn parse_into(head bytes, lim Limits, mut h Head) ! Bad
     if head.len() > lim.max_head
         return bad(431, "request head too large")
     # Where each line starts and ends (without its line end), as `lines_of`
@@ -160,7 +174,9 @@ pub fn parse_head(head bytes, lim Limits) Head ! Bad
         return bad(400, "malformed version")
     method := mb.to_str() else return bad(400, "malformed method")
     target := tb.to_str() else return bad(400, "request target is not UTF-8")
-    mut headers := List[msg.Header]()
+    h.req.method = method
+    h.req.target = target
+    h.req.version = version
     for k in 1..nl - 1
         a := at[2 * k]
         e := at[2 * k + 1]
@@ -182,10 +198,10 @@ pub fn parse_head(head bytes, lim Limits) Head ! Bad
                 return bad(400, "control character in a header value")
         name := nb.text().to_lower()
         value := head[colon + 1..e].text().trim()
-        headers.push(msg.Header(name: name, value: value))
-        if headers.len() > lim.max_headers
+        h.req.headers.push(msg.Header(name: name, value: value))
+        if h.req.headers.len() > lim.max_headers
             return bad(431, "too many header fields")
-    finish(method, target, version, headers)
+    finish(mut h)?
 
 ## The lines of a head as `lines_of` splits them, as start and end indexes
 ## (two per line, the end before any CR), with the same refusals.
@@ -224,15 +240,10 @@ pub fn fields_over(headers List[msg.Header], lim Limits) Bad?
     none
 
 ## The checks that need the whole head, and the request they give.
-fn finish(method str, target str, version str, headers List[msg.Header]) Head ! Bad
-    mut req := msg.Request(
-        method: method,
-        target: target,
-        path: "/",
-        query: "",
-        version: version,
-        headers: headers,
-    )
+fn finish(mut h Head) ! Bad
+    method := h.req.method
+    target := h.req.target
+    version := h.req.version
     # The target: origin-form, absolute-form or `*` (RFC 9112 3.2).
     mut host_from_target := ""
     mut raw := target
@@ -257,21 +268,21 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
         raw = if slash == none then "/" else after.slice(slash else 0, after.len())
     q := raw.find("?")
     raw_path := if q == none then raw else raw.slice(0, q else 0)
-    req.query = if q == none then "" else raw.slice((q else 0) + 1, raw.len())
+    h.req.query = if q == none then "" else raw.slice((q else 0) + 1, raw.len())
     if hash := raw_path.find("#")
         return bad(400, "fragment in the request target")
-    req.path = normalize(raw_path)?
+    h.req.path = normalize(raw_path)?
     # The fields the checks below need, in one pass over the headers.
     mut hosts := List[str]()
     mut tes := List[str]()
     mut cls := List[str]()
-    for h in req.headers
-        if h.name == "host"
-            hosts.push(h.value)
-        elif h.name == "transfer-encoding"
-            tes.push(h.value)
-        elif h.name == "content-length"
-            cls.push(h.value)
+    for f in h.req.headers
+        if f.name == "host"
+            hosts.push(f.value)
+        elif f.name == "transfer-encoding"
+            tes.push(f.value)
+        elif f.name == "content-length"
+            cls.push(f.value)
     # Host (RFC 9112 3.2): exactly one in HTTP/1.1.
     if hosts.len() > 1
         return bad(400, "more than one Host header")
@@ -280,7 +291,7 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
     host_text := if host_from_target
         != "" then host_from_target elif hosts.len()
         == 1 then hosts[0] else ""
-    req.host = host_name(host_text)?
+    h.req.host = host_name(host_text)?
     # Framing (RFC 9112 6.1-6.3).
     mut framing := Framing.NoBody
     if tes.len() > 0
@@ -309,14 +320,16 @@ fn finish(method str, target str, version str, headers List[msg.Header]) Head ! 
             framing = Framing.Length(n)
     # Expect (RFC 9110 10.1.1).
     mut cont := false
-    if e := req.header("expect")
+    if e := h.req.header("expect")
         if e.to_lower() != "100-continue"
             return bad(417, "unsupported expectation")
         cont = version == "HTTP/1.1"
-    mut keep := req.has_token("connection", "keep-alive")
+    mut keep := h.req.has_token("connection", "keep-alive")
     if version == "HTTP/1.1"
-        keep = not req.has_token("connection", "close")
-    Head(req: req, framing: framing, expect_continue: cont, keep_alive: keep)
+        keep = not h.req.has_token("connection", "close")
+    h.framing = framing
+    h.expect_continue = cont
+    h.keep_alive = keep
 
 ## A Content-Length value: digits only, at most 18 of them.
 fn content_length(s str) int?

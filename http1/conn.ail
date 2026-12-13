@@ -83,6 +83,13 @@ pub fn Reader.next_head(mut self, lim Limits) Head? ! Bad
     h := parse_head(head, lim)?
     h
 
+## `next_head` into `h`, a `blank_head` (`parse_into`); false when the client
+## closed the connection between requests.
+pub fn Reader.read_head(mut self, lim Limits, mut h Head) bool ! Bad
+    head := self.head_bytes(lim.max_head, true)? else return false
+    parse_into(head, lim, mut h)?
+    true
+
 ## The bytes of the next head (up to and including its blank line), or none
 ## when the peer closed the connection before sending any. Leading empty
 ## lines are skipped when `skip_blank`.

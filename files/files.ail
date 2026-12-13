@@ -253,51 +253,56 @@ fn serve_path(req msg.Request, o Options, c Cache, p str, redirect_dirs bool) ms
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
 fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
-    ctype := type_with(f0.path, o.types, o.default_type)
-    mut f := f0
-    mut encoding := ""
     if o.precompressed
         if pick := neighbour(req, f0, c)
-            encoding = pick.0
-            f = pick.1
+            return send_as(req, o, f0.path, pick.1, pick.0)
+    send_as(req, o, f0.path, f0, "")
+
+## The reply for the file `f`, the one asked for at `path` or a compressed
+## neighbour of it in `encoding`. The reply is made first and its headers
+## pushed into it: a reply built from a local list would copy the list.
+fn send_as(req msg.Request, o Options, path str, f Found, encoding str) msg.Reply
+    ctype := type_with(path, o.types, o.default_type)
     etag := "\"{f.mtime.to_hex()}-{f.size.to_hex()}{encoding}\""
     lm := if f.modified != "" then f.modified else msg.http_date(f.mtime)
-    mut headers := List[msg.Header]()
-    headers.push(msg.Header(name: "content-type", value: ctype))
-    headers.push(msg.Header(name: "last-modified", value: lm))
+    mut r := msg.Reply(status: 200)
+    r.headers.push(msg.Header(name: "content-type", value: ctype))
+    r.headers.push(msg.Header(name: "last-modified", value: lm))
     if o.etag
-        headers.push(msg.Header(name: "etag", value: etag))
-    headers.push(msg.Header(name: "accept-ranges", value: "bytes"))
+        r.headers.push(msg.Header(name: "etag", value: etag))
+    r.headers.push(msg.Header(name: "accept-ranges", value: "bytes"))
     if o.precompressed
-        headers.push(msg.Header(name: "vary", value: "Accept-Encoding"))
+        r.headers.push(msg.Header(name: "vary", value: "Accept-Encoding"))
     if encoding != ""
-        headers.push(msg.Header(name: "content-encoding", value: encoding))
-    headers.extend(o.extra)
+        r.headers.push(msg.Header(name: "content-encoding", value: encoding))
+    if o.extra.len() > 0
+        r.headers.extend(o.extra)
     # Preconditions (RFC 9110 13.2.2), in order.
     if im := req.header("if-match")
         if not etag_matches(im, etag, true)
-            return msg.Reply(status: 412, headers: headers)
+            r.status = 412
+            return r
     elif ius := req.header("if-unmodified-since")
         if t := msg.parse_http_date(ius)
             if f.mtime / 1000 * 1000 > t
-                return msg.Reply(status: 412, headers: headers)
+                r.status = 412
+                return r
     if inm := req.header("if-none-match")
         if etag_matches(inm, etag, false)
-            return msg.Reply(status: 304, headers: headers)
+            r.status = 304
+            return r
     elif ims := req.header("if-modified-since")
         if t := msg.parse_http_date(ims)
             if f.mtime / 1000 * 1000 <= t
-                return msg.Reply(status: 304, headers: headers)
+                r.status = 304
+                return r
+    r.handler = "files"
     if f.kept and req.header("range") == none
         # Kept whole by the open-file cache: no descriptor to open.
-        return msg.Reply(
-            status: 200,
-            headers: headers,
-            body: msg.Body.Data(f.body),
-            length: f.size,
-            handler: "files",
-            file: f.path,
-        )
+        r.body = msg.Body.Data(f.body)
+        r.length = f.size
+        r.file = f.path
+        return r
     fd := fs.fd_open(f.path, 0) else err
         return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)
     # Ranges (RFC 9110 14), only when If-Range (if any) still holds.
@@ -307,28 +312,23 @@ fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
             if rs := parse_ranges(rh, f.size)
                 if rs.len() == 0
                     fs.fd_close(fd)
-                    mut r := msg.error_page(416)
-                    r.set("content-range", "bytes */{f.size}")
-                    return r
+                    mut e := msg.error_page(416)
+                    e.set("content-range", "bytes */{f.size}")
+                    return e
                 if rs.len() == 1
                     a, b := rs[0]
-                    mut hs := headers
-                    hs.push(msg.Header(name: "content-range", value: "bytes {a}-{b}/{f.size}"))
-                    return msg.Reply(
-                        status: 206,
-                        headers: hs,
-                        body: msg.Body.File(fd: fd, path: f.path, offset: a, length: b - a + 1),
-                        length: b - a + 1,
-                        handler: "files",
-                    )
-                return multipart(headers, fd, f, rs, ctype)
-    msg.Reply(
-        status: 200,
-        headers: headers,
-        body: msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size),
-        length: f.size,
-        handler: "files",
-    )
+                    r.status = 206
+                    r.headers.push(msg.Header(
+                        name: "content-range",
+                        value: "bytes {a}-{b}/{f.size}",
+                    ))
+                    r.body = msg.Body.File(fd: fd, path: f.path, offset: a, length: b - a + 1)
+                    r.length = b - a + 1
+                    return r
+                return multipart(r.headers, fd, f, rs, ctype)
+    r.body = msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size)
+    r.length = f.size
+    r
 
 ## A `multipart/byteranges` reply for several ranges.
 fn multipart(headers0 List[msg.Header], fd int, f Found, rs List[(int, int)], ctype str) msg.Reply
