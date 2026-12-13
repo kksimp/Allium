@@ -248,7 +248,7 @@ The converted file says what nginx did, even where Allium's defaults differ.
 | `limit_req_zone`, `limit_req`, `limit_req_status` | `limit RATE per ip burst N nodelay status 503` |
 | `allow`, `deny` | `allow`, `deny` |
 | `auth_basic`, `auth_basic_user_file` | `auth basic FILE realm "..."` |
-| `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols`, `ciphers` (only the suites Allium has; OpenSSL aliases such as `HIGH` are dropped), `ocsp`, `client_ca` |
+| `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_stapling`, `ssl_client_certificate`, `ssl_verify_client` | `tls` with `cert`, `key`, `protocols` (only for `TLSv1.3` alone: Allium offers TLS 1.2 and 1.3 by default), `ciphers` (only the suites Allium has; OpenSSL aliases such as `HIGH` are dropped), `ocsp`, `client_ca` |
 | `http2`, `http3`, `quic_retry`, `ssl_early_data` | `http2`, `http3`, `http3_retry`, `http3_early_data` (early data over QUIC only) |
 | `client_max_body_size` | `max_body` |
 | `keepalive_timeout`, `client_header_timeout`, `client_body_timeout`, `send_timeout` | `idle_timeout`, `header_timeout`, `read_timeout`, `write_timeout` |

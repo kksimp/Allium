@@ -34,7 +34,7 @@ allium: allium.conf uses settings this build of Allium can't serve yet
 | Area | Built | Not built yet |
 |---|---|---|
 | Protocols | HTTP/1.0 and HTTP/1.1 (keep-alive, pipelining, chunked bodies, `100 Continue`), HTTP/2 over TLS and cleartext (h2c with prior knowledge or by `Upgrade`), WebSocket proxying, h2c, gRPC (cleartext and over TLS) and gRPC-Web backends, streamed request bodies (`stream_requests`), PROXY protocol headers from a load balancer, on plain and TLS ports (`proxy_protocol on`), HTTP/3 (`http3 on`, new) with session resumption and 0-RTT (`http3_early_data`), WebSocket over HTTP/2 and HTTP/3 (extended CONNECT, new) | |
-| TLS | TLS 1.3, TLS 1.2 on request, many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
+| TLS | TLS 1.3 and TLS 1.2 (`protocols tls1.3` for 1.3 only), many certificates chosen by SNI, ECDSA and RSA, session resumption, certificate files, automatic certificates (HTTP-01, TLS-ALPN-01, and DNS-01 for wildcards through Cloudflare, RFC 2136, deSEC, DigitalOcean, Route 53 or a command of your own), client certificates (`client_ca`), OCSP stapling, on-demand certificates guarded by an `ask` URL, a local CA for `localhost`, IP addresses and `tls internal`, TLS to backends (`tls_verify`, `tls_ca`, `tls_server_name`, client certificates) | |
 | Sites and routes | hosts, wildcards and catch-all ports; exact, prefix, pattern and `when` routes; `rewrite`; `chain` blocks and `use` | |
 | Handlers | `files`, `respond`, `redirect`, `proxy`, `mcp`, `fastcgi`, `scgi`, `uwsgi`, `stream` blocks (TCP and UDP), backends on Unix sockets | |
 | Middleware | `allow`, `deny`, `allow_countries`, `deny_countries` (`geoip`), `methods`, `maintenance`, `replace`, `trusted_proxies`, `crawlers`, `auth`, `limit`, `tokens`, `cors`, `rewrite`, `cache` (in memory and on disk, and `semantic` for model replies), `errors`, `header`, `expires`, `hsts`, `compress` | |
@@ -528,8 +528,11 @@ Its certificate comes from one of two places:
 Every site on one port shares its listener, and each connection gets the
 certificate for the name the client asks for (SNI); ECDSA and RSA
 certificates for the same names serve clients of both kinds. TLS 1.3 is
-always on. TLS 1.2 (ECDHE with AEAD ciphers only) is added with
-`protocols tls1.2, tls1.3` in a `tls` block. Sessions resume from tickets.
+always on, and TLS 1.2 (ECDHE with AEAD ciphers only) is offered too, as
+nginx and Caddy do, so older clients can connect. `protocols tls1.3` in a
+`tls` block turns TLS 1.2 off; since every site on a port shares its
+listener, TLS 1.2 stays on while any site on the port keeps it. Sessions
+resume from tickets.
 
 `ciphers` in a `tls` block lists the cipher suites the port accepts, in
 Allium's order of preference: the client gets the first one listed that it
@@ -539,7 +542,6 @@ is refused.
 ```
 example.com
     tls
-        protocols tls1.2, tls1.3
         ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256, ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384
 ```
 

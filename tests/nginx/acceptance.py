@@ -902,7 +902,8 @@ def render_example(n, work, env):
         ("stream :6432", f"stream :{env['port6432']}"),
         ("stream :53", f"stream :{env['port53']}"),
         # Config 1 uses automatic HTTPS on ports 80 and 443; the test brings its own certificate.
-        ("    tls\n", f"    tls\n        cert {w}/ssl/example.com.pem\n        key {w}/ssl/example.com.key\n"),
+        ("example.com, www.example.com\n",
+         f"example.com, www.example.com\n    tls {w}/ssl/example.com.pem {w}/ssl/example.com.key\n"),
     ]
     for i, b in ((11, "b1"), (12, "b2"), (13, "b3")):
         if b in env["backends"]:

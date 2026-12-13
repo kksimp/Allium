@@ -20,10 +20,7 @@ https://www.example.com
         min_size 20b
 
 https://example.com
-    tls
-        cert /etc/ssl/example.com.pem
-        key /etc/ssl/example.com.key
-        protocols tls1.2, tls1.3
+    tls /etc/ssl/example.com.pem /etc/ssl/example.com.key
     http2 on
     header Strict-Transport-Security max-age=31536000
     root /srv/example.com

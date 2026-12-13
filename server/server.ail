@@ -910,7 +910,7 @@ fn open_port(c config.Config, port route.Port, auto List[AutoCert], standin bool
     l.start_tls(certs, alpn) else err
         l.close()
         return "can't listen with TLS on {addr}: {err}"
-    if wants_tls12(c)
+    if wants_tls12(c, port)
         l.allow_tls12(true) else err
             return "can't allow TLS 1.2: {err}"
     if port.ciphers.len() > 0
@@ -965,13 +965,17 @@ fn h2c_on(c config.Config, port route.Port) bool
                 return true
     false
 
-## Whether any `tls` block lists `tls1.2` in `protocols`.
-fn wants_tls12(c config.Config) bool
+## Whether TLS 1.2 is offered on `port`: it is by default, as nginx and
+## Caddy do, and is left out only when every site on the port lists
+## `protocols` without `tls1.2`.
+fn wants_tls12(c config.Config, port route.Port) bool
     for s in c.sites
-        if t := s.setting("tls")
-            if p := config.find(t.children, "protocols")
-                if p.texts("versions").contains("tls1.2")
-                    return true
+        if not s.addresses.any(|a| a.port == port.port)
+            continue
+        t := s.setting("tls") else return true
+        p := config.find(t.children, "protocols") else return true
+        if p.texts("versions").contains("tls1.2")
+            return true
     false
 
 ## The certificates of a TLS port: files read from disk, ones the local CA

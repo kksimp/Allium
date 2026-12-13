@@ -154,7 +154,7 @@ fn valid(r Imported) str
     text := "server \{ listen 443 ssl; server_name a.test; ssl_certificate /etc/letsencrypt/live/a.test/fullchain.pem; ssl_certificate_key /etc/letsencrypt/live/a.test/privkey.pem; include /etc/letsencrypt/options-ssl-nginx.conf; ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem; root /srv; }\n"
     r := convert_nginx(text, "site.conf", true)?
     out := valid(r)
-    assert(out.contains("protocols tls1.2, tls1.3"))
+    assert(not out.contains("protocols"))
     assert(out.contains("ciphers ECDHE-ECDSA-AES128-GCM-SHA256,"))
     assert_eq(r.unmapped.len(), 0)
 

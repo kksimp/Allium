@@ -1393,7 +1393,9 @@ fn Converter.body(mut self, dirs List[NDir], ctx str, prefix str, ssl bool) List
                         vs.push("tls1.3")
                     else
                         self.drop(d, "Allium does not offer {p}, which is insecure")
-                if vs.len() > 0
+                if vs.len() == 2
+                    self.drop(d, "Allium offers TLS 1.2 and 1.3 by default")
+                elif vs.len() > 0
                     tls_kids.push(self.mapped(d, cat(["protocols"], commas(vs))))
             "ssl_ciphers" =>
                 # Only the suites Allium's TLS has; OpenSSL's aliases (HIGH,

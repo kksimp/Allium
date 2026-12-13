@@ -568,7 +568,7 @@ once in a block unless it adds to a list (`header`, `limit`, `redirect`,
 |---|---|---|---|
 | `cert` | `cert PATH` | a tls block | The certificate chain file (PEM). |
 | `key` | `key PATH` | a tls block | The private key file (PEM). |
-| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered: TLS 1.3 always, TLS 1.2 when listed. |
+| `protocols` | `protocols tls1.2\|tls1.3...` | a tls block | The TLS versions offered: both by default; TLS 1.3 is always on, so tls1.3 alone turns TLS 1.2 off. |
 | `ciphers` | `ciphers NAMES...` | a tls block | The cipher suites accepted (TLS 1.3, TLS 1.2 or both), in Allium's order of preference. |
 | `client_ca` | `client_ca PATH [optional]` | a tls block | Require (or with optional, request) client certificates signed by this CA. |
 | `ocsp` | `ocsp on\|off` | a tls block | Staple OCSP responses (on by default). |
