@@ -800,7 +800,7 @@ expect "site proxy protocol missing" "$(code "http://127.0.0.1:$ppp/")" "000"
 # ssl proxy_protocol`), on a site over HTTP/1.1 and HTTP/2 and on a stream.
 P="https://localhost:$ppt/"
 expect "tls proxy protocol" "$(curl_ --http1.1 --haproxy-clientip 198.51.100.9 --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" "$P")" "198.51.100.9"
-expect "tls proxy protocol h2" "$(curl_ --http2 --haproxy-clientip 198.51.100.10 --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" -w ' %{http_version}' "$P")" "198.51.100.10 2"
+need h2 need pem expect "tls proxy protocol h2" "$(curl_ --http2 --haproxy-clientip 198.51.100.10 --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" -w ' %{http_version}' "$P")" "198.51.100.10 2"
 expect "tls proxy protocol missing" "$(code --cacert "$work/cert.pem" --resolve "localhost:$ppt:127.0.0.1" "$P")" "000"
 expect "stream tls proxy protocol" "$(curl_ --haproxy-clientip 198.51.100.11 --cacert "$work/cert.pem" --resolve "localhost:$st7:127.0.0.1" "https://localhost:$st7/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
 expect "stream tls" "$(curl_ --cacert "$work/cert.pem" --resolve "localhost:$st3:127.0.0.1" "https://localhost:$st3/x" | grep -o '"name":"[a-z]*"')" '"name":"one"'
@@ -990,7 +990,7 @@ eq=$((base + 33))
 ec=$((base + 34))
 # Windows has no SIGHUP: there the reloads go through the admin API
 # (`allium reload`), and a log in use can't be renamed, so no rotation.
-ea=$((base + 44))
+ea=$((base + 46))
 errconf() { printf 'global\n    error_log %s/%s level %s\n%s\n127.0.0.1:%s\n    respond 200 "logged"\n\nhttps://localhost:%s\n    tls\n        cert %s/cert.pem\n        key %s/key.pem\n        ciphers TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256\n    respond 200 "ciphered"\n' "$work" "$1" "$2" "${windows:+    admin 127.0.0.1:$ea
 }" "$eq" "$ec" "$work" "$work" > "$work/errlog.conf"; }
 errreload() { if [ -n "$windows" ]; then .build/allium reload "$work/errlog.conf" >/dev/null; else kill -HUP "$epid"; fi; }

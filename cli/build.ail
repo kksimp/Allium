@@ -174,8 +174,9 @@ fn is_source(dir str) bool
 
 ## The AIL compiler: `--ail`, else the one the source pins (through
 ## `tools/ail.sh --path`, which needs bash, so not on Windows), else an AIL
-## checkout in `AIL_ROOT`, beside the source (`../ail`) or in the cache
-## `tools/ail.sh` fills, else `ail` on `PATH`. On Windows a checkout's
+## checkout in `AIL_ROOT` or `AIL_SRC`, beside the source (`../ail`) or in
+## the cache `tools/ail.sh` fills (`%LOCALAPPDATA%\allium\ail` on Windows,
+## where `tools/ail.ps1` fills it), else `ail` on `PATH`. On Windows a checkout's
 ## command is `ail.cmd`, the wrapper of `ail.ps1` that a program can start.
 fn ail_command(given str, src str) str?
     if given != ""
@@ -191,7 +192,12 @@ fn ail_command(given str, src str) str?
     mut roots := List[str]()
     if r := env.get("AIL_ROOT")
         roots.push(r)
+    if r := env.get("AIL_SRC")
+        roots.push(r)
     roots.push("{path.dir(src)}/ail")
+    if windows
+        if l := env.get("LOCALAPPDATA")
+            roots.push("{l}/allium/ail")
     if h := env.home()
         roots.push("{h}/.cache/allium/ail")
     for r in roots
