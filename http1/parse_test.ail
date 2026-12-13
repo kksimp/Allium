@@ -106,6 +106,13 @@ fn status_of(text str) int
     assert_eq(norm_status("/a%zz"), 400)
     assert_eq(norm_status("/.."), 400)
 
+@test fn plain_paths_are_given_back_as_they_are()
+    for p in ["/", "/a", "/a/", "/a/b.txt", "/.well-known/x", "/a..b/c.", "/..a/"]
+        assert(plain_path(p))
+        assert_eq(normalize(p)?, p)
+    for p in ["//", "/a//b", "/a/./b", "/a/.", "/a/..", "/a%20b", "/./"]
+        assert(not plain_path(p))
+
 @test fn limits_are_enforced()
     long := "GET /{"a".repeat(9000)} HTTP/1.1\r\nHost: a\r\n\r\n"
     assert_eq(status_of(long), 414)

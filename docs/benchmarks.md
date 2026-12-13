@@ -112,6 +112,13 @@ and the shared caches; and a cached small file keeps its `Last-Modified`
 value. Row 5 stays at about 4,400 req/s until
 [kksimp/ail#2560](https://github.com/kksimp/ail/issues/2560) is fixed.
 
+The third round took row 1 to 84,805 req/s
+([batch 3](../bench/results/2026-12-13-cloud-1212a/batch3/summary.md)): a
+path that is already normal (no escapes, no empty, `.` or `..` segments) is
+used as it is, the request's headers are read in one pass for `Host` and
+framing, and each route's `files` options are built once per configuration
+instead of for every request.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
