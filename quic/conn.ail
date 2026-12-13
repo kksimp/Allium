@@ -166,6 +166,11 @@ pub struct Conn
     tls net.QuicTls
     spaces List[Space]
     streams Map[int, Stream] = {}
+    ## Server side: the request streams answered and forgotten, as every
+    ## id below `gone_below` and the ones above it in `gone` (requests can
+    ## end out of order), so late data on them opens nothing.
+    gone_below int = 0
+    gone Map[int, bool] = {}
     events List[Event] = []
     peer_params Params
     ## Flow control: the peer's limit on all stream data Allium sends and
@@ -936,6 +941,9 @@ fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! Qui
             return qerr(STREAM_STATE_ERROR, "a request stream opened by the server")
         # A request stream Allium is done with.
         return
+    if not self.client and (id & 3) == 0 and self.retired(id)
+        # A request Allium answered and forgot; this is a late copy.
+        return
     mut st := self.streams.get(id) else self.open_peer(id)?
     if st.closed
         return
@@ -953,7 +961,25 @@ fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! Qui
     if self.data_read > self.max_data_local - CONN_WINDOW / 2
         self.max_data_local = self.data_read + CONN_WINDOW
         self.spaces[APP].queue.push(Frame.MaxData(self.max_data_local))
+    if done and st.fin_sent and st.out_len == 0 and not self.client and (id & 3) == 0
+        # The reply went out before the request ended.
+        self.retire(id)
+        return
     self.streams[id] = st
+
+## Forgets request stream `id` (server side): its reply went out and its
+## request was read whole. A lost packet of the reply is sent again from
+## its frames, which need no stream.
+fn Conn.retire(mut self, id int)
+    self.streams.remove(id)
+    self.gone[id] = true
+    while self.gone.contains(self.gone_below)
+        self.gone.remove(self.gone_below)
+        self.gone_below += 4
+
+## Whether request stream `id` was retired.
+fn Conn.retired(self, id int) bool
+    id < self.gone_below or self.gone.contains(id)
 
 ## A stream the client opens by sending on it.
 fn Conn.open_peer(mut self, id int) Stream ! QuicError
@@ -1219,9 +1245,9 @@ pub fn Conn.poll(mut self, now int) List[bytes]
 ## window at once, so a bottleneck's queue isn't overrun. The budget grows with time up to one `PACE_BURST_US`
 ## worth (at least ten datagrams), which the server loop's wake-ups need.
 fn Conn.refill_pacer(mut self, now int)
-    rec := self.spaces[APP].rec
-    srtt := if rec.rtt.smoothed > 0 then rec.rtt.smoothed else INITIAL_RTT_US
-    rate := rec.pace(srtt)
+    smoothed := self.spaces[APP].rec.rtt.smoothed
+    srtt := if smoothed > 0 then smoothed else INITIAL_RTT_US
+    rate := self.spaces[APP].rec.pace(srtt)
     # Bytes per PACE_BURST_US.
     burst_rate := rate * PACE_BURST_US / srtt
     mut cap := burst_rate
@@ -1270,8 +1296,8 @@ fn Conn.datagram(mut self, now int) bytes
     mut initial_eliciting := false
     mut any_eliciting := false
     for sp in 0..3
-        s := self.spaces[sp]
-        if s.discarded or s.tx == none
+        # Read in place: a copy of the space would copy its sent packets.
+        if self.spaces[sp].discarded or self.spaces[sp].tx == none
             continue
         overhead := self.overhead(sp)
         left := room - used - overhead
@@ -1377,42 +1403,54 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
             return (Frame.Stream(id: id, offset: off, data: data[0..n], fin: false), Frame.Stream(id: id, offset: off + n, data: data[n..data.len()], fin: fin))
         _ => (none, f)
 
-## Adds new stream data, round the streams, within `left` bytes.
+## Adds new stream data, round the streams, within `left` bytes. Each
+## stream is read in place, and only one with data to send is changed, so
+## a packet costs no copy of the streams that have nothing to send.
 fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
     for id in self.streams.keys()
         if size >= left - 32
             return
-        mut st := self.streams.get(id) else continue
-        if st.fin_sent or (st.out_len == 0 and not st.fin)
-            continue
-        mut n := st.out_len
-        stream_room := st.max_send - st.out_off
-        conn_room := self.max_data_peer - self.data_sent
-        if n > stream_room
-            n = stream_room
-        if n > conn_room
-            n = conn_room
-        fit := left - size - 1 - 8 - 8 - 4
-        if n > fit
-            n = fit
+        n := sendable(
+            self.streams[id],
+            self.max_data_peer - self.data_sent,
+            left - size - 1 - 8 - 8 - 4,
+        )
         if n < 0
-            n = 0
-        if n == 0 and (st.out_len > 0 or not st.fin)
             continue
-        all := n == st.out_len
+        fin := n == self.streams[id].out_len and self.streams[id].fin
         f := Frame.Stream(
             id: id,
-            offset: st.out_off,
-            data: take_unsent(mut st, n),
-            fin: all and st.fin,
+            offset: self.streams[id].out_off,
+            data: take_unsent(mut self.streams[id], n),
+            fin: fin,
         )
         out.push(f)
         size += frames_bytes([f]).len()
-        st.out_off += n
+        self.streams[id].out_off += n
         self.data_sent += n
-        if all and st.fin
-            st.fin_sent = true
-        self.streams[id] = st
+        if fin
+            self.streams[id].fin_sent = true
+            if not self.client and (id & 3) == 0 and self.streams[id].recv.done()
+                self.retire(id)
+
+## How many bytes of `st` go in the next frame, with `conn_room` bytes of
+## connection credit and `fit` bytes of packet room: -1 when it sends
+## nothing (0 sends the end alone).
+fn sendable(st Stream, conn_room int, fit int) int
+    if st.fin_sent or (st.out_len == 0 and not st.fin)
+        return -1
+    mut n := st.out_len
+    if n > st.max_send - st.out_off
+        n = st.max_send - st.out_off
+    if n > conn_room
+        n = conn_room
+    if n > fit
+        n = fit
+    if n < 0
+        n = 0
+    if n == 0 and (st.out_len > 0 or not st.fin)
+        return -1
+    n
 
 ## The first `n` unsent bytes of `st` (at most what it holds), taken off
 ## its queue.
