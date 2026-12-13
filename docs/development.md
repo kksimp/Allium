@@ -9,7 +9,10 @@ You need Linux or macOS (ARM64) with `git`, `bash` and `curl`. On Windows,
 `powershell -ExecutionPolicy Bypass -File tools\test.ps1` runs the same steps
 up to the CLI tests (it sets up the pinned AIL with `tools\ail.ps1`); the
 shell step and the end-to-end tests need bash, so run `tools/test.sh` from Git
-Bash or WSL2 for those.
+Bash or WSL2 for those. Under Git Bash the end-to-end tests also need a real
+`python3` on `PATH` (the Microsoft Store alias doesn't run scripts), and the
+checks that need HTTP/2 or PEM certificates in curl are skipped and counted,
+since the curl that ships with Windows has neither (15 at present).
 
 `.gitattributes` checks every text file out with LF line endings, whatever
 `core.autocrlf` says, because the formatter, the golden files and the CLI tests

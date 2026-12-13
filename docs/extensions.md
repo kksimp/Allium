@@ -72,8 +72,10 @@ directory, adds each extension as a module, lists them in
 source pins. The source is the checkout the running `allium` was built from,
 or `--src DIR`. The compiler is `--ail PATH` when given, else the one
 `tools/ail.sh` sets up for the pin (not on Windows, where it needs bash),
-else an AIL checkout in `AIL_ROOT`, beside the source (`../ail`) or in
-`~/.cache/allium/ail` (`ail.cmd` on Windows), else `ail` on `PATH`. A build
+else an AIL checkout in `AIL_ROOT` or `AIL_SRC`, beside the source
+(`../ail`), in `~/.cache/allium/ail`, or on Windows in
+`%LOCALAPPDATA%\allium\ail`, where `tools\ail.ps1` puts it (`ail.cmd`
+there), else `ail` on `PATH`. A build
 that fails prints the compiler's errors and exits 1.
 
 `allium version` of the new binary is the same as the old one's; the
