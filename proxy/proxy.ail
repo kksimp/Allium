@@ -96,6 +96,13 @@ pub struct Pool
     ## Backends found by upstreams' `discover` lines (proxy/discover.ail),
     ## by `UPSTREAM|KIND|NAME`.
     pub found Mutex[Map[str, List[config.Server]]]
+    ## The groups of the plan's `proxy` settings, made once when the pool is
+    ## made (`cache_groups`), so a request neither rebuilds nor copies its
+    ## group. `gsrc[i]` is the setting `gtab[i]` was made from; `gidx` finds
+    ## it by where the setting was written (`pos_key`).
+    pub gtab List[Group] = []
+    pub gsrc List[config.Setting] = []
+    pub gidx Map[int, int] = {}
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -113,7 +120,7 @@ pub fn new_pool(plan route.Plan) Pool
     mut ups := Map[str, config.Upstream]()
     for u in plan.upstreams
         ups[u.name] = u
-    Pool(
+    mut p := Pool(
         idle: new_idle(),
         h2idle: new_h2idle(),
         h3idle: new_h3idle(),
@@ -124,6 +131,46 @@ pub fn new_pool(plan route.Plan) Pool
         groups: Mutex(Map[str, GroupStat]()),
         found: Mutex(Map[str, List[config.Server]]()),
     )
+    for r in plan.routes
+        cache_groups(mut p, r)
+    p
+
+## Makes the group of every `proxy` setting in `list` (and nested in it)
+## and keeps it in the pool. A group whose upstream has `discover` lines
+## changes as answers come, so it is made per request instead.
+fn cache_groups(mut p Pool, list List[config.Setting])
+    for st in list
+        if st.name == "proxy" and not discovers(p, st)
+            k := pos_key(st.at)
+            if not p.gidx.contains(k)
+                p.gidx[k] = p.gtab.len()
+                p.gtab.push(group_of(p, st))
+                p.gsrc.push(st)
+        cache_groups(mut p, st.children)
+
+## Whether proxy setting `h` sends to an upstream with `discover` lines.
+@allow("expr.match.3") fn discovers(p Pool, h config.Setting) bool
+    for v in config.many_of(h.get("to"))
+        match v
+            config.Value.Dest(t) =>
+                if t.upstream != ""
+                    u := p.upstreams.get(t.upstream) else continue
+                    if _ := config.find(u.settings, "discover")
+                        return true
+            _ => continue
+    false
+
+## A number for where a setting was written: its line and column. Two
+## files can share one; `cached_group` compares the whole setting.
+fn pos_key(at config.Pos) int
+    at.line * 65536 + at.col
+
+## The index in `pool.gtab` of the group made for `h`, or -1.
+fn cached_group(pool Pool, h config.Setting) int
+    i := pool.gidx.get(pos_key(h.at)) else return -1
+    if pool.gsrc[i] != h
+        return -1
+    i
 
 ## The backends and options a proxy setting names.
 pub struct Group
@@ -182,7 +229,14 @@ pub fn forward(
     s List[config.Setting],
     v route.Vars,
 ) msg.Reply
-    g := group_of(pool, h)
+    i := cached_group(pool, h)
+    if i >= 0
+        # In parameter position the cached group is lent, not copied.
+        return forward_to(pool, pool.gtab[i], req, s, v)
+    forward_to(pool, group_of(pool, h), req, s, v)
+
+## `forward` to the backends of group `g`.
+fn forward_to(pool Pool, g Group, req msg.Request, s List[config.Setting], v route.Vars) msg.Reply
     if g.backends.len() == 0
         return proxy_error(req, 502)
     left := circuit_open(pool, g)
@@ -229,7 +283,8 @@ pub fn forward(
         note_outcome(pool, g, r.status >= 500)
         r.upstream_status = r.status
         r.upstream_ms = took.to_float() / 1000000.0
-        return sticky_reply(g.opts, b, sent, r)
+        add_sticky(g.opts, b, sent, mut r)
+        return r
     note_outcome(pool, g, true)
     if tried.len() == 0
         say_group(pool, g.name, "allium: proxy {g.name}: no backend is up")
@@ -505,10 +560,7 @@ fn no_slash_end(x str) str
 ## ones, with `Host` (unless `pass_host off`), the `X-Forwarded-*` set,
 ## and the `header_up` edits.
 fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header]
-    named := [h for h in req.header_all("connection")]
-        .join(",")
-        .split(",")
-        .map(|t| t.trim().to_lower())
+    named := tokens_of(req.headers, "connection")
     mut out := List[msg.Header]()
     pass_host := bool_opt(g.opts, "pass_host", true)
     host := if pass_host and req.host != "" then host_header(req) else backend_host(b.target)
@@ -597,6 +649,10 @@ fn tokens_of(hs List[msg.Header], name str) List[str]
     mut out := List[str]()
     for h in hs
         if h.name == name
+            # The usual `keep-alive` or `close` is one token already.
+            if h.value == "keep-alive" or h.value == "close"
+                out.push(h.value)
+                continue
             for t in h.value.split(",")
                 out.push(t.trim().to_lower())
     out
