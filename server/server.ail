@@ -1191,104 +1191,151 @@ fn h1_rounds(
     mut ver int,
     mut next List[http1.Head],
 ) bool
-    peer := on.peer
-    # The body being streamed for the request in hand (`stream_requests`).
-    mut uploads := List[ref Uploading]()
     # The `Date` value, made again only when the second changes.
-    mut date_sec := -1
-    mut date := ""
+    mut clock := Clock()
     while not sh.stopping.load()
         if next.len() == 0
-            got := rd.next_head(live.limits) else err
-                refuse(conn, err, sh, live, peer, index)
+            # Read into the list in place: the request is never copied out.
+            next.push(http1.blank_head())
+            got := rd.read_head(live.limits, mut next[0]) else err
+                refuse(conn, err, sh, live, on.peer, index)
                 break
-            h0 := got else break
-            next.push(h0)
+            if not got
+                break
             if sh.version.load() != ver
                 ver = sh.version.load()
                 return true
-        # Taken out of the list, not copied out of it.
-        h := next.pop() else break
+        framing := next[0].framing
+        expect_continue := next[0].expect_continue
+        keep_alive := next[0].keep_alive
+        step := h1_round(
+            conn,
+            index,
+            sh,
+            mut rd,
+            on,
+            live,
+            ctx,
+            mut next[0].req,
+            framing,
+            expect_continue,
+            keep_alive,
+            mut clock,
+        )
         next = []
-        framing := h.framing
-        expect_continue := h.expect_continue
-        keep_alive := h.keep_alive
-        # The last use of `h`: the request is moved out of it, not copied.
-        mut req := h.req
-        req.peer = peer
-        req.tls = ctx.port.tls
-        req.port = ctx.port.port
-        req.tls_version = on.tls_ver
-        req.client_name = on.client
-        req.local = local_addr(on.here, live.bind, ctx.port.port)
-        req.start_ns = time.mono_ns()
-        real_client(mut req, live.plan.global)
-        req.country = mw.country_of(live.geo, req.remote_ip())
-        begin_trace(mut req, live.plan.global)
-        t := target_of(ctx, req)
-        if framing != http1.Framing.NoBody
-            if expect_continue
-                # A body declared over the limit gets its 413 instead of a
-                # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
-                # client is still sending, and Windows resets the
-                # connection, losing the 413, when it closes with data unread.
-                if over := declared_over(framing, max_body(t, live))
-                    refuse(conn, over, sh, live, peer, index)
-                    break
-                http1.send_continue(conn) else break
-            rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
-            if streams_requests(t, live)
-                st := start_upload(rd, framing, max_body(t, live)) else err
-                    refuse(conn, err, sh, live, peer, index)
-                    break
-                uploads.push(st)
-                req.upload = upload_of(st, framing)
-            else
-                req.body = rd.read_body(framing, max_body(t, live)) else err
-                    refuse(conn, err, sh, live, peer, index)
-                    break
-        if live.h2c[index] and uploads.len() == 0
-            if settings := h2c_settings(req)
-                serve_upgraded(conn, rd.take(), index, sh, req, settings, peer)
-                return false
-        sh.inflight.add(1)
-        mut reply := challenge(sh, req) else answer(ctx, req, t)
-        if alt := alt_svc(ctx.port)
-            reply.headers.push(alt)
-        mut keep := keep_alive and not sh.stopping.load()
-        for st in uploads
-            # The connection goes on only if the body was read to its end.
-            if st.bs.done
-                rd = st.bs.rd
-            else
-                keep = false
-        uploads = []
-        if reply.length < 0 and req.version == "HTTP/1.0"
-            keep = false
-        now := time.now_ms()
-        if now / 1000 != date_sec
-            date_sec = now / 1000
-            date = msg.http_date(now)
-        x := http1.Exchange(method: req.method, version: req.version, keep_alive: keep, date: date)
-        sent := http1.write_reply(conn, reply, x) else err
-            sh.inflight.add(-1)
-            if tun := reply.tunnel
-                drop_tunnel(tun)
-            log_one(sh, live, t, req, reply, 0)
-            break
-        sh.inflight.add(-1)
-        if tun := reply.tunnel
-            # A WebSocket: the connection is the tunnel's until it ends, and
-            # is logged then, with every byte sent to the client.
-            moved := run_tunnel(conn, rd.take(), tun)
-            log_one(sh, live, t, req, reply, sent + moved)
-            break
-        log_one(sh, live, t, req, reply, sent)
-        rd.read_ms = live.header_ms
-        if not keep
+        if step == ROUND_HANDED
+            return false
+        if step == ROUND_CLOSE
             break
     conn.close()
     false
+
+## When `h1_round` made the `Date` value last, and the value.
+struct Clock
+    sec int = -1
+    date str = ""
+
+## What `h1_round` leaves the connection to do: read the next request, close
+## it, or nothing (it went on as HTTP/2).
+ROUND_NEXT := 0
+ROUND_CLOSE := 1
+ROUND_HANDED := 2
+
+## Answers one request, `req`, read in place where `h1_rounds` read it.
+fn h1_round(
+    conn net.Conn,
+    index int,
+    sh Shared,
+    mut rd http1.Reader,
+    on On,
+    live Live,
+    ctx Ctx,
+    mut req msg.Request,
+    framing http1.Framing,
+    expect_continue bool,
+    keep_alive bool,
+    mut clock Clock,
+) int
+    peer := on.peer
+    # The body being streamed for the request in hand (`stream_requests`).
+    mut uploads := List[ref Uploading]()
+    req.peer = peer
+    req.tls = ctx.port.tls
+    req.port = ctx.port.port
+    req.tls_version = on.tls_ver
+    req.client_name = on.client
+    req.local = local_addr(on.here, live.bind, ctx.port.port)
+    req.start_ns = time.mono_ns()
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    begin_trace(mut req, live.plan.global)
+    t := target_of(ctx, req)
+    if framing != http1.Framing.NoBody
+        if expect_continue
+            # A body declared over the limit gets its 413 instead of a
+            # `100 Continue` (RFC 9110 10.1.1): sent after the 100, the
+            # client is still sending, and Windows resets the
+            # connection, losing the 413, when it closes with data unread.
+            if over := declared_over(framing, max_body(t, live))
+                refuse(conn, over, sh, live, peer, index)
+                return ROUND_CLOSE
+            http1.send_continue(conn) else return ROUND_CLOSE
+        rd.read_ms = timeout_of(t, live, "read_timeout", 60000)
+        if streams_requests(t, live)
+            st := start_upload(rd, framing, max_body(t, live)) else err
+                refuse(conn, err, sh, live, peer, index)
+                return ROUND_CLOSE
+            uploads.push(st)
+            req.upload = upload_of(st, framing)
+        else
+            req.body = rd.read_body(framing, max_body(t, live)) else err
+                refuse(conn, err, sh, live, peer, index)
+                return ROUND_CLOSE
+    if live.h2c[index] and uploads.len() == 0
+        if settings := h2c_settings(req)
+            serve_upgraded(conn, rd.take(), index, sh, req, settings, peer)
+            return ROUND_HANDED
+    sh.inflight.add(1)
+    mut reply := challenge(sh, req) else answer(ctx, req, t)
+    if alt := alt_svc(ctx.port)
+        reply.headers.push(alt)
+    mut keep := keep_alive and not sh.stopping.load()
+    for st in uploads
+        # The connection goes on only if the body was read to its end.
+        if st.bs.done
+            rd = st.bs.rd
+        else
+            keep = false
+    if reply.length < 0 and req.version == "HTTP/1.0"
+        keep = false
+    now := time.now_ms()
+    if now / 1000 != clock.sec
+        clock.sec = now / 1000
+        clock.date = msg.http_date(now)
+    x := http1.Exchange(
+        method: req.method,
+        version: req.version,
+        keep_alive: keep,
+        date: clock.date,
+    )
+    sent := http1.write_reply(conn, reply, x) else err
+        sh.inflight.add(-1)
+        if tun := reply.tunnel
+            drop_tunnel(tun)
+        log_one(sh, live, t, req, reply, 0)
+        return ROUND_CLOSE
+    sh.inflight.add(-1)
+    if tun := reply.tunnel
+        # A WebSocket: the connection is the tunnel's until it ends, and
+        # is logged then, with every byte sent to the client.
+        moved := run_tunnel(conn, rd.take(), tun)
+        log_one(sh, live, t, req, reply, sent + moved)
+        return ROUND_CLOSE
+    log_one(sh, live, t, req, reply, sent)
+    rd.read_ms = live.header_ms
+    if not keep
+        return ROUND_CLOSE
+    ROUND_NEXT
 
 fn drop_tunnel(t msg.Tunnel)
     t.conn.close()
