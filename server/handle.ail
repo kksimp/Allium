@@ -149,9 +149,12 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
     if to := accel_target(ctx.plan.routes[t.chosen.id], r)
         r.reroute = to
         return r
-    user := r.user
-    r = mw.error_pages(ctx.plan.routes[t.chosen.id], req, v, r)
-    r.user = user
+    if r.status >= 400
+        # Only an error can be replaced by its page; for any other reply
+        # the call would copy it for nothing.
+        user := r.user
+        r = mw.error_pages(ctx.plan.routes[t.chosen.id], req, v, r)
+        r.user = user
     if c := config.find(ctx.plan.routes[t.chosen.id], "cors")
         if origin := mw.origin_allowed(c, req)
             mw.decorate(c, origin, mut r)
@@ -356,7 +359,7 @@ fn run_handler(
     match handler.name
         "respond" => respond(handler, v)
         "redirect" => redirect_to(handler, req, v, true)
-        "files" => files.serve(req, files_options(ctx, s, handler), v)
+        "files" => files.serve_with(req, files_options(ctx, s, handler), v, ctx.files)
         "proxy" => proxy.forward(ctx.ups, req, handler, s, v)
         "mcp" => ai.gateway(ctx.ups, ctx.ai.sessions, req, handler, s, v)
         "fastcgi" | "scgi" | "uwsgi" => fastcgi(ctx, req, s, v, handler)
@@ -379,7 +382,7 @@ fn fastcgi(
             r.path = p
             mut o := files_options(ctx, s, handler)
             o.try = []
-            files.serve(r, o, v)
+            files.serve_with(r, o, v, ctx.files)
         _ => proxy.fastcgi(ctx.ups, req, handler, s, v, sc)
 
 ## Whether the client may in: `deny` ranges refuse; once any `allow` is
@@ -424,7 +427,9 @@ fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Option
     mut root := text_setting(s, "root", "path", ".")
     if h.has("path")
         root = h.text("path", root)
-    mut o := files.Options(root: root, cache: ctx.files)
+    # The cache goes to `files.serve_with` beside the options, not in them:
+    # in them it would be copied for every request.
+    mut o := files.Options(root: root)
     if idx := config.find(s, "index")
         o.index = idx.texts("names")
     for mt in config.find_all(s, "media_type")

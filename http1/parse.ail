@@ -131,10 +131,13 @@ fn is_token(b bytes) bool
 pub fn parse_head(head bytes, lim Limits) Head ! Bad
     if head.len() > lim.max_head
         return bad(431, "request head too large")
-    ls := lines_of(head)?
-    if ls.len() == 0
+    # Where each line starts and ends (without its line end), as `lines_of`
+    # finds them, read in place: no line is copied out of `head`.
+    at := line_bounds(head)?
+    nl := at.len() / 2
+    if nl == 0
         return bad(400, "empty request")
-    line := ls[0]
+    line := head[at[0]..at[1]]
     if line.len() > lim.max_line
         return bad(414, "request line too long")
     sp1 := line.find(b" ") else return bad(400, "malformed request line")
@@ -158,26 +161,53 @@ pub fn parse_head(head bytes, lim Limits) Head ! Bad
     method := mb.to_str() else return bad(400, "malformed method")
     target := tb.to_str() else return bad(400, "request target is not UTF-8")
     mut headers := List[msg.Header]()
-    for k in 1..ls.len() - 1
-        l := ls[k]
-        if l.len() == 0
+    for k in 1..nl - 1
+        a := at[2 * k]
+        e := at[2 * k + 1]
+        if e == a
             continue
-        if l[0] == 32 or l[0] == 9
+        if head[a] == 32 or head[a] == 9
             return bad(400, "obsolete line folding")
-        colon := l.find(b":") else return bad(400, "header line without a colon")
-        nb := l[0..colon]
+        mut colon := a
+        while colon < e and head[colon] != 58
+            colon += 1
+        if colon == e
+            return bad(400, "header line without a colon")
+        nb := head[a..colon]
         if not is_token(nb)
             return bad(400, "malformed header name")
-        vbytes := l[colon + 1..]
-        for c in vbytes
+        for i in colon + 1..e
+            c := head[i]
             if (c < 32 and c != 9) or c == 127
                 return bad(400, "control character in a header value")
         name := nb.text().to_lower()
-        value := vbytes.text().trim()
+        value := head[colon + 1..e].text().trim()
         headers.push(msg.Header(name: name, value: value))
         if headers.len() > lim.max_headers
             return bad(431, "too many header fields")
     finish(method, target, version, headers)
+
+## The lines of a head as `lines_of` splits them, as start and end indexes
+## (two per line, the end before any CR), with the same refusals.
+fn line_bounds(head bytes) List[int] ! Bad
+    mut out := List[int]()
+    mut start := 0
+    mut i := 0
+    while i < head.len()
+        c := head[i]
+        if c == 10
+            mut end := i
+            if end > start and head[end - 1] == 13
+                end -= 1
+            out.push(start)
+            out.push(end)
+            start = i + 1
+        elif c == 13 and (i + 1 >= head.len() or head[i + 1] != 10)
+            return bad(400, "bare CR in the request head")
+        elif c == 0
+            return bad(400, "NUL in the request head")
+        i += 1
+    out
 
 ## The limits on a head applied to fields that came another way (HTTP/2
 ## and HTTP/3, whose compressed field sections can decode to far more than

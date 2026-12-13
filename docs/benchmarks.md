@@ -74,6 +74,35 @@ are kept whole by the open-file cache, so a request for one costs two system
 calls instead of seven (row 1, about 10% less CPU per request); and the
 request counters behind `/metrics` no longer share one lock.
 
+### Allium against nginx on AIL seed 2026.12.12a (cloud check, 2026-12-13)
+
+The same setup as the check above, on AIL seed 2026.12.12a. Raw output is in
+[`bench/results/2026-12-13-cloud-1212a/`](../bench/results/2026-12-13-cloud-1212a/before/summary.md).
+
+| Row | Workload | nginx | Allium |
+|---|---|---:|---:|
+| 1 | 1 KB static file | 142,871 | 59,542 req/s |
+| 2 | 100 MB static file | 1,812 | 1,720 req/s (both load-capped) |
+| 3 | Reverse proxy | 117,705 | 25,381 req/s |
+| 4 | New TLS 1.3 connections | 1,826 | 2,116 handshakes/s (both load-capped; Allium used 86% of its cores, nginx 42%) |
+| 5 | HTTP/2 over TLS | 233,916 | 4,506 req/s |
+| 9 | Proxy cache hit | 138,993 | 54,759 req/s |
+| 11 | Least-connections balancing | 118,640 | 22,684 req/s |
+
+On one core a static request costs Allium about 29 µs of CPU and nginx
+under 8.5 µs. No single cost explains the gap: about 16 KB is allocated per
+request (garbage collection is about 13% of the time), and the rest is
+spread over reading, parsing, the file lookup and the reply.
+
+The first round of changes to the HTTP/1.1 path took row 1 to 71,167 req/s
+and row 10 to 30,916 req/s ([after](../bench/results/2026-12-13-cloud-1212a/after/summary.md)),
+about 15% less CPU per request. The `Date` header is made once a second per
+connection; the reply head is built as one string; the request head is
+parsed where it lies, not line by line; a request adds one count to the
+latency histogram instead of one per bucket; a static file costs one
+open-file cache lookup instead of two; and a request no longer copies the
+open-file cache's locks or, unless it is an error, its reply.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
