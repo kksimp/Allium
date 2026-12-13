@@ -36,6 +36,28 @@ the harness recording core use, so a load-capped row could not be detected.
 The gate run brings the noise down with more runs on a quiet host (see [The
 gate run](#the-gate-run)).
 
+### Proxy rows on AIL seed 2026.12.12a (cloud check, 2026-12-13)
+
+The same host and setup as the check below, with Allium's own proxy path
+made cheaper: the reply head from a backend is read in one pass, with no
+list of lines and no allocation for the header names backends usually send;
+the group of backends a `proxy` setting names is made once per
+configuration instead of once per request; and a reply is no longer copied
+to add a sticky-session cookie or a cache status.
+
+| Row | Workload | Before | After | CPU per request |
+|---|---|---:|---:|---|
+| 3 | Reverse proxy | 22,500 | 28,800 req/s | 82 → 66 µs |
+| 9 | Proxy cache hit | 55,000 | 55,000 req/s | 34 µs, unchanged |
+| 11 | Least-connections balancing | 20,500 | 25,800 req/s | 90 → 72 µs |
+
+What remains is mostly the AIL runtime. Garbage collection takes about a
+fifth of the proxy row's CPU (with a heap goal of 256 MB, `AIL_GC_GOAL_MB`,
+the same build needs 18% less CPU per request), each wait for a socket
+allocates and copies a buffer for the waiting task's stack, and the kernel's
+loopback sends take about 15%. A cache hit spends most of its time reading
+the request and writing the reply, which every row shares.
+
 ### Allium against nginx on AIL seed 2026.12.10a (cloud check, 2026-12-12)
 
 A development check in a 4-core cloud container (Xeon at 2.1 GHz): server on
