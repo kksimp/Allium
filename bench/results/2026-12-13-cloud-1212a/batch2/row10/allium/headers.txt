@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+server: allium
+date: Sun, 13 Dec 2026 06:57:56 GMT
+content-type: text/html; charset=utf-8
+last-modified: Sun, 13 Dec 2026 06:02:04 GMT
+vary: Accept-Encoding
+content-encoding: gzip
+etag: W/"1a26dfe7c29-18f27"
+content-length: 25112
+

@@ -25,6 +25,7 @@
 ## `file_cache off` in the global block turns both off; `file_cache on [max
 ## N] [valid DURATION]` tunes it.
 use config
+use msg
 use std.test
 
 ## Many small shards, so requests in parallel seldom wait on one another.
@@ -73,6 +74,8 @@ struct Stat
     ## A small file's whole body, read with `size` and `mtime`.
     kept bool = false
     body bytes = b""
+    ## A kept file's `Last-Modified` value, made once with the entry.
+    modified str = ""
 
 pub fn new_cache() Cache
     Cache(
@@ -263,6 +266,7 @@ fn read_whole(path str, m Stat) Stat?
     mut out := m
     out.kept = true
     out.body = body
+    out.modified = msg.http_date(m.mtime)
     out
 
 fn stat_now(path str) Stat

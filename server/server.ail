@@ -107,6 +107,10 @@ struct Live
     geo mw.GeoDb
     ## The stream blocks, as JSON: a reload may not change them.
     streams str
+    ## Per port of the plan, the context its requests are answered in
+    ## (`conn_ctx`), made once per configuration: a connection reads it in
+    ## place instead of building its own copy of the plan.
+    ctxs List[Ctx] = []
 
 ## How many tasks wait in `accept` on each listener, so a slow TLS
 ## handshake (which runs inside `accept`) does not hold up the others.
@@ -540,6 +544,9 @@ fn serve(
         demand: Mutex(List[Demand]()),
         asking: Mutex(Map[str, int]()),
     )
+    mut fresh := live_of(c, plan)
+    with_ctxs(mut fresh, sh)
+    sh.live.set(fresh)
     # First, so every later message reaches the error log.
     open_error_log(c, sh, false) else err
         io.eprint("allium: {err.msg}")
@@ -832,6 +839,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
     open_error_log(c, sh, source == "reload") else err
         io.eprint("allium: {err.msg}")
     old.pool.stop.store(true)
+    with_ctxs(mut nl, sh)
     sh.live.set(nl)
     sh.version.add(1)
     for chk in proxy.checks_of(nl.plan, nl.pool).concat(proxy.stream_checks(full.streams, nl.pool))
@@ -1122,6 +1130,10 @@ fn conn_ctx(live Live, index int, sh Shared) Ctx
         files: sh.files,
     )
 
+## Fills in `live.ctxs`, once the pool it shares with them is final.
+fn with_ctxs(mut live Live, sh Shared)
+    live.ctxs = [conn_ctx(live, i, sh) for i in 0..live.plan.ports.len()]
+
 fn serve_h1_with(
     conn net.Conn,
     index int,
@@ -1144,33 +1156,13 @@ fn serve_h1_with(
     mut ver := ver0
     # A head read when a reload had just happened, for the next round.
     mut next := List[http1.Head]()
-    # `first` and the context are parameters, so neither is copied again;
-    # only a reload takes a new copy of the configuration.
-    if not h1_rounds(
-        conn,
-        index,
-        sh,
-        mut rd,
-        on,
-        first,
-        conn_ctx(first, index, sh),
-        mut ver,
-        mut next,
-    )
+    # `first` and its context are read in place (`Live.ctxs`); a reload
+    # makes new ones, once, for every connection.
+    if not h1_rounds(conn, index, sh, mut rd, on, first, first.ctxs[index], mut ver, mut next)
         return
     while true
         live := sh.live.get()
-        if not h1_rounds(
-            conn,
-            index,
-            sh,
-            mut rd,
-            on,
-            live,
-            conn_ctx(live, index, sh),
-            mut ver,
-            mut next,
-        )
+        if not h1_rounds(conn, index, sh, mut rd, on, live, live.ctxs[index], mut ver, mut next)
             return
 
 ## What `serve_h1_with` knows about its connection.
@@ -1367,9 +1359,8 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str, ver int,
         client: if tls_ver == "" then "" else conn.client_name(),
         here: conn.local(),
     )
-    # The configuration is copied once per connection, like HTTP/1.1's, and
-    # each stream borrows it; a stream after a reload takes the new one.
-    ctx := conn_ctx(live, index, sh)
+    # Each stream reads the configuration and its context in place
+    # (`Live.ctxs`); a stream after a reload takes the new ones.
     # Extended CONNECT carries WebSockets over HTTP/2 (RFC 8441, server/ws.ail).
     opts := http2.ServeOpts(early: early, extended_connect: true, parallel: true)
     http2.serve_streams_with(conn, opts, |s| h2_stream_in(
@@ -1379,7 +1370,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str, ver int,
         on,
         ver,
         live,
-        ctx,
+        live.ctxs[index],
     )) else err
         return
 
@@ -1393,7 +1384,7 @@ fn local_addr(here str, bind str, port int) str
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str, here str)
     live := sh.live.get()
     on := On(peer: peer, tls_ver: tls_ver, client: client, here: here)
-    h2_answer(s, index, sh, on, live, conn_ctx(live, index, sh))
+    h2_answer(s, index, sh, on, live, live.ctxs[index])
 
 ## A stream of a connection that copied the configuration of version
 ## `ver`: answered with it, or with the new one after a reload.
@@ -1404,7 +1395,6 @@ fn h2_stream_in(s http2.Stream, index int, sh Shared, on On, ver int, live Live,
     h2_answer(s, index, sh, on, live, ctx)
 
 fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
-    port := ctx.port
     peer := on.peer
     mut method := ""
     mut target := "/"
@@ -1444,11 +1434,11 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
         headers: headers,
         host: host,
         peer: peer,
-        tls: port.tls,
-        port: port.port,
+        tls: ctx.port.tls,
+        port: ctx.port.port,
         tls_version: on.tls_ver,
         client_name: on.client,
-        local: local_addr(on.here, live.bind, port.port),
+        local: local_addr(on.here, live.bind, ctx.port.port),
         start_ns: time.mono_ns(),
     )
     if s.protocol == "websocket"
@@ -1473,7 +1463,7 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
     req.body = body
     sh.inflight.add(1)
     mut reply := answer(ctx, req, t)
-    if alt := alt_svc(port)
+    if alt := alt_svc(ctx.port)
         reply.headers.push(alt)
     sent := h2_send(s, method, reply)
     sh.inflight.add(-1)
