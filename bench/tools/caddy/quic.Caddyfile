@@ -1,0 +1,17 @@
+# Row 8: HTTP/3 over QUIC (TLS 1.3, ECDSA P-256); the 1 KB file. Caddy serves HTTP/3 on the TLS port's UDP
+# side by default.
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2 h3
+	}
+}
+:8443 {
+	tls /tls/cert.pem /tls/key.pem {
+		protocols tls1.3
+	}
+	root * /www
+	file_server
+}

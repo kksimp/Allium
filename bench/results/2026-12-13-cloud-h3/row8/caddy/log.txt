@@ -1,0 +1,12 @@
+{"level":"info","ts":1797152037.8003852,"msg":"maxprocs: Honoring GOMAXPROCS=\"2\" as set in environment"}
+{"level":"info","ts":1797152037.8004193,"msg":"GOMEMLIMIT is updated","GOMEMLIMIT":15181726924,"previous":9223372036854775807}
+{"level":"info","ts":1797152037.8004234,"msg":"using config from file","file":"/etc/caddy/Caddyfile"}
+{"level":"info","ts":1797152037.8004255,"msg":"adapted config to JSON","adapter":"caddyfile"}
+{"level":"warn","ts":1797152037.8004293,"logger":"admin","msg":"admin endpoint disabled"}
+{"level":"info","ts":1797152037.80055,"logger":"tls.cache.maintenance","msg":"started background certificate maintenance","cache":"0x3e0016c51780"}
+{"level":"info","ts":1797152037.8007574,"logger":"http.auto_https","msg":"automatic HTTPS is completely disabled for server","server_name":"srv0"}
+{"level":"info","ts":1797152037.8012526,"logger":"http","msg":"enabling HTTP/3 listener","addr":":8443"}
+{"level":"info","ts":1797152037.801578,"logger":"http.log","msg":"server running","name":"srv0","protocols":["h1","h2","h3"]}
+{"level":"info","ts":1797152037.8016388,"msg":"serving initial configuration"}
+{"level":"info","ts":1797152037.803475,"logger":"tls","msg":"cleaning storage unit","storage":"FileStorage:/data/caddy"}
+{"level":"info","ts":1797152037.804132,"logger":"tls","msg":"finished cleaning storage units"}

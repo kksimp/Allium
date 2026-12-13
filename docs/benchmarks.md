@@ -36,6 +36,55 @@ the harness recording core use, so a load-capped row could not be detected.
 The gate run brings the noise down with more runs on a quiet host (see [The
 gate run](#the-gate-run)).
 
+### HTTP/3 row, first measurement (cloud check, 2026-12-13)
+
+Row 8 joined the harness: h2load built with HTTP/3, 64 connections of 100
+streams each, the 1 KB file, on the cloud host of the checks below (server on
+cores 0-1, load on 2-3), 3 runs of 10 s, no errors ([summary and raw
+output](../bench/results/2026-12-13-cloud-h3/summary.md)). The servers' configurations
+are in `bench/tools/*/quic.conf` and `bench/tools/caddy/quic.Caddyfile`.
+
+| Tool | Requests/s | p99 |
+|---|---:|---:|
+| H2O | 376,338 | 20.7 ms |
+| nginx | 352,153 | 21.9 ms |
+| Caddy | 23,224 | 545 ms |
+| Allium | 3,931 | 7.3 s |
+
+Allium's number was falling from run to run, and measuring it found five
+costs, four of them now gone from Allium:
+
+- **Streams were never forgotten.** A connection kept every request stream it
+  ever had, and each packet it sent walked all of them, copying each one. A
+  stream is now dropped once its reply is sent and its request read; a late
+  copy of a packet on it is ignored.
+- **Packets copied loss-recovery state.** Building a packet copied each
+  packet-number space, with its list of packets in flight. It is now read in
+  place.
+- **Answered requests were kept.** The HTTP/3 loop held every answered
+  request of a connection until the connection closed. They are now dropped
+  with their streams.
+- **Every connection ran for every datagram.** After each datagram the loop
+  ran the timers and sending of every connection. Now a datagram or a reply
+  runs only its own connection, and all of them run every millisecond for
+  their timers.
+- **Request tasks were kept (AIL).** A `TaskGroup` keeps every task added to
+  it until `wait_all`, and grows its list a few slots at a time, so a
+  listener's group held a task record for every request it ever answered:
+  about 5 KB a request, and the cause of the falling numbers. This and two
+  smaller AIL costs (the HPACK Huffman tree, rebuilt for every header string
+  QPACK decodes, and bytes literals that allocate on each evaluation) are
+  fixed in [kksimp/ail#2636](https://github.com/kksimp/ail/pull/2636).
+
+On AIL seed 2026.12.12a, Allium now answers about 5,300 requests/s at 260 µs
+of CPU per request, still losing memory with every request until #2636 lands.
+Built with #2636 it answers about 16,000 requests/s at 90 µs per request, and
+its memory stays flat over repeated runs. The next cost is AES key setup:
+AIL expands the packet-protection keys for every packet it seals or opens
+([kksimp/ail#2643](https://github.com/kksimp/ail/issues/2643)), about a
+tenth of each request. nginx and H2O spend 4 to 5 µs of CPU per request on this
+row.
+
 ### Proxy rows on AIL seed 2026.12.12a (cloud check, 2026-12-13)
 
 The same host and setup as the check below, with Allium's own proxy path
@@ -218,7 +267,8 @@ bench/run.sh --quick                   # 1 run of 5 s per tool: checks the setup
 
 The script sets itself up: it installs `wrk` and `h2load` with apt when they
 are missing, generates the test files and an ECDSA P-256 certificate in
-`~/.cache/allium/bench/`, pulls the pinned images, and builds H2O once. Each run writes
+`~/.cache/allium/bench/`, pulls the pinned images, and builds H2O once, and
+for row 8 an image of h2load with HTTP/3, also once. Each run writes
 its raw output to `bench/results/DATE-HOST/` (`--label NAME` replaces the
 host name), then writes `summary.md` there: per row and tool, the median of
 the runs, their spread, the median p99 latency, errors, and which tool leads.
@@ -252,6 +302,7 @@ own handshakes there.
 | 3 | Reverse proxy to one origin, HTTP/1.1 | wrk, 256 connections | requests/s, p99 | HAProxy, nginx, Envoy, Traefik, Caddy |
 | 4 | New TLS 1.3 connection per request, ECDSA P-256 | wrk, 256 connections, `Connection: close` | handshakes/s | HAProxy, nginx, H2O |
 | 5 | HTTP/2 over TLS | h2load, 64 connections x 100 streams | requests/s, p99 | H2O, nginx, Envoy, HAProxy |
+| 8 | HTTP/3 over QUIC, 1 KB file | h2load with HTTP/3, 64 connections x 100 streams | requests/s, p99 | H2O, nginx, Caddy |
 | 9 | Proxy cache hit, 1 KB object | wrk, 256 connections | requests/s, p99 | Varnish, nginx |
 | 10 | On-the-fly gzip (level 6) of a 100 KB HTML file | wrk, 256 connections | requests/s | nginx, H2O, Caddy |
 | 11 | Least-connections balancing over 8 origins | wrk, 256 connections | requests/s, p99 | HAProxy, Envoy, nginx |
@@ -261,8 +312,7 @@ own handshakes there.
 
 The other rows of the spec join the harness with the features they measure:
 6, 7, 12, 13 and 15 need custom clients (idle connections, slowloris, TCP
-stream, WebSocket, configuration changes), 8 needs an HTTP/3 build of h2load,
-14 needs ghz, and 19 needs an address-spreading load script. Brotli joins row 10 with them; the official
+stream, WebSocket, configuration changes), 14 needs ghz, and 19 needs an address-spreading load script. Brotli joins row 10 with them; the official
 nginx image has no brotli module.
 
 Notes on method:
@@ -282,6 +332,14 @@ Notes on method:
   tickets off, so every request is a full handshake.
 - **Row 5** p99 comes from h2load's per-request log, since h2load prints no
   percentiles itself.
+- **Row 8** is row 5's load over HTTP/3. Distribution packages build h2load
+  without QUIC, so the harness builds it once in a container
+  ([`bench/images/h2load-h3`](../bench/images/h2load-h3/Dockerfile)) from the
+  OpenSSL, nghttp3, ngtcp2 and nghttp2 releases pinned in `versions.env`. Its
+  response check sends 100 requests over QUIC and wants every one answered
+  over HTTP/3, since the TCP check alone would pass a server whose QUIC side
+  is off. OpenLiteSpeed, which the spec lists for this row, joins it when its
+  HTTP/3 listener has a setup here.
 - **The origin** for proxy rows is nginx on its own cores, the same for every
   proxy.
 - **The AI rows (16 to 18)** put the mock model and tool server of the tests

@@ -1,0 +1,7 @@
+Warning: failed to load the default certificates file at /usr/local/share/h2o/ca-bundle.crt. Proxying to HTTPS servers may fail.
+[INFO] raised RLIMIT_NOFILE to 20000
+h2o server (pid:1) is ready to serve requests with 2 threads
+[OCSP Stapling] failed to execute share/h2o/fetch-ocsp-response:No such file or directory
+[OCSP Stapling] failed to execute share/h2o/fetch-ocsp-response:No such file or directory
+[OCSP Stapling] disabled for certificate file:/tls/cert.pem
+[OCSP Stapling] disabled for certificate file:/tls/cert.pem

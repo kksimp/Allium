@@ -1,0 +1,11 @@
+HTTP/2 200 
+accept-ranges: bytes
+alt-svc: h3=":8443"; ma=2592000
+content-type: application/octet-stream
+etag: "dnjgdxynmn33-sg"
+last-modified: Sun, 13 Dec 2026 08:14:23 GMT
+server: Caddy
+vary: Accept-Encoding
+content-length: 1024
+date: Sun, 13 Dec 2026 08:53:58 GMT
+
