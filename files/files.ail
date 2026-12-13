@@ -41,6 +41,8 @@ struct Found
     ## The whole file, when the open-file cache keeps it (`Stat.kept`).
     kept bool = false
     body bytes = b""
+    ## Its `Last-Modified` value when the cache made it already, else "".
+    modified str = ""
 
 ## The most ranges one request may ask for; more is answered with the
 ## whole file, as a client asking for that many gains nothing from ranges.
@@ -239,7 +241,14 @@ fn serve_path(req msg.Request, o Options, c Cache, p str, redirect_dirs bool) ms
         return msg.error_page(403)
     if p.ends_with("/")
         return msg.error_page(404)
-    send(req, o, c, Found(path: full, size: m.size, mtime: m.mtime, kept: m.kept, body: m.body))
+    send(req, o, c, Found(
+        path: full,
+        size: m.size,
+        mtime: m.mtime,
+        kept: m.kept,
+        body: m.body,
+        modified: m.modified,
+    ))
 
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
@@ -252,7 +261,7 @@ fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
             encoding = pick.0
             f = pick.1
     etag := "\"{f.mtime.to_hex()}-{f.size.to_hex()}{encoding}\""
-    lm := msg.http_date(f.mtime)
+    lm := if f.modified != "" then f.modified else msg.http_date(f.mtime)
     mut headers := List[msg.Header]()
     headers.push(msg.Header(name: "content-type", value: ctype))
     headers.push(msg.Header(name: "last-modified", value: lm))

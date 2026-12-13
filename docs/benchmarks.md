@@ -103,6 +103,15 @@ latency histogram instead of one per bucket; a static file costs one
 open-file cache lookup instead of two; and a request no longer copies the
 open-file cache's locks or, unless it is an error, its reply.
 
+The second round took row 1 to 76,183 req/s
+([batch 2](../bench/results/2026-12-13-cloud-1212a/batch2/summary.md)), about
+13% less CPU per request again. Each port's request context is now made once
+per configuration and read in place by every HTTP/1.1 connection and HTTP/2
+stream, where before each connection built its own copy of the routing plan
+and the shared caches; and a cached small file keeps its `Last-Modified`
+value. Row 5 stays at about 4,400 req/s until
+[kksimp/ail#2560](https://github.com/kksimp/ail/issues/2560) is fixed.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
