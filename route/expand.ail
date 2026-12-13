@@ -47,40 +47,40 @@ pub fn expand(t str, v Vars) str
 
 ## The value of one placeholder, or none when the name is unknown.
 pub fn value_of(name str, v Vars) str?
-    r := v.req
+    # `v.req` is read in place: bound to a local, the request would be copied.
     match name
-        "host" => r.host
-        "uri" => r.uri()
-        "path" => r.path
-        "query" => r.query
-        "query_suffix" => if r.query == "" then "" else "?{r.query}"
-        "scheme" => r.scheme()
-        "method" => r.method
-        "protocol" => r.version
-        "remote_ip" => r.remote_ip()
-        "remote_port" => r.remote_port()
-        "remote_user" => r.user
-        "country" => r.country
-        "server_port" => "{r.port}"
+        "host" => v.req.host
+        "uri" => v.req.uri()
+        "path" => v.req.path
+        "query" => v.req.query
+        "query_suffix" => if v.req.query == "" then "" else "?{v.req.query}"
+        "scheme" => v.req.scheme()
+        "method" => v.req.method
+        "protocol" => v.req.version
+        "remote_ip" => v.req.remote_ip()
+        "remote_port" => v.req.remote_port()
+        "remote_user" => v.req.user
+        "country" => v.req.country
+        "server_port" => "{v.req.port}"
         "forwarded_for" =>
-            if prior := r.header("x-forwarded-for")
-                return "{prior}, {r.remote_ip()}"
-            r.remote_ip()
+            if prior := v.req.header("x-forwarded-for")
+                return "{prior}, {v.req.remote_ip()}"
+            v.req.remote_ip()
         "request_id" => v.request_id
         "root" => v.root
-        "tls_version" => r.tls_version
-        "tls_client_name" => r.client_name
+        "tls_version" => v.req.tls_version
+        "tls_client_name" => v.req.client_name
         _ =>
             if n := name.to_int()
                 if n >= 1 and n <= 9
                     return if n < v.captures.len() then v.captures[n] else ""
                 return none
             if h := name.strip_prefix("header.")
-                return r.header(h.to_lower()) else ""
+                return v.req.header(h.to_lower()) else ""
             if k := name.strip_prefix("cookie.")
-                return cookie_value(r, k) else ""
+                return cookie_value(v.req, k) else ""
             if k := name.strip_prefix("arg.")
-                return query_value(r.query, k) else ""
+                return query_value(v.req.query, k) else ""
             none
 
 @test fn placeholders_expand()
