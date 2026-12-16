@@ -10,12 +10,26 @@ use route
 ## The backend for `req`, skipping those in `tried`; none when every
 ## backend is down or tried.
 pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
+    # A group of one backend has no choice to make while every backend is
+    # up (`Pool.calm`): no lock.
+    if g.backends.len() == 1 and pool.calm.load() and not g.backends[0].backup
+        if tried.len() == 0
+            return g.backends[0]
     now := time.now_ms()
     policy := policy_of(g.opts)
     # One lock for the whole choice: the shared stats are read and, for
-    # round-robin, updated in place.
+    # round-robin, updated in place. The in-flight counts kept outside the
+    # lock (`Pool.active`) are copied in first, for the policies that read
+    # them.
     mut i := -1
+    counts := [active_of(pool, b.key, Stat(active: -1)) for b in g.backends]
     with pool.stats as mut m
+        for k in 0..g.backends.len()
+            if counts[k] >= 0
+                key := g.backends[k].key
+                if not m.contains(key)
+                    m[key] = Stat()
+                m[key].active = counts[k]
         i = pick(mut m, g, req, tried, policy, now)
     if i < 0
         return none

@@ -103,6 +103,21 @@ pub struct Pool
     pub gtab List[Group] = []
     pub gsrc List[config.Setting] = []
     pub gidx Map[int, int] = {}
+    ## Requests in flight to each backend of the cached groups, counted
+    ## without the stats lock (`begin`, `end`). A backend of a group made
+    ## per request counts in its `Stat` instead.
+    pub active List[Atomic[int]] = []
+    ## Where each backend's count is in `active`, by backend key.
+    pub aidx Map[str, int] = {}
+    ## True while every backend is up with nothing to forget: no failures
+    ## in a row, no reason logged, no failed health check and no load
+    ## report. A request then skips the stats lock where it would only
+    ## clear those (`note_answer`), and a group of one backend needs no
+    ## choice (`choose`). It changes only under the stats lock.
+    pub calm Atomic[bool]
+    ## False once a group has logged a line (`say_group`), so a request
+    ## looks at `groups` only after something went wrong.
+    pub hushed Atomic[bool]
 
 ## How many locks the idle connections are spread over.
 IDLE_SHARDS := 16
@@ -130,9 +145,32 @@ pub fn new_pool(plan route.Plan) Pool
         mirror: new_mirror(),
         groups: Mutex(Map[str, GroupStat]()),
         found: Mutex(Map[str, List[config.Server]]()),
+        calm: Atomic(true),
+        hushed: Atomic(true),
     )
     for r in plan.routes
         cache_groups(mut p, r)
+    p
+
+## The pool for a reloaded `plan`: the idle connections, the backends'
+## state and the groups' history carry over from `old`, and so do the
+## in-flight counts of backends that are still there; the groups are made
+## again from the new plan.
+pub fn reloaded(old Pool, plan route.Plan) Pool
+    mut p := new_pool(plan)
+    p.idle = old.idle
+    p.h2idle = old.h2idle
+    p.h3idle = old.h3idle
+    p.stats = old.stats
+    p.mirror = old.mirror
+    p.groups = old.groups
+    p.found = old.found
+    p.calm = old.calm
+    p.hushed = old.hushed
+    for k in p.aidx.keys()
+        i := p.aidx.get(k) else continue
+        j := old.aidx.get(k) else continue
+        p.active[i] = old.active[j]
     p
 
 ## Makes the group of every `proxy` setting in `list` (and nested in it)
@@ -144,7 +182,12 @@ fn cache_groups(mut p Pool, list List[config.Setting])
             k := pos_key(st.at)
             if not p.gidx.contains(k)
                 p.gidx[k] = p.gtab.len()
-                p.gtab.push(group_of(p, st))
+                g := group_of(p, st)
+                for b in g.backends
+                    if not p.aidx.contains(b.key)
+                        p.aidx[b.key] = p.active.len()
+                        p.active.push(Atomic(0))
+                p.gtab.push(g)
                 p.gsrc.push(st)
         cache_groups(mut p, st.children)
 
@@ -285,12 +328,13 @@ fn forward_to(pool Pool, g Group, req msg.Request, s List[config.Setting], v rou
                 break
             continue
         took := time.mono_ns() - began
-        note_answer(pool, b, took / 1000)
-        mut said := false
-        with pool.groups as mut m
-            said = m.contains(g.name) and m[g.name].said != ""
-        if said
-            say_group(pool, g.name, "")
+        note_answer(pool, g, b, took / 1000)
+        if not pool.hushed.load()
+            mut said := false
+            with pool.groups as mut m
+                said = m.contains(g.name) and m[g.name].said != ""
+            if said
+                say_group(pool, g.name, "")
         note_outcome(pool, g, r.status >= 500)
         r.upstream_status = r.status
         r.upstream_ms = took.to_float() / 1000000.0
@@ -429,12 +473,15 @@ fn note_load(pool Pool, g Group, b Backend, hs List[msg.Header])
     for h in hs
         if h.name == name
             n := load_number(h.value) else return
+            inflight := counter(pool, b.key)
+            calm := pool.calm
             with pool.stats as mut m
                 mut s := m.get(b.key) else Stat()
                 s.load = n
                 s.load_at = time.now_ms()
-                s.active_at = s.active
+                s.active_at = if a := inflight then a.load() else s.active
                 m[b.key] = s
+                calm.store(false)
             return
 
 ## The header a group's backends report their load in, when the group uses
@@ -793,15 +840,56 @@ fn body_done(pool Pool, b Backend, st ref Up, ok bool)
 
 ## Counts a request in flight to `b` (for least-conn).
 fn begin(pool Pool, b Backend)
+    if i := pool.aidx.get(b.key)
+        pool.active[i].add(1)
+        return
     with pool.stats as mut m
         if not m.contains(b.key)
             m[b.key] = Stat()
         m[b.key].active += 1
 
 fn end(pool Pool, b Backend)
+    if i := pool.aidx.get(b.key)
+        pool.active[i].add(-1)
+        return
     with pool.stats as mut m
         if m.contains(b.key) and m[b.key].active > 0
             m[b.key].active -= 1
+
+## Requests in flight to backend `key`, whose state is `s`.
+pub fn active_of(pool Pool, key str, s Stat) int
+    if i := pool.aidx.get(key)
+        return pool.active[i].load()
+    s.active
+
+## Backend `key`'s in-flight counter, when it has one (`Pool.active`).
+fn counter(pool Pool, key str) Atomic[int]?
+    i := pool.aidx.get(key) else return none
+    pool.active[i]
+
+## Every backend's state, by key and in key order, with its in-flight
+## count: for the metrics and the admin API.
+pub fn backend_states(pool Pool) List[(str, Stat)]
+    stats := pool.stats.get()
+    mut keys := stats.keys()
+    for k in pool.aidx.keys()
+        if not stats.contains(k)
+            keys.push(k)
+    mut out := List[(str, Stat)]()
+    for k in keys.sorted()
+        mut s := stats.get(k) else Stat()
+        s.active = active_of(pool, k, s)
+        out.push((k, s))
+    out
+
+## Whether every backend in `m` (the locked stats) is up with nothing to
+## forget, for `Pool.calm`.
+fn all_calm(m Map[str, Stat]) bool
+    for k in m.keys()
+        s := m.get(k) else continue
+        if s.fails != 0 or s.said != "" or s.down_until != 0 or not s.healthy or s.load_at != 0
+            return false
+    true
 
 ## Passive health: a run of failures marks the backend down for a while.
 fn note_failure(pool Pool, g Group, b Backend)
@@ -813,6 +901,7 @@ fn note_failure(pool Pool, g Group, b Backend)
     )
     timeout := dur_opt(g.opts, "fail_timeout", FAIL_TIMEOUT_MS)
     now := time.now_ms()
+    calm := pool.calm
     with pool.stats as mut m
         mut s := m.get(b.key) else Stat()
         s.fails += 1
@@ -820,8 +909,10 @@ fn note_failure(pool Pool, g Group, b Backend)
             s.down_until = now + timeout
             s.up_since = now + timeout
         m[b.key] = s
+        calm.store(false)
 
 fn note_success(pool Pool, b Backend)
+    calm := pool.calm
     with pool.stats as mut m
         mut s := m.get(b.key) else Stat()
         if s.fails != 0 or s.said != ""
@@ -829,6 +920,8 @@ fn note_success(pool Pool, b Backend)
             s.down_until = 0
             s.said = ""
             m[b.key] = s
+            if all_calm(m)
+                calm.store(true)
 
 ## Logs why an attempt on `b` failed, once per new reason, so a backend
 ## that answers 502 every time says why without filling the log.
@@ -838,24 +931,39 @@ fn note_why(pool Pool, b Backend, why str)
 ## Logs `line` unless it is what group `name` last logged.
 fn say_group(pool Pool, name str, line str)
     mut fresh := false
+    hushed := pool.hushed
     with pool.groups as mut m
         mut st := m.get(name) else GroupStat()
         if st.said != line
             st.said = line
             m[name] = st
             fresh = true
+            if line != ""
+                hushed.store(false)
+            elif all_hushed(m)
+                hushed.store(true)
     if fresh and line != ""
         io.eprint(line)
+
+## Whether no group in `m` (the locked `groups`) has a line logged.
+fn all_hushed(m Map[str, GroupStat]) bool
+    for k in m.keys()
+        st := m.get(k) else continue
+        if st.said != ""
+            return false
+    true
 
 ## Logs `line` unless it is what backend `key` last logged.
 fn say_once(pool Pool, key str, line str)
     mut fresh := false
+    calm := pool.calm
     with pool.stats as mut m
         mut s := m.get(key) else Stat()
         if s.said != line
             s.said = line
             m[key] = s
             fresh = true
+            calm.store(false)
     if fresh
         io.eprint(line)
 

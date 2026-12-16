@@ -93,6 +93,8 @@ pub fn run_check(pool Pool, c Check)
         return
     while not pool.stop.load()
         got := probe(c)
+        inflight := counter(pool, c.key)
+        calm := pool.calm
         with pool.stats as mut m
             mut s := m.get(c.key) else Stat()
             if got.ok and not s.healthy
@@ -101,8 +103,9 @@ pub fn run_check(pool Pool, c Check)
             if got.load >= 0
                 s.load = got.load
                 s.load_at = time.now_ms()
-                s.active_at = s.active
+                s.active_at = if a := inflight then a.load() else s.active
             m[c.key] = s
+            calm.store(all_calm(m))
         mut waited := 0
         while waited < c.every_ms and not pool.stop.load()
             step := if c.every_ms - waited < 200 then c.every_ms - waited else 200
