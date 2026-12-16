@@ -123,7 +123,9 @@ fn who(st config.Setting, req msg.Request) str
 @allow("expr.match.3")
 pub fn charges(s List[config.Setting], req msg.Request, site str) List[Charge]
     mut out := List[Charge]()
-    for st in config.find_all(s, "tokens")
+    for st in s
+        if st.name != "tokens"
+            continue
         v := st.get("rate") else continue
         match v
             config.Value.Rate(count, per) =>

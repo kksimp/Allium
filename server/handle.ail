@@ -283,8 +283,8 @@ fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars,
 ## Host redirects and the handler, after the rate limits and plugins.
 fn after_plugins(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars, site str) msg.Reply
     # A redirect from a host (or path) is middleware: it applies first.
-    for rd in config.find_all(s, "redirect")
-        if rd.has("from")
+    for rd in s
+        if rd.name == "redirect" and rd.has("from")
             from := rd.text("from", "")
             hit := if from.starts_with("/") then req.path == from else req.host == from.to_lower()
             if hit
@@ -399,10 +399,10 @@ fn fastcgi(
 ## Whether the client may in: `deny` ranges refuse; once any `allow` is
 ## set, only its ranges get in.
 fn allowed(s List[config.Setting], req msg.Request) bool
+    if not config.has(s, "deny") and not config.has(s, "allow")
+        return true
     denies := config.find_all(s, "deny")
     allows := config.find_all(s, "allow")
-    if denies.len() == 0 and allows.len() == 0
-        return true
     ip := route.parse_ip(req.remote_ip()) else return false
     for d in denies
         if in_ranges(d, ip)
@@ -493,7 +493,9 @@ fn finish(req msg.Request, s List[config.Setting], packed files.Cache, mut r msg
             ms := h.duration("max_age", -1)
             if ms >= 0
                 r.set("strict-transport-security", "max-age={ms / 1000}")
-    for h in config.find_all(s, "header")
+    for h in s
+        if h.name != "header"
+            continue
         name := h.text("name", "")
         if n := name.strip_prefix("-")
             r.remove(n.to_lower())

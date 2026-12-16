@@ -10,7 +10,9 @@ use route
 ## The request after the first `rewrite` in `s` that matches its path, or
 ## none when none does.
 @allow("expr.match.3") pub fn rewrite(s List[config.Setting], req msg.Request) msg.Request?
-    for st in config.find_all(s, "rewrite")
+    for st in s
+        if st.name != "rewrite"
+            continue
         m := st.get("match") else continue
         caps := match m
             config.Value.Where(w) => matches(w, req.path) else continue

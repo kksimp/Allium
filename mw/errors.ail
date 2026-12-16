@@ -12,7 +12,9 @@ use route
 pub fn error_pages(s List[config.Setting], req msg.Request, v route.Vars, r msg.Reply) msg.Reply
     if r.status < 400
         return r
-    for st in config.find_all(s, "errors")
+    for st in s
+        if st.name != "errors"
+            continue
         codes := st.statuses("status")
         if not codes.contains(r.status)
             continue
