@@ -508,5 +508,8 @@ fn finish(req msg.Request, s List[config.Setting], packed files.Cache, mut r msg
 
 ## The text of `slot` of the setting `name`, or `fallback`.
 pub fn text_setting(s List[config.Setting], name str, slot str, fallback str) str
-    st := config.find(s, name) else return fallback
-    st.text(slot, fallback)
+    # Read in place: `config.find` returns a copy of the setting and its map.
+    for i in 0..s.len()
+        if s[i].name == name
+            return s[i].text(slot, fallback)
+    fallback
