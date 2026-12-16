@@ -486,11 +486,11 @@ fn status_json(sh Shared, started route.Plan) str
         po.set("tls", Json.Bool(p.tls))
         ports.push(po)
     o.set("ports", Json.Arr(ports))
-    stats := live.pool.stats.get()
     now := time.now_ms()
     mut ups := List[Json]()
-    for k in stats.keys().sorted()
-        st := stats.get(k) else continue
+    for ks in proxy.backend_states(live.pool)
+        k := ks.0
+        st := ks.1
         mut u := Json.Obj([])
         u.set("backend", Json.Str(k))
         u.set("up", Json.Bool(st.healthy and st.down_until <= now))

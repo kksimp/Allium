@@ -889,7 +889,9 @@ authenticated, and it names every site and backend.
 | `allium_start_time_seconds` | gauge | |
 
 `site` is the site's first address as written, or `-` for requests no site
-answered. The duration runs from the request head to the last byte of the
+answered. The `allium_upstream_*` series list every backend of the
+configuration's `proxy` lines from the start, and a backend found later
+(`discover`) once it has had a request. The duration runs from the request head to the last byte of the
 reply. Counters are kept across reloads.
 
 ## Tracing

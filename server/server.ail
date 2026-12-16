@@ -822,17 +822,7 @@ fn apply_now(c config.Config, text str, source str, sh Shared, started route.Pla
         return err
     old := sh.live.get()
     mut nl := live_of(full, plan)
-    nl.pool = proxy.Pool(
-        idle: old.pool.idle,
-        h2idle: old.pool.h2idle,
-        h3idle: old.pool.h3idle,
-        stats: old.pool.stats,
-        upstreams: nl.pool.upstreams,
-        stop: Atomic(false),
-        mirror: old.pool.mirror,
-        groups: old.pool.groups,
-        found: old.pool.found,
-    )
+    nl.pool = proxy.reloaded(old.pool, plan)
     sh.ai.cache.configure(c)
     sh.files.configure(c.setting("file_cache"))
     # A reload reopens the error log, so a rotated file is let go.
