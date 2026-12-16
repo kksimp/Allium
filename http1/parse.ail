@@ -118,13 +118,145 @@ pub fn tchar(c u8) bool
         33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => true
         _ => false
 
-fn is_token(b bytes) bool
-    if b.len() == 0
+## Whether `head[a..b]` is a token (RFC 9110 5.6.2), read in place.
+fn token_at(head bytes, a int, b int) bool
+    if b <= a
         return false
-    for c in b
-        if not tchar(c)
+    for i in a..b
+        if not tchar(head[i])
             return false
     true
+
+## "HTTP/1.1" or "HTTP/1.0" when `head[a..b]` is exactly that, as a constant.
+fn known_version(head bytes, a int, b int) str?
+    if b - a != 8 or head.u32_le(a) != 1347703880
+        return none
+    w := head.u32_le(a + 4)
+    if w == 825110831
+        return "HTTP/1.1"
+    if w == 808333615
+        return "HTTP/1.0"
+    none
+
+## The method at `head[a..b]` as a constant when it is GET, HEAD or POST.
+fn known_method(head bytes, a int, b int) str?
+    n := b - a
+    if n == 3 and head[a] == 71 and head[a + 1] == 69 and head[a + 2] == 84
+        return "GET"
+    if n == 4 and head.u32_le(a) == 1145128264
+        return "HEAD"
+    if n == 4 and head.u32_le(a) == 1414745936
+        return "POST"
+    none
+
+## The lower-case name of the request header field at `head[a..b]` when it is one
+## that clients send on most requests, as a constant: no allocation. As
+## upstream.ail's `known_name`: compared a word at a time with ASCII case folded.
+fn known_req_name(head bytes, a int, b int) str?
+    n := b - a
+    if n == 2
+        if head.u16_le(a).bit_or(8224) == 25972
+            return "te"
+    if n == 4
+        if head.u32_le(a).bit_or(538976288) == 1953722216
+            return "host"
+    if n == 5
+        if head.u32_le(a).bit_or(538976288) == 1735287154 and head[a + 4].to_int().bit_or(32) == 101
+            return "range"
+    if n == 6
+        if head.u32_le(a).bit_or(538976288) == 1701012321
+            and head.u16_le(a + 4).bit_or(8224) == 29808
+            return "accept"
+        if head.u32_le(a).bit_or(538976288) == 1802465123
+            and head.u16_le(a + 4).bit_or(8224) == 25961
+            return "cookie"
+        if head.u32_le(a).bit_or(538976288) == 1734963823
+            and head.u16_le(a + 4).bit_or(8224) == 28265
+            return "origin"
+        if head.u32_le(a).bit_or(538976288) == 1734439536
+            and head.u16_le(a + 4).bit_or(8224) == 24941
+            return "pragma"
+        if head.u32_le(a).bit_or(538976288) == 1701869669
+            and head.u16_le(a + 4).bit_or(8224) == 29795
+            return "expect"
+    if n == 7
+        if head.u32_le(a).bit_or(538976288) == 1701209458
+            and head.u16_le(a + 4).bit_or(8224) == 25970
+            and head[a + 6].to_int().bit_or(32) == 114
+            return "referer"
+        if head.u32_le(a).bit_or(538976288) == 1919381621
+            and head.u16_le(a + 4).bit_or(8224) == 25697
+            and head[a + 6].to_int().bit_or(32) == 101
+            return "upgrade"
+    if n == 10
+        if head.u32_le(a).bit_or(538976288) == 1919251317
+            and head.u32_le(a + 4).bit_or(538976288) == 1701273901
+            and head.u16_le(a + 8).bit_or(8224) == 29806
+            return "user-agent"
+        if head.u32_le(a).bit_or(538976288) == 1852731235
+            and head.u32_le(a + 4).bit_or(538976288) == 1769235301
+            and head.u16_le(a + 8).bit_or(8224) == 28271
+            return "connection"
+    if n == 12
+        if head.u32_le(a).bit_or(538976288) == 1953394531
+            and head.u32_le(a + 4).bit_or(538976288) == 762605157
+            and head.u32_le(a + 8).bit_or(538976288) == 1701869940
+            return "content-type"
+    if n == 13
+        if head.u32_le(a).bit_or(538976288) == 1848469097
+            and head.u32_le(a + 4).bit_or(538976288) == 761622127
+            and head.u32_le(a + 8).bit_or(538976288) == 1668571501
+            and head[a + 12].to_int().bit_or(32) == 104
+            return "if-none-match"
+        if head.u32_le(a).bit_or(538976288) == 1752462689
+            and head.u32_le(a + 4).bit_or(538976288) == 2053730927
+            and head.u32_le(a + 8).bit_or(538976288) == 1869182049
+            and head[a + 12].to_int().bit_or(32) == 110
+            return "authorization"
+        if head.u32_le(a).bit_or(538976288) == 1751343459
+            and head.u32_le(a + 4).bit_or(538976288) == 1868770661
+            and head.u32_le(a + 8).bit_or(538976288) == 1869771886
+            and head[a + 12].to_int().bit_or(32) == 108
+            return "cache-control"
+    if n == 14
+        if head.u32_le(a).bit_or(538976288) == 1953394531
+            and head.u32_le(a + 4).bit_or(538976288) == 762605157
+            and head.u32_le(a + 8).bit_or(538976288) == 1735288172
+            and head.u16_le(a + 12).bit_or(8224) == 26740
+            return "content-length"
+    if n == 15
+        if head.u32_le(a).bit_or(538976288) == 1701012321
+            and head.u32_le(a + 4).bit_or(538976288) == 1697477744
+            and head.u32_le(a + 8).bit_or(538976288) == 1685021550
+            and head.u16_le(a + 12).bit_or(8224) == 28265
+            and head[a + 14].to_int().bit_or(32) == 103
+            return "accept-encoding"
+        if head.u32_le(a).bit_or(538976288) == 1701012321
+            and head.u32_le(a + 4).bit_or(538976288) == 1814918256
+            and head.u32_le(a + 8).bit_or(538976288) == 1969712737
+            and head.u16_le(a + 12).bit_or(8224) == 26465
+            and head[a + 14].to_int().bit_or(32) == 101
+            return "accept-language"
+        if head.u32_le(a).bit_or(538976288) == 1868967288
+            and head.u32_le(a + 4).bit_or(538976288) == 1918990194
+            and head.u32_le(a + 8).bit_or(538976288) == 761554276
+            and head.u16_le(a + 12).bit_or(8224) == 28518
+            and head[a + 14].to_int().bit_or(32) == 114
+            return "x-forwarded-for"
+    if n == 17
+        if head.u32_le(a).bit_or(538976288) == 1831691881
+            and head.u32_le(a + 4).bit_or(538976288) == 1718183023
+            and head.u32_le(a + 8).bit_or(538976288) == 761554281
+            and head.u32_le(a + 12).bit_or(538976288) == 1668180339
+            and head[a + 16].to_int().bit_or(32) == 101
+            return "if-modified-since"
+        if head.u32_le(a).bit_or(538976288) == 1851880052
+            and head.u32_le(a + 4).bit_or(538976288) == 1919247987
+            and head.u32_le(a + 8).bit_or(538976288) == 1668179245
+            and head.u32_le(a + 12).bit_or(538976288) == 1852400751
+            and head[a + 16].to_int().bit_or(32) == 103
+            return "transfer-encoding"
+    none
 
 ## Reads a head (as `head_end` found it) into a `Head`, checking every rule
 ## above. `tls` and `port` describe the connection, `peer` the client.
@@ -151,29 +283,44 @@ pub fn parse_into(head bytes, lim Limits, mut h Head) ! Bad
     nl := at.len() / 2
     if nl == 0
         return bad(400, "empty request")
-    line := head[at[0]..at[1]]
-    if line.len() > lim.max_line
+    # The request line and every header are read by index in `head`: the
+    # common method, version and header names are constants, so a typical
+    # request allocates only its target and header values.
+    ls := at[0]
+    le := at[1]
+    if le - ls > lim.max_line
         return bad(414, "request line too long")
-    sp1 := line.find(b" ") else return bad(400, "malformed request line")
-    rest := line[sp1 + 1..]
-    sp2 := rest.find(b" ") else return bad(400, "malformed request line")
-    mb := line[0..sp1]
-    tb := rest[0..sp2]
-    vb := rest[sp2 + 1..]
-    if not is_token(mb)
+    mut sp1 := ls
+    while sp1 < le and head[sp1] != 32
+        sp1 += 1
+    if sp1 == le
+        return bad(400, "malformed request line")
+    mut sp2 := sp1 + 1
+    while sp2 < le and head[sp2] != 32
+        sp2 += 1
+    if sp2 == le
+        return bad(400, "malformed request line")
+    if not token_at(head, ls, sp1)
         return bad(400, "malformed method")
-    if tb.len() == 0
+    if sp2 == sp1 + 1
         return bad(400, "empty request target")
-    for c in tb
+    for i in sp1 + 1..sp2
+        c := head[i]
         if c <= 32 or c == 127
             return bad(400, "malformed request target")
-    version := vb.to_str() else return bad(400, "malformed version")
+    version := known_version(head, sp2 + 1, le) else head[sp2 + 1..le].to_str() else return bad(
+        400,
+        "malformed version",
+    )
     if version != "HTTP/1.1" and version != "HTTP/1.0"
         if version.starts_with("HTTP/") and version.len() == 8
             return bad(505, "unsupported HTTP version {version}")
         return bad(400, "malformed version")
-    method := mb.to_str() else return bad(400, "malformed method")
-    target := tb.to_str() else return bad(400, "request target is not UTF-8")
+    method := known_method(head, ls, sp1) else head[ls..sp1].to_str() else return bad(
+        400,
+        "malformed method",
+    )
+    target := head[sp1 + 1..sp2].to_str() else return bad(400, "request target is not UTF-8")
     h.req.method = method
     h.req.target = target
     h.req.version = version
@@ -189,15 +336,20 @@ pub fn parse_into(head bytes, lim Limits, mut h Head) ! Bad
             colon += 1
         if colon == e
             return bad(400, "header line without a colon")
-        nb := head[a..colon]
-        if not is_token(nb)
+        if not token_at(head, a, colon)
             return bad(400, "malformed header name")
         for i in colon + 1..e
             c := head[i]
             if (c < 32 and c != 9) or c == 127
                 return bad(400, "control character in a header value")
-        name := nb.text().to_lower()
-        value := head[colon + 1..e].text().trim()
+        mut vs := colon + 1
+        mut ve := e
+        while vs < ve and (head[vs] == 32 or head[vs] == 9)
+            vs += 1
+        while ve > vs and (head[ve - 1] == 32 or head[ve - 1] == 9)
+            ve -= 1
+        name := known_req_name(head, a, colon) else head[a..colon].text().to_lower()
+        value := if ve > vs then head[vs..ve].text() else ""
         h.req.headers.push(msg.Header(name: name, value: value))
         if h.req.headers.len() > lim.max_headers
             return bad(431, "too many header fields")
@@ -272,34 +424,44 @@ fn finish(mut h Head) ! Bad
     if hash := raw_path.find("#")
         return bad(400, "fragment in the request target")
     h.req.path = normalize(raw_path)?
-    # The fields the checks below need, in one pass over the headers.
-    mut hosts := List[str]()
-    mut tes := List[str]()
-    mut cls := List[str]()
+    # The fields the checks below need, in one pass over the headers; the
+    # rare framing headers are collected again only when present, so a
+    # typical request makes no list here.
+    mut hosts := 0
+    mut host_v := ""
+    mut tes := 0
+    mut cls := 0
+    mut conn_close := false
+    mut conn_keep := false
     for f in h.req.headers
         if f.name == "host"
-            hosts.push(f.value)
+            hosts += 1
+            host_v = f.value
         elif f.name == "transfer-encoding"
-            tes.push(f.value)
+            tes += 1
         elif f.name == "content-length"
-            cls.push(f.value)
+            cls += 1
+        elif f.name == "connection"
+            if msg.token_in(f.value, "close")
+                conn_close = true
+            if msg.token_in(f.value, "keep-alive")
+                conn_keep = true
     # Host (RFC 9112 3.2): exactly one in HTTP/1.1.
-    if hosts.len() > 1
+    if hosts > 1
         return bad(400, "more than one Host header")
-    if version == "HTTP/1.1" and hosts.len() == 0 and host_from_target == ""
+    if version == "HTTP/1.1" and hosts == 0 and host_from_target == ""
         return bad(400, "missing Host header")
-    host_text := if host_from_target
-        != "" then host_from_target elif hosts.len()
-        == 1 then hosts[0] else ""
+    host_text := if host_from_target != "" then host_from_target else host_v
     h.req.host = host_name(host_text)?
     # Framing (RFC 9112 6.1-6.3).
     mut framing := Framing.NoBody
-    if tes.len() > 0
-        if cls.len() > 0
+    if tes > 0
+        if cls > 0
             return bad(400, "Transfer-Encoding with Content-Length")
         if version == "HTTP/1.0"
             return bad(400, "Transfer-Encoding in HTTP/1.0")
-        codings := [c.trim().to_lower() for c in tes.join(",").split(",")]
+        values := [f.value for f in h.req.headers if f.name == "transfer-encoding"]
+        codings := [c.trim().to_lower() for c in values.join(",").split(",")]
         if codings.last() != "chunked"
             return bad(400, "Transfer-Encoding does not end with chunked")
         for k in 0..codings.len() - 1
@@ -308,10 +470,12 @@ fn finish(mut h Head) ! Bad
         if codings.len() > 1
             return bad(501, "unsupported transfer coding {codings[0]}")
         framing = Framing.Chunked
-    elif cls.len() > 0
+    elif cls > 0
         mut n := -1
-        for v in cls
-            for part in v.split(",")
+        for f in h.req.headers
+            if f.name != "content-length"
+                continue
+            for part in f.value.split(",")
                 k := content_length(part.trim()) else return bad(400, "malformed Content-Length")
                 if n >= 0 and k != n
                     return bad(400, "conflicting Content-Length values")
@@ -324,9 +488,7 @@ fn finish(mut h Head) ! Bad
         if e.to_lower() != "100-continue"
             return bad(417, "unsupported expectation")
         cont = version == "HTTP/1.1"
-    mut keep := h.req.has_token("connection", "keep-alive")
-    if version == "HTTP/1.1"
-        keep = not h.req.has_token("connection", "close")
+    keep := if version == "HTTP/1.1" then not conn_close else conn_keep
     h.framing = framing
     h.expect_continue = cont
     h.keep_alive = keep

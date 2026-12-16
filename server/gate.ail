@@ -42,9 +42,9 @@ fn maintenance_reply(s List[config.Setting]) msg.Reply?
 
 ## Applies the `replace` lines of `s` to `r`'s body.
 @allow("expr.match.3") fn replace_body(req msg.Request, s List[config.Setting], mut r msg.Reply)
-    rules := config.find_all(s, "replace")
-    if rules.len() == 0 or req.method == "HEAD" or r.status != 200
+    if not config.has(s, "replace") or req.method == "HEAD" or r.status != 200
         return
+    rules := config.find_all(s, "replace")
     if r.header("content-encoding") != none or not replaceable(r.header("content-type") else "")
         return
     data := match r.body

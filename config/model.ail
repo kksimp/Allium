@@ -214,9 +214,20 @@ pub fn Setting.has(self, key str) bool
 pub fn find_all(list List[Setting], name str) List[Setting]
     list.filter(|s| s.name == name)
 
+## Whether `list` has a setting named `name`. A plain loop: request paths ask
+## this for features a route rarely sets, and it allocates nothing.
+pub fn has(list List[Setting], name str) bool
+    for s in list
+        if s.name == name
+            return true
+    false
+
 ## The first setting named `name` in `list`.
 pub fn find(list List[Setting], name str) Setting?
-    list.find(|s| s.name == name)
+    for s in list
+        if s.name == name
+            return s
+    none
 
 ## The site's first setting named `name`.
 pub fn Site.setting(self, name str) Setting?

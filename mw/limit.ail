@@ -36,7 +36,9 @@ pub struct Verdict
 ## wins; delays add up.
 pub fn check_all(lim Limiter, s List[config.Setting], req msg.Request) Verdict
     mut out := Verdict()
-    for st in config.find_all(s, "limit")
+    for st in s
+        if st.name != "limit"
+            continue
         v := check(lim, st, req, now_us())
         if not v.ok
             return v
