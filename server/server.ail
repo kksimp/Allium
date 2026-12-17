@@ -13,6 +13,7 @@ use msg
 use mw
 use proxy
 use route
+use std.gc
 use std.net.http2
 
 ## What every connection task shares. Copies share the same cells.
@@ -139,6 +140,18 @@ fn parks(windows bool, park str?) bool
 fn park_on_windows()
     if on_windows() and env.get("AIL_PARK") == none
         env.set("AIL_PARK", "1")
+
+## The heap goal `allium run` gives the collector, in megabytes. A server's live heap is
+## small (about 20 MB) and the default goal tracks it, so the collector runs often. With
+## 128 MB a static keep-alive request needs about 8% less CPU (one core, 2026-12-17), and
+## the peak resident size of that test goes from 28 MB to 143 MB.
+GC_GOAL_MB := 128
+
+## Sets the collector's heap goal to `GC_GOAL_MB` (AIL mem.gc.9), unless the environment
+## sets `AIL_GC_GOAL_MB`, which AIL reads itself when the program starts.
+fn server_heap_goal()
+    if env.get("AIL_GC_GOAL_MB") == none
+        gc.tune(GC_GOAL_MB, 0)
 
 ## A 413 for a body whose declared length is over `max`.
 fn declared_over(f http1.Framing, max int) http1.Bad?
@@ -414,6 +427,7 @@ BACKEND_SCHEMES := ["http", "https", "h2c", "grpc", "grpcs", "h3", "unix"]
 ## Loads `path` and serves it until stopped. Returns the exit code.
 pub fn run(path str) int
     park_on_windows()
+    server_heap_goal()
     c := config.load(path) else err
         io.eprint("{err}")
         return 1

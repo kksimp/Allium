@@ -972,6 +972,14 @@ Setting `AIL_PARK=0` turns parking off on any system, to compare; Allium
 then waits in `accept` with one task per listener on Windows instead of
 four, so that the listeners alone cannot use up the pool.
 
+`allium run` also gives AIL's collector a heap goal of 128 MB: it collects
+after about 128 MB of new allocation, not after a few times the live data.
+A server's live data is small, so the default goal made it collect often.
+With the larger goal a static keep-alive request needs about 8% less CPU,
+and the server's memory grows by about 115 MB (28 MB to 143 MB in that
+test). Set `AIL_GC_GOAL_MB` in the environment to choose another goal; Allium
+then leaves the setting to AIL (AIL rule mem.gc.9).
+
 `workers` in the global block sets the size of that pool: a number from 1
 to 64, or `auto` for every core the machine has (slower efficiency cores
 included). Without it the pool is the cores the process may use (the fast
