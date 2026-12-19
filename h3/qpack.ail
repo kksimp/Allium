@@ -422,18 +422,27 @@ pub fn decode(section bytes) List[http2.Field] ! QpackError
 ## The field section for `fields`: static entries where name and value
 ## match, a static name with a literal value where the name matches, and
 ## literal names otherwise. Strings are not Huffman coded.
+## Each static table name's entries, in order (`encode` looks up a name once).
+STATIC_BY_NAME := static_by_name()
+
+fn static_by_name() Map[str, List[int]]
+    mut m := Map[str, List[int]]()
+    for i in 0..STATIC.len()
+        m.push(STATIC[i].0, i)
+    m
+
 pub fn encode(fields List[http2.Field]) bytes
     mut out := [0.to_u8(), 0.to_u8()]
     for f in fields
         mut exact := -1
         mut named := -1
-        for i in 0..STATIC.len()
-            if STATIC[i].0 == f.name
+        # The static entries with this name only, not the whole table.
+        if STATIC_BY_NAME.contains(f.name)
+            named = STATIC_BY_NAME[f.name][0]
+            for i in STATIC_BY_NAME[f.name]
                 if STATIC[i].1 == f.value
                     exact = i
                     break
-                if named < 0
-                    named = i
         if exact >= 0
             put_int(mut out, 192, 6, exact)
         elif named >= 0
