@@ -197,6 +197,26 @@ used as it is, the request's headers are read in one pass for `Host` and
 framing, and each route's `files` options are built once per configuration
 instead of for every request.
 
+### One core on AIL seed 2026.12.13a (cloud check, 2026-12-19)
+
+The same Allium source built with AIL seed 2026.12.12a and with 2026.12.13a,
+one server core (`workers 1`), the 1 KB file, three alternating 6-second runs
+each ([raw output](../bench/results/2026-12-19-cloud-1213a/README.md)). CPU is
+the server's own, per request.
+
+| Workload | 12.12a | 12.13a |
+|---|---:|---:|
+| HTTP/1.1, keep-alive (256 connections) | 50,500 req/s, 19 µs | 53,400 req/s, 18 µs |
+| HTTP/1.1, `Connection: close` | 10,900 req/s, 91 µs, 2-2.8 GB peak | 21,100 req/s, 46 µs, 280 MB peak |
+| New TLS 1.3 connection per request | 1,820 req/s, 544 µs, 890 MB peak | 3,940 req/s, 250 µs, 140-160 MB peak |
+
+The new seed halves the cost of a new connection. A closed connection no
+longer leaves memory behind in the runtime, and the TLS handshake uses the
+CPU's AES instructions, keeps HMAC pad states per secret, hashes the
+transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
+requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
+sets, peak memory stays between 130 and 160 MB in these runs.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
