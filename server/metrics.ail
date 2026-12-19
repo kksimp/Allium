@@ -74,9 +74,12 @@ fn new_hist() Hist
 pub fn count(m Metrics, site str, status int, ms float, sent int)
     key := "{site}|{status}"
     secs := ms / 1000.0
+    us := (ms * 1000.0).to_int()
     # In place, under one stripe's lock: nothing is copied, and the shared
     # lock is taken only the first time a stripe sees a site or a status.
-    with m.stripes[time.mono_ns() % STRIPES] as mut c
+    # The stripe is the request's time in microseconds, which varies from
+    # request to request as a clock read would, without one.
+    with m.stripes[(if us < 0 then 0 - us else us) % STRIPES] as mut c
         if not c.codes.contains(key) or not c.sites.contains(site)
             with m.counts as mut all
                 if not all.codes.contains(key)
@@ -93,7 +96,7 @@ pub fn count(m Metrics, site str, status int, ms float, sent int)
             i += 1
         if i < BUCKETS.len()
             c.sites[site].buckets[i].add(1)
-        c.sites[site].sum_us.add((ms * 1000.0).to_int())
+        c.sites[site].sum_us.add(us)
         c.sites[site].count.add(1)
         c.sites[site].bytes.add(sent)
 
