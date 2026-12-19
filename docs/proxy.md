@@ -616,12 +616,6 @@ goes on to the backend the same way. Use it for backends that serve only
 HTTP/3, or to keep QUIC's loss recovery on a lossy path between Allium and a
 distant backend.
 
-> **Known issue.** On the AIL commit Allium pins now, a backend that picks the
-> TLS 1.3 suite `TLS_AES_256_GCM_SHA384` (most do, Allium and aioquic
-> included) crashes Allium during the QUIC handshake. The fix is
-> [kksimp/ail#2781](https://github.com/kksimp/ail/pull/2781); Allium moves to
-> it once it lands in AIL.
-
 - QUIC always runs TLS 1.3, and the backend's certificate is checked as for
   `https://`, with the same four settings (`tls_verify`, `tls_ca`,
   `tls_server_name`, `tls_client`; see

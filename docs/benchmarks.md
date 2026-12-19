@@ -234,8 +234,10 @@ task waiting on a socket kept every later task alive. After 200,000 requests
 the server held 1.27 GB. The fix is in AIL
 ([kksimp/ail#2786](https://github.com/kksimp/ail/pull/2786)): with it the
 server holds 323 MB and, with that PR's other change, spends about 7% less
-CPU per request. Allium moves to
-it once it lands in AIL.
+CPU per request. The same PR seals TLS records in place and lets a handler's
+small write go without waiting for the connection's task: together they cut
+the HTTP/2 row's server CPU per request by about a third (123-138 µs to 85-94
+µs on this host). Allium pins an AIL commit with them since 2026-12-19.
 
 ### One core on AIL seed 2026.12.13a (cloud check, 2026-12-19)
 
