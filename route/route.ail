@@ -138,13 +138,16 @@ pub fn is_handler(s config.Setting) bool
 ## Recursive, so that no node is copied on the way down (a `mut node`
 ## walk copied the whole subtree at each step); the deepest captures win.
 pub fn Node.choose(self, req msg.Request) Chosen
-    i, got := self.pick(req)
-    if i < 0
-        return Chosen(id: self.id, label: self.label)
-    mut c := self.children[i].choose(req)
-    if c.captures.len() == 0
-        c.captures = got
-    c
+    i := self.pick(req)
+    if i >= 0
+        return self.children[i].choose(req)
+    if self.patterns.len() > 0
+        if hit := self.pattern_hit(req.path)
+            mut c := self.children[hit.0].choose(req)
+            if c.captures.len() == 0
+                c.captures = hit.1
+            return c
+    Chosen(id: self.id, label: self.label)
 
 ## The named route `name` (`@app`, without the @) of this site, if it has
 ## one.
@@ -153,21 +156,39 @@ pub fn Node.named_route(self, name str) Chosen?
     c := self.children[i]
     Chosen(id: c.id, label: c.label)
 
-## The child of this node that matches `req`, with any captures; -1 when
-## none does.
-fn Node.pick(self, req msg.Request)(int, List[str])
+## The child of this node that a `when`, exact or prefix route picks for
+## `req`; -1 when none does (patterns are tried by `choose`, which keeps
+## their captures).
+fn Node.pick(self, req msg.Request) int
+    if self.whens.len() > 0
+        w := self.when_child(req)
+        if w >= 0
+            return w
+    if i := self.exact.get(req.path)
+        return i
+    self.prefix_child(req.path)
+
+## The first `when` child whose conditions all hold for `req`, or -1.
+fn Node.when_child(self, req msg.Request) int
     for i in self.whens
         if all_hold(self.conds[i], req)
-            return (i, List[str]())
-    if i := self.exact.get(req.path)
-        return (i, List[str]())
+            return i
+    -1
+
+## The first prefix child `path` starts with, or -1. It takes the path
+## alone, so the loop reads `prefixes` in place.
+fn Node.prefix_child(self, path str) int
     for p in self.prefixes
-        if req.path.starts_with(p.path)
-            return (p.child, List[str]())
+        if path.starts_with(p.path)
+            return p.child
+    -1
+
+## The first pattern child that matches `path`, with its captures.
+fn Node.pattern_hit(self, path str)(int, List[str])?
     for p in self.patterns
-        if c := regex.captures(p.re, req.path)
-            return (p.child, [g else "" for g in c.groups])
-    (-1, List[str]())
+        if m := regex.captures(p.re, path)
+            return (p.child, [g else "" for g in m.groups])
+    none
 
 ## Whether every condition of a `when` route holds for `req`.
 pub fn all_hold(conds List[config.Cond], req msg.Request) bool

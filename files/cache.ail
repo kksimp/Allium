@@ -76,6 +76,10 @@ struct Stat
     body bytes = b""
     ## A kept file's `Last-Modified` value, made once with the entry.
     modified str = ""
+    ## A kept file's entity tag (no encoding) and media type by its
+    ## extension alone, made once with the entry.
+    etag str = ""
+    ctype str = ""
 
 pub fn new_cache() Cache
     Cache(
@@ -267,6 +271,8 @@ fn read_whole(path str, m Stat) Stat?
     out.kept = true
     out.body = body
     out.modified = msg.http_date(m.mtime)
+    out.etag = etag_of(m.mtime, m.size, "")
+    out.ctype = type_of(path)
     out
 
 fn stat_now(path str) Stat

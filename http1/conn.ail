@@ -279,6 +279,8 @@ pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
     # Pieces joined once at the end: one string and one copy to bytes,
     # not one of each per line.
     mut s := List[str]()
+    # Room for a typical head up front, so the list grows at most once.
+    s.reserve(16 + 4 * r.headers.len())
     s.push("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\n")
     if x.server != ""
         s.push("server: ")
