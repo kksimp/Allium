@@ -1047,21 +1047,19 @@ pub fn Conn.open_uni(mut self) int
 
 ## Queues `data` on stream `id`, and its end with `fin`.
 pub fn Conn.send(mut self, id int, data bytes, fin bool)
-    mut st := self.streams.get(id) else return
-    if st.fin
+    # In place: a copy of the stream would copy its buffers.
+    if not self.streams.contains(id) or self.streams[id].fin
         return
     if data.len() > 0
-        st.out.push(data)
-        st.out_len += data.len()
-    st.fin = fin
-    self.streams[id] = st
+        self.streams[id].out.push(data)
+        self.streams[id].out_len += data.len()
+    self.streams[id].fin = fin
 
 ## Whether the application may still write on stream `id`: it is open
 ## and neither its end was queued nor the client asked Allium to stop
 ## (STOP_SENDING).
 pub fn Conn.writable(self, id int) bool
-    st := self.streams.get(id) else return false
-    not st.fin
+    self.streams.contains(id) and not self.streams[id].fin
 
 ## Uses BBR congestion control (bbr.ail) instead of NewReno for the data
 ## of the connection.
@@ -1074,8 +1072,7 @@ pub fn Conn.pending(self) bool
     for sp in 0..3
         if self.spaces[sp].queue.len() > 0 or self.spaces[sp].ack_due
             return true
-    for id in self.streams.keys()
-        st := self.streams.get(id) else continue
+    for _, st in self.streams
         if st.out_len > 0 or (st.fin and not st.fin_sent)
             return true
     false
@@ -1088,14 +1085,14 @@ pub fn Conn.fresh(self, now int, margin_us int) bool
 
 ## Bytes queued and not yet sent on stream `id`.
 pub fn Conn.unsent(self, id int) int
-    st := self.streams.get(id) else return 0
-    st.out_len
+    if not self.streams.contains(id)
+        return 0
+    self.streams[id].out_len
 
 ## Whether everything written was sent and acknowledged: no stream data
 ## or end waiting, and nothing in flight.
 pub fn Conn.quiet(self) bool
-    for id in self.streams.keys()
-        st := self.streams.get(id) else continue
+    for _, st in self.streams
         if st.out_len > 0 or (st.fin and not st.fin_sent)
             return false
     self.spaces[APP].rec.in_flight == 0
@@ -1107,9 +1104,10 @@ pub fn Conn.stop_sending(mut self, id int, code int)
 
 ## Forgets a stream both sides are done with.
 pub fn Conn.forget(mut self, id int)
-    if st := self.streams.get(id)
-        if st.out_len == 0 and (st.fin_sent or st.closed)
-            self.streams.remove(id)
+    if self.streams.contains(id)
+        and self.streams[id].out_len == 0
+        and (self.streams[id].fin_sent or self.streams[id].closed)
+        self.streams.remove(id)
 
 ## The request streams retired since the last call (server side): their
 ## replies went out and their requests were read, so the application can
