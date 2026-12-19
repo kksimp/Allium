@@ -197,6 +197,46 @@ used as it is, the request's headers are read in one pass for `Host` and
 framing, and each route's `files` options are built once per configuration
 instead of for every request.
 
+### Proxy, HTTP/2 and HTTP/3 rows on AIL seed 2026.12.13a (cloud check, 2026-12-19)
+
+Allium at `af72776` (AIL main `80078fc9`, seed 2026.12.13a) against nginx, on
+the same 4-core cloud host as the other cloud checks on this page: server on
+cores 0-1, origin on 2, load on 3 for the proxy rows and on 2-3 for the
+others, 3 runs of 10 s after a 3 s warm-up, no errors ([summary](../bench/results/2026-12-19-cloud-main-af72776/summary.md)).
+Medians in requests per second. Where nginx is load-capped, the load generator
+set its number, so Allium's real share is lower still.
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 3 | Reverse proxy | 113,913 | 46,978 | 41% |
+| 5 | HTTP/2 over TLS | 310,364 | 15,076 | 5% |
+| 8 | HTTP/3 over QUIC | 295,668 | 30,261 | 10% |
+| 9 | Proxy cache hit | 155,372 (load-capped) | 93,927 | 60% or less |
+| 11 | Least-connections balancing | 132,252 (load-capped) | 41,850 | 32% or less |
+
+Since the proxy rows were measured on seed 2026.12.12a (above), rows 3 and 11
+are about 1.6 times faster and row 9 about 1.7 times. Most of that came from
+the AIL runtime: an AIL mutex now wakes one waiter instead of all of them, a
+waiting task's stack buffer is reused, and `allium run` sets a 128 MB heap
+goal. In Allium, backend connection counts are atomics instead of a lock, so a
+proxied request no longer takes the statistics lock. HTTP/3 requests no longer
+copy a stream to write to it, QPACK finds a static-table entry by name with
+one map lookup, and the loss timers look at one packet instead of the whole
+list of packets in flight: about 5% less CPU per request.
+
+What remains on rows 3, 9 and 11 is spread thin. On the proxy row the kernel
+takes about half of the CPU (mostly loopback sends and the wake-ups they
+cause), the AIL runtime about a third and Allium's own code about 15%.
+
+HTTP/2 kept every stream's two tasks in memory until the server stopped: a
+finished task taken off AIL's run queue still pointed at the next one, so one
+task waiting on a socket kept every later task alive. After 200,000 requests
+the server held 1.27 GB. The fix is in AIL
+([kksimp/ail#2786](https://github.com/kksimp/ail/pull/2786)): with it the
+server holds 323 MB and, with that PR's other change, spends about 7% less
+CPU per request. Allium moves to
+it once it lands in AIL.
+
 ### One core on AIL seed 2026.12.13a (cloud check, 2026-12-19)
 
 The same Allium source built with AIL seed 2026.12.12a and with 2026.12.13a,
