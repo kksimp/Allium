@@ -43,6 +43,10 @@ struct Found
     body bytes = b""
     ## Its `Last-Modified` value when the cache made it already, else "".
     modified str = ""
+    ## Its entity tag without an encoding, and its media type by extension
+    ## alone, when the cache made them already, else "".
+    etag str = ""
+    ctype str = ""
 
 ## The most ranges one request may ask for; more is answered with the
 ## whole file, as a client asking for that many gains nothing from ranges.
@@ -248,7 +252,14 @@ fn serve_path(req msg.Request, o Options, c Cache, p str, redirect_dirs bool) ms
         kept: m.kept,
         body: m.body,
         modified: m.modified,
+        etag: m.etag,
+        ctype: m.ctype,
     ))
+
+## The entity tag of a file of this modification time and size, stored
+## with `encoding` (or "").
+fn etag_of(mtime int, size int, encoding str) str
+    "\"{mtime.to_hex()}-{size.to_hex()}{encoding}\""
 
 ## The reply for one file: validators, conditional requests, ranges and the
 ## precompressed neighbour.
@@ -262,10 +273,12 @@ fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
 ## neighbour of it in `encoding`. The reply is made first and its headers
 ## pushed into it: a reply built from a local list would copy the list.
 fn send_as(req msg.Request, o Options, path str, f Found, encoding str) msg.Reply
-    ctype := type_with(path, o.types, o.default_type)
-    etag := "\"{f.mtime.to_hex()}-{f.size.to_hex()}{encoding}\""
+    cached := f.ctype != "" and f.path == path and o.types.len() == 0 and o.default_type == ""
+    ctype := if cached then f.ctype else type_with(path, o.types, o.default_type)
+    etag := if f.etag != "" and encoding == "" then f.etag else etag_of(f.mtime, f.size, encoding)
     lm := if f.modified != "" then f.modified else msg.http_date(f.mtime)
     mut r := msg.Reply(status: 200)
+    r.headers.reserve(8 + o.extra.len())
     r.headers.push(msg.Header(name: "content-type", value: ctype))
     r.headers.push(msg.Header(name: "last-modified", value: lm))
     if o.etag

@@ -359,6 +359,7 @@ pub fn parse_into(head bytes, lim Limits, mut h Head) ! Bad
 ## (two per line, the end before any CR), with the same refusals.
 fn line_bounds(head bytes) List[int] ! Bad
     mut out := List[int]()
+    out.reserve(32)
     mut start := 0
     mut i := 0
     while i < head.len()
@@ -529,8 +530,8 @@ pub fn host_name(v str) str ! Bad
 fn valid_port(s str) bool
     if not s.starts_with(":") or s.len() < 2 or s.len() > 6
         return false
-    for c in s.slice(1, s.len()).chars()
-        if not c.is_digit()
+    for i in 1..s.len()
+        if not (s.char_at(i) else ' ').is_digit()
             return false
     true
 
