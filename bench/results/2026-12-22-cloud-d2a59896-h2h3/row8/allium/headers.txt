@@ -1,0 +1,9 @@
+HTTP/2 200 
+server: allium
+date: Tue, 22 Dec 2026 20:24:37 GMT
+content-type: application/octet-stream
+last-modified: Sun, 13 Dec 2026 08:14:23 GMT
+etag: "1a26e77a1b5-400"
+accept-ranges: bytes
+alt-svc: h3=":8443"; ma=86400
+

@@ -259,6 +259,37 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### HTTP/2 and HTTP/3 on AIL main d2a59896 (cloud check, 2026-12-22)
+
+Allium at `564ca83` built with each AIL commit, five runs of each in turn on one
+4-core cloud host with two server cores
+([all runs](../bench/results/2026-12-22-cloud-d2a59896-h2h3/README.md)). Medians;
+the time is the server's CPU per request.
+
+| Row | AIL 2cbb1440 | AIL d2a59896 | Change |
+|---|---:|---:|---:|
+| 5, HTTP/2 | 19,561 req/s, 96 µs | 30,504 req/s, 63 µs | 56% more requests |
+| 8, HTTP/3 | 58,357 req/s, 27 µs | 62,093 req/s, 27 µs | 6% more requests |
+
+HTTP/3 was faster in all five rounds, by 6 to 20%, but this host varies about as
+much from run to run, so its size is uncertain. An HTTP/2
+reply now usually leaves in one write instead of three, and packet encryption no
+longer allocates scratch memory
+([kksimp/ail#2976](https://github.com/kksimp/ail/pull/2976)).
+
+Memory under a steady HTTP/2 load no longer climbs
+([kksimp/ail#2969](https://github.com/kksimp/ail/issues/2969)): 163 to 184 MB
+over 2.3 million requests, where the older commit reached 648 MB after 1.3
+million.
+
+Against nginx on the same host, 3 runs of 10 s, no errors
+([summary](../bench/results/2026-12-22-cloud-d2a59896-h2h3/summary.md)):
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 5 | HTTP/2 over TLS | 324,483 | 33,648 | 10% |
+| 8 | HTTP/3 over QUIC | 259,739 | 60,667 | 23% |
+
 ### New HTTP/1.1 connections (cloud check, 2026-12-22)
 
 Each accepted connection copied the server's shared state (the handles of its
@@ -349,7 +380,7 @@ On the benchmark harness, on the same host and day, nginx answers 192,418
 requests per second on this row and Allium 45,080, or 23%
 ([summary](../bench/results/2026-12-22-cloud-h3-allocs/summary.md)). It was 12%
 in the check below. About 10 KB of what is still allocated per request is
-scratch memory of AIL's packet encryption.
+scratch memory of AIL's packet encryption, which AIL d2a59896 (above) removed.
 
 ### HTTP/2 and HTTP/3 on AIL main 2cbb1440 (cloud check, 2026-12-22)
 
@@ -387,8 +418,9 @@ little to show in requests per second on this host.
 Under a steady HTTP/2 load the server's memory grows well past the 128 MB heap
 goal: about 830 MB after 1.9 million requests, with both AIL commits. The data
 in use stays near 100 MB, so this is the collector's heap and not a leak in
-Allium; it is reported as
-[kksimp/ail#2969](https://github.com/kksimp/ail/issues/2969).
+Allium; it was reported as
+[kksimp/ail#2969](https://github.com/kksimp/ail/issues/2969) and is fixed in
+AIL d2a59896 (above).
 
 ### Memory under `Connection: close` (cloud check, 2026-12-22)
 
