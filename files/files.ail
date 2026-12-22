@@ -141,6 +141,10 @@ fn fs_path(o Options, cache Cache, p0 str) str?
     root := strip_slash(o.root)
     if segs.len() == 0
         return root
+    checked_path(root, cache, segs)
+
+## `linked_inside`, kept in the open-file cache.
+fn checked_path(root str, cache Cache, segs List[str]) str?
     if cache.on()
         key := "p{root}\n{segs.join("/")}"
         if got := cache.find(key)
@@ -185,9 +189,10 @@ fn linked_inside(root str, segs List[str]) str?
     mut at := root
     for s in segs
         at = "{at}/{s}"
-        if target := fs.read_link(at)
-            if not inside(root, at, target)
+        if _ := fs.read_link(at)
+            if not stays_inside(root, segs)
                 return none
+            return "{root}/{segs.join("/")}"
         else err
             _ := err
     at
@@ -198,14 +203,91 @@ fn strip_slash(x str) str
         s = s.slice(0, s.len() - 1)
     s
 
-## Whether a symbolic link at `link` holding `target` resolves inside
-## `root`. Only the text is compared, so a link to another link that leaves
-## the root is caught when that one is checked.
-fn inside(root str, link str, target str) bool
-    dir := link.slice(0, link.rfind("/") else 0)
-    full := if target.starts_with("/") then target else "{dir}/{target}"
-    c := clean(full) else return false
-    c == root or c.starts_with("{root}/")
+## Whether following the links of `segs` under `root` one at a time, as the
+## system does, never leaves the root. A relative link may not climb above
+## the root, and an absolute one has to name a path under it. Only links
+## below the root are followed: the root itself may be reached through one.
+fn stays_inside(root str, segs List[str]) bool
+    windows := on_windows()
+    base := link_text(root, windows)
+    mut pending := segs.join("/").split("/")
+    mut under := List[str]()
+    mut links := 0
+    mut i := 0
+    while i < pending.len()
+        s := pending[i]
+        i += 1
+        if s == "" or s == "."
+            continue
+        if s == ".."
+            if under.pop() == none
+                return false
+            continue
+        under.push(s)
+        target := fs.read_link("{root}/{under.join("/")}") else err
+            _ := err
+            continue
+        links += 1
+        if links > 40
+            return false
+        under.pop()
+        t := link_text(target, windows)
+        mut next := List[str]()
+        if is_absolute(t, windows)
+            next = below(base, t) else return false
+            under = List[str]()
+        else
+            # A drive-relative `C:x`, or a `..` Windows would drop from the
+            # text before following the links in front of it.
+            if windows and (t.contains(":") or climbs_late(t))
+                return false
+            next = t.split("/")
+        for k in i..pending.len()
+            next.push(pending[k])
+        pending = next
+        i = 0
+    true
+
+## A path or link target with `/` between its segments.
+fn link_text(p str, windows bool) str
+    if windows then p.replace("\\", "/") else p
+
+fn is_absolute(p str, windows bool) bool
+    if p.starts_with("/")
+        return true
+    cs := p.chars()
+    windows and cs.len() > 1 and cs[1] == ':' and p.contains(":/")
+
+## The segments of `t` after those of `root`, or none when `t` is not under
+## it. Both absolute or both not, and UNC paths only match UNC paths.
+fn below(root str, t str) List[str]?
+    if root.starts_with("/") != t.starts_with("/") or root.starts_with("//") != t.starts_with("//")
+        return none
+    want := root.split("/").filter(|s| s != "" and s != ".")
+    have := t.split("/").filter(|s| s != "" and s != ".")
+    if have.len() < want.len()
+        return none
+    for i in 0..want.len()
+        if have[i] != want[i]
+            return none
+    mut rest := List[str]()
+    for i in want.len()..have.len()
+        rest.push(have[i])
+    rest
+
+## Whether `t` has a `..` after a named segment.
+fn climbs_late(t str) bool
+    mut named := false
+    for s in t.split("/")
+        if s == ".." and named
+            return true
+        if s != "" and s != "." and s != ".."
+            named = true
+    false
+
+## Whether this is Windows (`OS` is `Windows_NT` there).
+fn on_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
 
 ## A file (not a directory) at request path `p`.
 fn lookup(o Options, c Cache, p str) Found?
@@ -268,7 +350,7 @@ fn etag_of(mtime int, size int, encoding str) str
 ## precompressed neighbour.
 fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
     if o.precompressed
-        if pick := neighbour(req, f0, c)
+        if pick := neighbour(req, o, f0, c)
             return send_as(req, o, f0.path, pick.1, pick.0)
     send_as(req, o, f0.path, f0, "")
 
@@ -439,14 +521,19 @@ fn digits(s str) int?
     s.to_int()
 
 ## The precompressed file to send instead of `f`, if the client accepts its
-## encoding and it exists: `.br`, then `.zst`, then `.gz`.
-fn neighbour(req msg.Request, f Found, c Cache)(str, Found)?
+## encoding and it exists: `.br`, then `.zst`, then `.gz`. A symbolic link
+## in its place is followed only as far as the root, like any other file.
+fn neighbour(req msg.Request, o Options, f Found, c Cache)(str, Found)?
     ae := req.header("accept-encoding") else return none
+    root := strip_slash(o.root)
     for enc in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
         if accepts(ae, enc.0)
             p := "{f.path}{enc.1}"
             m := stat_of(c, p)
-            if m.kind == STAT_FILE
+            if m.kind != STAT_FILE
+                continue
+            rel := p.strip_prefix("{root}/") else continue
+            if _ := checked_path(root, c, rel.split("/").filter(|s| s != ""))
                 return (enc.0, Found(path: p, size: m.size, mtime: f.mtime))
     none
 

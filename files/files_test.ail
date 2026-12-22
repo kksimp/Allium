@@ -94,6 +94,45 @@ fn go(o Options, r msg.Request) msg.Reply
     assert_eq(go(o, req("/escape.txt", [])).status, 404)
     assert_eq(go(o, req("/ok.txt", [])).status, 200)
 
+## Links are followed the way the system follows them: an absolute target
+## under the root and a `..` that stays under it are served, and a link that
+## only leaves the root through another link is not.
+@needs(fs) @test fn symlinks_are_resolved_link_by_link()
+    dir := test.temp_dir()
+    fs.make_dir("{dir}/root")?
+    fs.make_dir("{dir}/root/sub")?
+    fs.make_dir("{dir}/out")?
+    fs.write_text("{dir}/root/in.txt", "in")?
+    fs.write_text("{dir}/out/secret.txt", "secret")?
+    fs.symlink("../out", "{dir}/root/away") else err
+        if err.kind == fs.IoKind.Permission
+            return
+        return err
+    fs.symlink("away/secret.txt", "{dir}/root/through.txt")?
+    fs.symlink("../in.txt", "{dir}/root/sub/up.txt")?
+    fs.symlink("{dir}/root/in.txt", "{dir}/root/abs.txt")?
+    fs.symlink("sub/up.txt", "{dir}/root/twice.txt")?
+    o := Options(root: "{dir}/root")
+    for p in ["/sub/up.txt", "/abs.txt", "/twice.txt"]
+        assert_eq(go(o, req(p, [])).status, 200)
+    for p in ["/away/secret.txt", "/through.txt"]
+        assert_eq(go(o, req(p, [])).status, 404)
+
+@needs(fs) @test fn precompressed_links_may_not_leave_the_root()
+    dir := test.temp_dir()
+    fs.make_dir("{dir}/root")?
+    fs.make_dir("{dir}/out")?
+    fs.write_text("{dir}/root/a.txt", "plain")?
+    fs.write_text("{dir}/out/secret.txt", "secret")?
+    fs.symlink("../out/secret.txt", "{dir}/root/a.txt.gz") else err
+        if err.kind == fs.IoKind.Permission
+            return
+        return err
+    o := Options(root: "{dir}/root", precompressed: true)
+    r := go(o, req("/a.txt", [msg.Header(name: "accept-encoding", value: "gzip")]))
+    assert_eq(r.status, 200)
+    assert(r.header("content-encoding") == none)
+
 @needs(fs) @test fn conditional_requests()
     dir := test.temp_dir()
     site(dir)?
@@ -245,3 +284,14 @@ fn go(o Options, r msg.Request) msg.Reply
     o.try = ["\{path}", "@app"]
     assert_eq(go(o, req("/a.txt", [])).length, 10)
     assert_eq(serve(req("/nope", []), o, route.Vars(req: req("/nope", []))).reroute, "@app")
+
+@test fn link_targets_are_compared_by_segment()
+    assert_eq(below("/srv/www", "/srv/www/a/b"), ["a", "b"])
+    assert_eq(below("C:/srv/www", "C:/srv/www/a"), ["a"])
+    assert(below("/srv/www", "/srv/wwwx/a") == none)
+    assert(below("/srv/www", "srv/www/a") == none)
+    assert(below("//host/share", "/host/share/a") == none)
+    assert(is_absolute("C:/x", true))
+    assert(not is_absolute("C:x", true))
+    assert(climbs_late("sub/../a"))
+    assert(not climbs_late("../../a"))

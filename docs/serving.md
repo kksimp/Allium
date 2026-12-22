@@ -472,7 +472,7 @@ example.com
 | Validators | `ETag` (from the size and modification time) and `Last-Modified`; `etag off` drops the `ETag` |
 | Conditional requests | `If-None-Match` and `If-Modified-Since` give `304`; `If-Match` and `If-Unmodified-Since` give `412` when they fail |
 | Ranges | One range gives `206` with `Content-Range`; several give `multipart/byteranges`; none satisfiable gives `416`; `If-Range` is honoured; more than 64 ranges are answered with the whole file |
-| Precompressed files | Off; `precompressed on` serves `FILE.br`, `FILE.zst` or `FILE.gz` (in that order) when the client accepts the encoding |
+| Precompressed files | Off; `precompressed on` serves `FILE.br`, `FILE.zst` or `FILE.gz` (in that order) when the client accepts the encoding. A symbolic link among them that leads outside `root` is ignored |
 | Media types | Built in for about 70 extensions; unknown ones are `application/octet-stream`. `media_type mjs, js -> text/javascript` adds or replaces one, and `default_media_type text/plain` sets the type of an unknown extension, for a site or route |
 
 On Linux and macOS a file body over plain HTTP/1.1 is sent with `sendfile`,
