@@ -276,27 +276,27 @@ pub struct Exchange
 ## (a backend's, passed on by the proxy) are left out, as on HTTP/2 and
 ## HTTP/3, so the client never gets two.
 pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
-    # Pieces joined once at the end: one string and one copy to bytes,
-    # not one of each per line.
-    mut s := List[str]()
-    # Room for a typical head up front, so the list grows at most once.
-    s.reserve(16 + 4 * r.headers.len())
-    s.push("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\n")
+    bytes.concat(head_parts(r, x, chunked))
+
+## The pieces of a reply's head, in order. They are joined once, together
+## with a small body, so a reply is one new `bytes` and one copy.
+fn head_parts(r msg.Reply, x Exchange, chunked bool) List[bytes]
+    mut s := List[bytes]()
+    # Room for a typical head and its body up front, so the list grows at
+    # most once.
+    s.reserve(8 + 4 * r.headers.len())
     if x.server != ""
-        s.push("server: ")
-        s.push(x.server)
-        s.push("\r\n")
-    s.push("date: ")
-    s.push(x.date)
-    s.push("\r\n")
+        s.push("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\nserver: {x.server}\r\ndate: {x.date}\r\n".to_bytes())
+    else
+        s.push("HTTP/1.1 {r.status} {msg.status_text(r.status)}\r\ndate: {x.date}\r\n".to_bytes())
     if r.status == 101
         # Switching protocols (RFC 9110 15.2.2): the reply's own `upgrade`
         # and `connection` headers, and nothing about a body.
         for h in r.headers
             if h.name != "server" and h.name != "date"
                 push_field(mut s, h)
-        s.push("\r\n")
-        return s.join("").to_bytes()
+        s.push(b"\r\n")
+        return s
     for h in r.headers
         if h.name == "content-length"
             or h.name == "transfer-encoding"
@@ -306,22 +306,27 @@ pub fn head_bytes(r msg.Reply, x Exchange, chunked bool) bytes
             continue
         push_field(mut s, h)
     no_body := r.status < 200 or r.status == 204 or r.status == 304
-    if chunked
-        s.push("transfer-encoding: chunked\r\n")
+    # The last piece ends the head: the framing fields and the empty line.
+    length := if chunked
+        "transfer-encoding: chunked\r\n"
     elif not no_body and r.length >= 0
-        s.push("content-length: {r.length}\r\n")
-    if not x.keep_alive
-        s.push("connection: close\r\n")
+        "content-length: {r.length}\r\n"
+    else
+        ""
+    alive := if not x.keep_alive
+        "connection: close\r\n"
     elif x.version == "HTTP/1.0"
-        s.push("connection: keep-alive\r\n")
-    s.push("\r\n")
-    s.join("").to_bytes()
+        "connection: keep-alive\r\n"
+    else
+        ""
+    s.push("{length}{alive}\r\n".to_bytes())
+    s
 
-fn push_field(mut s List[str], h msg.Header)
-    s.push(h.name)
-    s.push(": ")
-    s.push(h.value)
-    s.push("\r\n")
+fn push_field(mut s List[bytes], h msg.Header)
+    s.push(h.name.to_bytes())
+    s.push(b": ")
+    s.push(h.value.to_bytes())
+    s.push(b"\r\n")
 
 fn wr(conn net.Conn, b bytes) ! Bad
     conn.write_bytes(b) else err
@@ -334,25 +339,34 @@ fn wr(conn net.Conn, b bytes) ! Bad
 pub fn write_reply(conn net.Conn, r msg.Reply, x Exchange) int ! Bad
     skip := msg.bodiless(x.method, r.status)
     chunked := not skip and r.length < 0 and x.version == "HTTP/1.1"
-    head := head_bytes(r, x, chunked)
+    # Joined where it is sent: a small body goes into the same `bytes`.
+    mut parts := head_parts(r, x, chunked)
     match r.body
         msg.Body.Empty =>
-            wr(conn, head)?
+            wr(conn, bytes.concat(parts))?
             0
         msg.Body.Data(b) =>
             if skip
-                wr(conn, head)?
+                wr(conn, bytes.concat(parts))?
                 return 0
             if b.len() <= 65536
-                wr(conn, head + b)?
+                parts.push(b)
+                wr(conn, bytes.concat(parts))?
             else
-                wr(conn, head)?
+                wr(conn, bytes.concat(parts))?
                 wr(conn, b)?
             b.len()
-        msg.Body.File(fd, p, off, n) => write_file(conn, head, skip, fd, off, n)?
-        msg.Body.Ranges(fd, p, parts, tail) => write_ranges(conn, head, skip, fd, parts, tail)?
+        msg.Body.File(fd, p, off, n) => write_file(conn, bytes.concat(parts), skip, fd, off, n)?
+        msg.Body.Ranges(fd, p, ranges, tail) => write_ranges(
+            conn,
+            bytes.concat(parts),
+            skip,
+            fd,
+            ranges,
+            tail,
+        )?
         msg.Body.Stream(src) =>
-            wr(conn, head)?
+            wr(conn, bytes.concat(parts))?
             if skip
                 f := src.done
                 f(false)

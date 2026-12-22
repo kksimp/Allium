@@ -289,19 +289,29 @@ fn after_plugins(ctx Ctx, req msg.Request, s List[config.Setting], v route.Vars,
             hit := if from.starts_with("/") then req.path == from else req.host == from.to_lower()
             if hit
                 return redirect_to(rd, req, v, from.starts_with("/"))
-    handler := s.find(|x| route.is_handler(x)) else return msg.error_page(404)
+    # By index: a copy of the setting would copy its arguments too.
+    at := handler_at(s)
+    if at < 0
+        return msg.error_page(404)
     # The semantic cache (spec 3.12): a hit costs no backend call and no
     # tokens, so it comes before the token quota.
     if rule := ai.rule_of(s)
         look := ctx.ai.cache.lookup(rule, req, v, site)
         if hit := look.hit
             return hit
-        mut r := quota_then(ctx, req, s, v, handler, site)
+        mut r := quota_then(ctx, req, s, v, s[at], site)
         ctx.ai.cache.store(rule, look, mut r)
         return r
     if c := config.find(s, "cache")
-        return cached(ctx, req, s, v, c, handler, site)
-    quota_then(ctx, req, s, v, handler, site)
+        return cached(ctx, req, s, v, c, s[at], site)
+    quota_then(ctx, req, s, v, s[at], site)
+
+## Where the route's handler is in its settings, or -1.
+fn handler_at(s List[config.Setting]) int
+    for i in 0..s.len()
+        if route.is_handler(s[i])
+            return i
+    -1
 
 ## Token quotas (spec 3.12): a key whose budget is spent is refused before
 ## the backend is asked; otherwise the reply's usage is counted as it

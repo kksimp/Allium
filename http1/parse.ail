@@ -521,11 +521,21 @@ pub fn host_name(v str) str ! Bad
         h = h.slice(0, colon)
     if h.ends_with(".")
         h = h.slice(0, h.len() - 1)
+    # Nearly every name is plain ASCII: its bytes are enough.
+    if plain_host(h.to_bytes())
+        return h
     for c in h.chars()
         ok := c.is_alpha() or c.is_digit() or c == '-' or c == '.' or c == '_'
         if not ok
             return bad(400, "malformed Host")
     h
+
+## Whether every byte is a lower-case ASCII letter, a digit, `-`, `.` or `_`.
+fn plain_host(b bytes) bool
+    for c in b
+        if not ((c >= 97 and c <= 122) or (c >= 45 and c <= 57 and c != 47) or c == 95)
+            return false
+    true
 
 fn valid_port(s str) bool
     if not s.starts_with(":") or s.len() < 2 or s.len() > 6

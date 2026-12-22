@@ -278,6 +278,16 @@ session Allium used less CPU than nginx for a new TLS 1.3 connection per request
 (246 µs against 277 µs), and more for kept-alive connections (about 14 to 17 µs
 against 10 µs in the clear, 24 µs against 16 µs over TLS).
 
+### Kept-alive HTTP/1.1 requests (cloud check, 2026-12-22)
+
+A reply's head and a small body are now joined in one step, and choosing the route's
+handler no longer copies its settings. On one server core with the 1 KB file, Allium's
+own code takes about 9% less CPU per request (9.6 µs before, 8.3 µs after, medians of 18
+paired runs). Total CPU per request, which includes the system's share, fell by about 4%,
+which is within reach of the host's noise
+([all runs](../bench/results/2026-12-22-cloud-keepalive/README.md)). nginx remains ahead
+on this workload: about 13 µs per request against 19 µs.
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes
