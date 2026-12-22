@@ -123,7 +123,9 @@ def main():
             break
     if len(a) != len(b):
         return f"{len(a)} log lines and {len(b)}"
-    for x, y in zip(a, b):
+    # Each connection is its own task, so lines of two connections may be written
+    # in either order.
+    for x, y in zip(sorted(a), sorted(b)):
         if x != y:
             return f"different log lines: {x} and {y}"
     # A replaced file is seen within `valid` (1 s).
