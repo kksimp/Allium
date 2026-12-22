@@ -141,6 +141,10 @@ fn fs_path(o Options, cache Cache, p0 str) str?
     root := strip_slash(o.root)
     if segs.len() == 0
         return root
+    checked_path(root, cache, segs)
+
+## `linked_inside`, kept in the open-file cache.
+fn checked_path(root str, cache Cache, segs List[str]) str?
     if cache.on()
         key := "p{root}\n{segs.join("/")}"
         if got := cache.find(key)
@@ -346,7 +350,7 @@ fn etag_of(mtime int, size int, encoding str) str
 ## precompressed neighbour.
 fn send(req msg.Request, o Options, c Cache, f0 Found) msg.Reply
     if o.precompressed
-        if pick := neighbour(req, f0, c)
+        if pick := neighbour(req, o, f0, c)
             return send_as(req, o, f0.path, pick.1, pick.0)
     send_as(req, o, f0.path, f0, "")
 
@@ -517,14 +521,19 @@ fn digits(s str) int?
     s.to_int()
 
 ## The precompressed file to send instead of `f`, if the client accepts its
-## encoding and it exists: `.br`, then `.zst`, then `.gz`.
-fn neighbour(req msg.Request, f Found, c Cache)(str, Found)?
+## encoding and it exists: `.br`, then `.zst`, then `.gz`. A symbolic link
+## in its place is followed only as far as the root, like any other file.
+fn neighbour(req msg.Request, o Options, f Found, c Cache)(str, Found)?
     ae := req.header("accept-encoding") else return none
+    root := strip_slash(o.root)
     for enc in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
         if accepts(ae, enc.0)
             p := "{f.path}{enc.1}"
             m := stat_of(c, p)
-            if m.kind == STAT_FILE
+            if m.kind != STAT_FILE
+                continue
+            rel := p.strip_prefix("{root}/") else continue
+            if _ := checked_path(root, c, rel.split("/").filter(|s| s != ""))
                 return (enc.0, Found(path: p, size: m.size, mtime: f.mtime))
     none
 
