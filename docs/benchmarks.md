@@ -259,6 +259,20 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### Memory under `Connection: close` (cloud check, 2026-12-22)
+
+Four minutes of one new connection per request, two server cores, the 1 KB
+file, two runs of each AIL commit
+([samples](../bench/results/2026-12-22-cloud-2cbb/README.md)):
+
+| AIL commit | Connections | req/s | Memory at 240 s | Peak |
+|---|---:|---:|---:|---:|
+| 7197243d | 9.0-9.2 M | 37,500-38,500 | 860-1,070 MB | 1.2 GB |
+| 2cbb1440 | 12.8-13.9 M | 53,300-58,100 | 167-170 MB | 195 MB |
+
+Memory no longer grows with the number of connections a server has ever
+accepted ([kksimp/ail#2830](https://github.com/kksimp/ail/issues/2830)).
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
