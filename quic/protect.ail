@@ -164,15 +164,16 @@ pub fn decode_pn(largest int, truncated int, bits int) int
 ## packet number and the 16-byte tag. Gives the packet to send.
 pub fn protect(head bytes, pn_len int, pn int, payload bytes, k Keys) bytes
     sealed := crypto.aead_seal(k.suite, k.key, nonce(k.iv, pn), payload, head)
+    # The sample starts 4 bytes after the packet number does (5.4.2), past
+    # the header's end whatever the number's length.
+    mask := crypto.hp_mask(k.suite, k.hp, sealed[4 - pn_len..20 - pn_len])
     mut out := head.to_list()
-    out.push_bytes(sealed)
     pn_at := head.len() - pn_len
-    mask := crypto.hp_mask(k.suite, k.hp, bytes.from_list(out.slice(pn_at + 4, pn_at + 20)))
     bits := if (out[0].to_int() & 128) != 0 then 15 else 31
     out[0] = (out[0].to_int() ^ (mask[0].to_int() & bits)).to_u8()
     for i in 0..pn_len
         out[pn_at + i] = (out[pn_at + i].to_int() ^ mask[1 + i].to_int()).to_u8()
-    bytes.from_list(out)
+    bytes.from_list(out).concat(sealed)
 
 fn hx(s str) bytes
     bytes.from_hex(s) else unreachable("bad hex in a test")

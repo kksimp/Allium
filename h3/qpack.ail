@@ -419,9 +419,6 @@ pub fn decode(section bytes) List[http2.Field] ! QpackError
     fields := got else return qp("a field section that needs the dynamic table")
     fields
 
-## The field section for `fields`: static entries where name and value
-## match, a static name with a literal value where the name matches, and
-## literal names otherwise. Strings are not Huffman coded.
 ## Each static table name's entries, in order (`encode` looks up a name once).
 STATIC_BY_NAME := static_by_name()
 
@@ -431,33 +428,42 @@ fn static_by_name() Map[str, List[int]]
         m.push(STATIC[i].0, i)
     m
 
+## The field section for `fields`, each as `put_field` writes it.
 pub fn encode(fields List[http2.Field]) bytes
-    mut out := [0.to_u8(), 0.to_u8()]
+    mut out := section_start()
     for f in fields
-        mut exact := -1
-        mut named := -1
-        # The static entries with this name only, not the whole table.
-        if STATIC_BY_NAME.contains(f.name)
-            named = STATIC_BY_NAME[f.name][0]
-            for i in STATIC_BY_NAME[f.name]
-                if STATIC[i].1 == f.value
-                    exact = i
-                    break
-        if exact >= 0
-            put_int(mut out, 192, 6, exact)
-        elif named >= 0
-            put_int(mut out, 80, 4, named)
-            v := f.value.to_bytes()
-            put_int(mut out, 0, 7, v.len())
-            out.push_bytes(v)
-        else
-            n := f.name.to_bytes()
-            put_int(mut out, 32, 3, n.len())
-            out.push_bytes(n)
-            v := f.value.to_bytes()
-            put_int(mut out, 0, 7, v.len())
-            out.push_bytes(v)
+        put_field(mut out, f.name, f.value)
     bytes.from_list(out)
+
+## A field section's prefix: no dynamic table entries used.
+fn section_start() List[u8]
+    [0.to_u8(), 0.to_u8()]
+
+## Appends a field to a section: a static entry where name and value match,
+## a static name with a literal value where the name matches, and a literal
+## name otherwise. Strings are not Huffman coded.
+fn put_field(mut out List[u8], name str, value str)
+    mut exact := -1
+    mut named := -1
+    # The static entries with this name only, not the whole table.
+    if STATIC_BY_NAME.contains(name)
+        named = STATIC_BY_NAME[name][0]
+        for i in STATIC_BY_NAME[name]
+            if STATIC[i].1 == value
+                exact = i
+                break
+    if exact >= 0
+        put_int(mut out, 192, 6, exact)
+        return
+    if named >= 0
+        put_int(mut out, 80, 4, named)
+    else
+        n := name.to_bytes()
+        put_int(mut out, 32, 3, n.len())
+        out.push_bytes(n)
+    v := value.to_bytes()
+    put_int(mut out, 0, 7, v.len())
+    out.push_bytes(v)
 
 @test fn qpack_round_trip()
     fields := [

@@ -138,6 +138,8 @@ struct Stream
     ## Whether the end is queued, and whether it went out.
     fin bool = false
     fin_sent bool = false
+    ## It is in the connection's `sending`.
+    queued bool = false
     ## How far the peer lets Allium send (MAX_STREAM_DATA).
     max_send int = 0
     ## How much of it the application read, and the limit announced.
@@ -166,6 +168,9 @@ pub struct Conn
     tls net.QuicTls
     spaces List[Space]
     streams Map[int, Stream] = {}
+    ## The streams with data or an end to send, in the order they were
+    ## written to (`Stream.queued`), so a packet looks at these alone.
+    sending List[int] = []
     ## Server side: the request streams answered and forgotten, as every
     ## id below `gone_below` and the ones above it in `gone` (requests can
     ## end out of order), so late data on them opens nothing.
@@ -396,11 +401,16 @@ pub fn Conn.on_datagram(mut self, d bytes, now int)
     self.on_datagram_from(d, self.peer, now)
 
 ## Handles one datagram from address `from` at `now` (microseconds).
-@allow("expr.match.3") pub fn Conn.on_datagram_from(mut self, d bytes, from str, now int)
+pub fn Conn.on_datagram_from(mut self, d bytes, from str, now int)
+    hs := split_datagram(d, CID_LEN) else List[Header]()
+    self.on_packets(d, hs, from, now)
+
+## As `on_datagram_from`, with the headers `hs` that `split_datagram` found
+## in `d` (none when it is not a QUIC datagram).
+@allow("expr.match.3") pub fn Conn.on_packets(mut self, d bytes, hs List[Header], from str, now int)
     if self.closed
         return
     self.bytes_in += d.len()
-    hs := split_datagram(d, CID_LEN) else return
     for h in hs
         if h.kind == Kind.Retry and self.client
             self.on_retry(d, h)
@@ -614,7 +624,7 @@ fn Conn.maybe_update_keys(mut self)
             _ => continue
     if out.len() == 0
         return
-    pad := MAX_DATAGRAM - self.overhead(APP) - frames_bytes(out).len()
+    pad := MAX_DATAGRAM - self.overhead(APP) - frames_len(out)
     if pad > 0
         out.push(Frame.Padding(pad))
     self.probes.push((from, self.packet(APP, out, 0, now)))
@@ -946,28 +956,38 @@ fn Conn.on_stream(mut self, sp int, id int, off int, data bytes, fin bool) ! Qui
     if not self.client and (id & 3) == 0 and self.retired(id)
         # A request Allium answered and forgot; this is a late copy.
         return
-    mut st := self.streams.get(id) else self.open_peer(id)?
-    if st.closed
+    if not self.streams.contains(id)
+        self.streams[id] = self.open_peer(id)?
+    # The stream is changed in place: a copy would copy what it holds.
+    if self.streams[id].closed
         return
-    got := st.recv.add(off, data, fin)?
-    st.read += got.len()
+    got := receive(mut self.streams[id], off, data, fin)?
     self.data_read += got.len()
-    done := st.recv.done()
+    done := self.streams[id].recv.done()
     if got.len() > 0 or done
         self.events.push(Event(id: id, data: got, fin: done))
     # Let the client send more once half of a window is used.
-    if not done and st.read > st.max_recv - STREAM_WINDOW / 2
-        st.max_recv = st.read + STREAM_WINDOW
-        st.recv.limit = st.max_recv
-        self.spaces[APP].queue.push(Frame.MaxStreamData(id: id, max: st.max_recv))
+    if not done and self.streams[id].read > self.streams[id].max_recv - STREAM_WINDOW / 2
+        most := self.streams[id].read + STREAM_WINDOW
+        self.streams[id].max_recv = most
+        self.streams[id].recv.limit = most
+        self.spaces[APP].queue.push(Frame.MaxStreamData(id: id, max: most))
     if self.data_read > self.max_data_local - CONN_WINDOW / 2
         self.max_data_local = self.data_read + CONN_WINDOW
         self.spaces[APP].queue.push(Frame.MaxData(self.max_data_local))
-    if done and st.fin_sent and st.out_len == 0 and not self.client and (id & 3) == 0
+    if done
+        and self.streams[id].fin_sent
+        and self.streams[id].out_len == 0
+        and not self.client
+        and (id & 3) == 0
         # The reply went out before the request ended.
         self.retire(id)
-        return
-    self.streams[id] = st
+
+## Takes `data` at `off` into `st`, and gives the bytes now in order.
+fn receive(mut st Stream, off int, data bytes, fin bool) bytes ! QuicError
+    got := st.recv.add(off, data, fin)?
+    st.read += got.len()
+    got
 
 ## Forgets request stream `id` (server side): its reply went out and its
 ## request was read whole. A lost packet of the reply is sent again from
@@ -1054,6 +1074,9 @@ pub fn Conn.send(mut self, id int, data bytes, fin bool)
         self.streams[id].out.push(data)
         self.streams[id].out_len += data.len()
     self.streams[id].fin = fin
+    if (data.len() > 0 or fin) and not self.streams[id].queued
+        self.streams[id].queued = true
+        self.sending.push(id)
 
 ## Whether the application may still write on stream `id`: it is open
 ## and neither its end was queued nor the client asked Allium to stop
@@ -1072,10 +1095,12 @@ pub fn Conn.pending(self) bool
     for sp in 0..3
         if self.spaces[sp].queue.len() > 0 or self.spaces[sp].ack_due
             return true
-    for _, st in self.streams
-        if st.out_len > 0 or (st.fin and not st.fin_sent)
-            return true
-    false
+    self.sending.any(|id| self.unsent_on(id))
+
+## Whether stream `id` has data or its end to send.
+fn Conn.unsent_on(self, id int) bool
+    self.streams.contains(id)
+        and (self.streams[id].out_len > 0 or (self.streams[id].fin and not self.streams[id].fin_sent))
 
 ## Whether the connection is open and will stay so for `margin_us` more
 ## with nothing received: it has not failed, closed or neared its idle
@@ -1092,10 +1117,7 @@ pub fn Conn.unsent(self, id int) int
 ## Whether everything written was sent and acknowledged: no stream data
 ## or end waiting, and nothing in flight.
 pub fn Conn.quiet(self) bool
-    for _, st in self.streams
-        if st.out_len > 0 or (st.fin and not st.fin_sent)
-            return false
-    self.spaces[APP].rec.in_flight == 0
+    self.spaces[APP].rec.in_flight == 0 and not self.sending.any(|id| self.unsent_on(id))
 
 ## Asks the client to stop sending on stream `id` (STOP_SENDING with
 ## `code`): Allium answered without the rest of the request.
@@ -1320,7 +1342,7 @@ fn Conn.datagram(mut self, now int) bytes
             initial_eliciting = true
         if frames.any(|f| eliciting(f))
             any_eliciting = true
-        used += overhead + frames_bytes(frames).len()
+        used += overhead + frames_len(frames)
         parts.push((sp, frames))
     if parts.len() == 0
         return b""
@@ -1333,6 +1355,8 @@ fn Conn.datagram(mut self, now int) bytes
         parts[last] = (parts[last].0, fs)
     if any_eliciting
         self.hs_probe_at = now
+    if parts.len() == 1
+        return self.packet(parts[0].0, parts[0].1, 0, now)
     mut d := List[u8]()
     for p in parts
         d.push_bytes(self.packet(p.0, p.1, 0, now))
@@ -1366,19 +1390,28 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
     mut size := 0
     if self.spaces[sp].ack_due
         if a := self.spaces[sp].recv.ack(0)
-            n := frames_bytes([a]).len()
+            n := frame_len(a)
             if n <= left
                 out.push(a)
                 size += n
                 self.spaces[sp].ack_due = false
     if not self.spaces[sp].rec.can_send(self.mtu) and self.spaces[sp].probes_due == 0
         return out
+    if self.spaces[sp].queue.len() > 0
+        self.queued_frames(sp, mut out, mut size, left)
+    # Replies to 0-RTT requests go before the handshake is done (0.5-RTT).
+    if sp == APP and (self.done or self.early)
+        self.stream_frames(mut out, mut size, left)
+    out
+
+## Adds the queued frames of space `sp` that fit in `left` bytes.
+fn Conn.queued_frames(mut self, sp int, mut out List[Frame], mut size int, left int)
     mut rest := List[Frame]()
     for f in self.spaces[sp].queue
         if size >= left - 24
             rest.push(f)
             continue
-        n := frames_bytes([f]).len()
+        n := frame_len(f)
         if size + n <= left
             out.push(f)
             size += n
@@ -1387,14 +1420,10 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
         parts := split(f, left - size)
         if p := parts.0
             out.push(p)
-            size += frames_bytes([p]).len()
+            size += frame_len(p)
         if r := parts.1
             rest.push(r)
     self.spaces[sp].queue = rest
-    # Replies to 0-RTT requests go before the handshake is done (0.5-RTT).
-    if sp == APP and (self.done or self.early)
-        self.stream_frames(mut out, mut size, left)
-    out
 
 ## `f` cut so that its first part fits in `room` bytes: the part that fits
 ## (or none), and the rest (or none).
@@ -1412,19 +1441,29 @@ fn Conn.collect(mut self, sp int, left int) List[Frame]
             return (Frame.Stream(id: id, offset: off, data: data[0..n], fin: false), Frame.Stream(id: id, offset: off + n, data: data[n..data.len()], fin: fin))
         _ => (none, f)
 
-## Adds new stream data, round the streams, within `left` bytes. Each
-## stream is read in place, and only one with data to send is changed, so
-## a packet costs no copy of the streams that have nothing to send.
+## Adds new stream data within `left` bytes, from the streams that have
+## some, in the order they were written to. Each is read and changed in
+## place, and leaves `sending` once everything written on it went out.
 fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
-    for id in self.streams.keys()
+    mut i := 0
+    while i < self.sending.len()
         if size >= left - 32
             return
+        id := self.sending[i]
+        if not self.unsent_on(id)
+            # Given up (STOP_SENDING, RESET_STREAM) or gone.
+            self.sending.remove_at(i)
+            if self.streams.contains(id)
+                self.streams[id].queued = false
+            continue
         n := sendable(
             self.streams[id],
             self.max_data_peer - self.data_sent,
             left - size - 1 - 8 - 8 - 4,
         )
         if n < 0
+            # Flow control holds it back.
+            i += 1
             continue
         fin := n == self.streams[id].out_len and self.streams[id].fin
         f := Frame.Stream(
@@ -1434,9 +1473,14 @@ fn Conn.stream_frames(mut self, mut out List[Frame], mut size int, left int)
             fin: fin,
         )
         out.push(f)
-        size += frames_bytes([f]).len()
+        size += frame_len(f)
         self.streams[id].out_off += n
         self.data_sent += n
+        if self.streams[id].out_len > 0
+            i += 1
+        else
+            self.sending.remove_at(i)
+            self.streams[id].queued = false
         if fin
             self.streams[id].fin_sent = true
             if not self.client and (id & 3) == 0 and self.streams[id].recv.done()
