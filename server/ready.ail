@@ -1,0 +1,114 @@
+## The short path for small static files: a reply the full path made,
+## kept as the bytes it sent, and sent again to the next plain `GET` for
+## the same path of the same site.
+##
+## Nothing here decides what a reply says. A reply is kept only when the
+## site's configuration and the path alone decide it (`simple_site`), and
+## used only for a request with nothing else that could (`plain_get`), for
+## as long as the open-file cache trusts the file (`file_cache`'s `valid`).
+use config
+use http1
+use msg
+use route
+
+## A reply as it was sent, around its `Date` value.
+struct Ready
+    at int
+    before bytes
+    after bytes
+    status int
+    ## Body bytes, for logs and counters.
+    sent int
+
+## Ready replies by path, for one site of one port.
+struct ReadySite
+    on bool
+    shards List[Mutex[Map[str, Ready]]]
+
+READY_SHARDS := 16
+## Paths kept per shard; a full shard starts again empty.
+READY_MAX := 256
+
+## The settings that leave a `files` reply to the path alone.
+SIMPLE_SETTINGS := {
+    "root",
+    "files",
+    "index",
+    "media_type",
+    "default_media_type",
+    "max_body",
+    "read_timeout",
+    "log",
+    "tls",
+    "http2",
+}
+
+## Per site of the plan, its ready replies (none for a site that is not
+## simple).
+fn ready_sites(plan route.Plan) List[ReadySite]
+    [ready_site(simple_site(s.root, plan)) for s in plan.sites]
+
+fn ready_site(on bool) ReadySite
+    ReadySite(on: on, shards: [
+        Mutex(Map[str, Ready]())
+        for _ in 0..(if on then READY_SHARDS else 0)
+    ])
+
+## Whether every route of a site is chosen by the path alone and answers
+## from files, with only settings that depend on nothing else.
+fn simple_site(n route.Node, plan route.Plan) bool
+    if not n.by_path()
+        return false
+    n.ids().all(|i| simple_route(plan.routes[i]) and log_to(plan.routes[i], plan.global) == "off")
+
+fn simple_route(s List[config.Setting]) bool
+    if not s.any(|x| x.name == "files")
+        return false
+    s.all(|x| SIMPLE_SETTINGS.contains(x.name) and (x.name != "files" or x.children.len() == 0))
+
+## Whether `req` is a plain `GET`: no header that a static reply depends on.
+fn plain_get(req msg.Request, keep_alive bool) bool
+    if not keep_alive or req.method != "GET" or req.version != "HTTP/1.1"
+        return false
+    for h in req.headers
+        if h.name.starts_with("if-") or h.name == "range" or h.name == "upgrade"
+            return false
+    true
+
+fn ready_shard(path str) int
+    n := path.byte_len()
+    b := path.to_bytes()
+    if n == 0
+        return 0
+    (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
+
+## The reply kept for `path`, or none when there is none or it is older
+## than `valid`.
+fn ready_reply(rs ReadySite, path str, now int, valid int, date bytes, mut sent int) bytes?
+    with rs.shards[ready_shard(path)] as mut m
+        if r := m.get(path)
+            if now - r.at < valid
+                sent = r.sent
+                return bytes.concat([r.before, date, r.after])
+    none
+
+## Keeps `r`, the full path's reply to a plain `GET` for `path`.
+fn keep_ready(rs ReadySite, path str, now int, r msg.Reply, x http1.Exchange)
+    if r.status != 200 or r.handler != "files" or r.file == ""
+        return
+    match r.body
+        msg.Body.Data(b) =>
+            head := http1.head_bytes(r, x, false)
+            at := head.find(x.date.to_bytes()) else return
+            e := Ready(
+                at: now,
+                before: head[0..at],
+                after: head[at + x.date.byte_len()..head.len()] + b,
+                status: r.status,
+                sent: b.len(),
+            )
+            with rs.shards[ready_shard(path)] as mut m
+                if m.len() >= READY_MAX
+                    m = {}
+                m[path] = e
+        _ => return

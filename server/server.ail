@@ -1257,6 +1257,11 @@ struct Clock
     sec int = -1
     date str = ""
 
+fn tick(mut c Clock, now int)
+    if now / 1000 != c.sec
+        c.sec = now / 1000
+        c.date = msg.http_date(now)
+
 ## What `h1_round` leaves the connection to do: read the next request, close
 ## it, or nothing (it went on as HTTP/2).
 ROUND_NEXT := 0
@@ -1291,6 +1296,31 @@ fn h1_round(
     real_client(mut req, live.plan.global)
     req.country = mw.country_of(live.geo, req.remote_ip())
     begin_trace(mut req, live.plan.global)
+    # A plain request for a file answered a moment ago (server/ready.ail).
+    si := ctx.port.site_for(req.host)
+    plain := si >= 0
+        and ctx.ready[si].on
+        and framing == http1.Framing.NoBody
+        and not expect_continue
+        and not live.h2c[index]
+        and plain_get(req, keep_alive)
+    if plain and not sh.stopping.load()
+        ms := time.now_ms()
+        tick(mut clock, ms)
+        mut sent := 0
+        if out := ready_reply(
+            ctx.ready[si],
+            req.path,
+            ms,
+            ctx.files.valid_ms(),
+            clock.date.to_bytes(),
+            mut sent,
+        )
+            conn.write_bytes(out) else return ROUND_CLOSE
+            took := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
+            count(sh.metrics, live.plan.sites[si].name, 200, took, sent)
+            rd.read_ms = live.header_ms
+            return ROUND_NEXT
     t := target_of(ctx, req)
     if framing != http1.Framing.NoBody
         if expect_continue
@@ -1331,9 +1361,7 @@ fn h1_round(
     if reply.length < 0 and req.version == "HTTP/1.0"
         keep = false
     now := time.now_ms()
-    if now / 1000 != clock.sec
-        clock.sec = now / 1000
-        clock.date = msg.http_date(now)
+    tick(mut clock, now)
     x := http1.Exchange(
         method: req.method,
         version: req.version,
@@ -1347,6 +1375,8 @@ fn h1_round(
         log_one(sh, live, t, req, reply, 0)
         return ROUND_CLOSE
     sh.inflight.add(-1)
+    if plain and keep
+        keep_ready(ctx.ready[si], req.path, now, reply, x)
     if tun := reply.tunnel
         # A WebSocket: the connection is the tunnel's until it ends, and
         # is logged then, with every byte sent to the client.
