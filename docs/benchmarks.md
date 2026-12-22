@@ -259,6 +259,35 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
+
+Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes
+26 KB in 269, and the same server answers about 1.9 times as many requests.
+Allium before and after the change, run in turn on one 4-core cloud host with
+two server cores, medians of five 10-second runs
+([all runs](../bench/results/2026-12-22-cloud-h3-allocs/README.md)):
+
+| | Before | After |
+|---|---:|---:|
+| Requests per second | 25,205 | 48,017 |
+| Server CPU per request | 62 µs | 33 µs |
+
+What changed:
+
+- A frame's size is computed. It was built and thrown away to be measured.
+- Packets waiting for an acknowledgement are moved, not copied, when an ACK
+  arrives, and a packet looks only at streams that have something to send.
+- A request without a body is turned into a request once. It was done a second
+  time to look up its route's body limit.
+- A reply of up to 64 KiB that is in memory goes from its task to the
+  connection in one message instead of three.
+
+On the benchmark harness, on the same host and day, nginx answers 192,418
+requests per second on this row and Allium 45,080, or 23%
+([summary](../bench/results/2026-12-22-cloud-h3-allocs/summary.md)). It was 12%
+in the check below. About 10 KB of what is still allocated per request is
+scratch memory of AIL's packet encryption.
+
 ### HTTP/2 and HTTP/3 on AIL main 2cbb1440 (cloud check, 2026-12-22)
 
 Allium at `0957507` against nginx, on a 4-core cloud host: server on cores 0-1,

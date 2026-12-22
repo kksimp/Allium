@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Server: nginx/1.30.8
+Date: Tue, 22 Dec 2026 13:04:10 GMT
+Content-Type: application/octet-stream
+Content-Length: 1024
+Last-Modified: Sun, 13 Dec 2026 08:14:23 GMT
+Connection: keep-alive
+ETag: "6b1e53df-400"
+Accept-Ranges: bytes
+
