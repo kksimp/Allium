@@ -1257,6 +1257,7 @@ struct Clock
     sec int = -1
     date str = ""
 
+## Makes `c`'s `Date` value again when `now` is in another second.
 fn tick(mut c Clock, now int)
     if now / 1000 != c.sec
         c.sec = now / 1000
@@ -1267,6 +1268,8 @@ fn tick(mut c Clock, now int)
 ROUND_NEXT := 0
 ROUND_CLOSE := 1
 ROUND_HANDED := 2
+## The short path had no reply ready: the full path answers.
+ROUND_NONE := 3
 
 ## Answers one request, `req`, read in place where `h1_rounds` read it.
 fn h1_round(
@@ -1302,25 +1305,13 @@ fn h1_round(
         and ctx.ready[si].on
         and framing == http1.Framing.NoBody
         and not expect_continue
-        and not live.h2c[index]
-        and plain_get(req, keep_alive)
+        and keep_alive
+        and plain_get(req)
     if plain and not sh.stopping.load()
-        ms := time.now_ms()
-        tick(mut clock, ms)
-        mut sent := 0
-        if out := ready_reply(
-            ctx.ready[si],
-            req.path,
-            ms,
-            ctx.files.valid_ms(),
-            clock.date.to_bytes(),
-            mut sent,
-        )
-            conn.write_bytes(out) else return ROUND_CLOSE
-            took := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
-            count(sh.metrics, live.plan.sites[si].name, 200, took, sent)
+        step := send_ready(conn, sh, live, ctx, si, req, mut clock)
+        if step != ROUND_NONE
             rd.read_ms = live.header_ms
-            return ROUND_NEXT
+            return step
     t := target_of(ctx, req)
     if framing != http1.Framing.NoBody
         if expect_continue
@@ -1376,7 +1367,7 @@ fn h1_round(
         return ROUND_CLOSE
     sh.inflight.add(-1)
     if plain and keep
-        keep_ready(ctx.ready[si], req.path, now, reply, x)
+        keep_ready(ctx.ready[si], req.path, ctx.files.valid_ms(), t.chosen.id, reply, x)
     if tun := reply.tunnel
         # A WebSocket: the connection is the tunnel's until it ends, and
         # is logged then, with every byte sent to the client.

@@ -288,6 +288,23 @@ which is within reach of the host's noise
 ([all runs](../bench/results/2026-12-22-cloud-keepalive/README.md)). nginx remains ahead
 on this workload: about 13 µs per request against 19 µs.
 
+### The short path for small static files (cloud check, 2026-12-22)
+
+A small static file's reply is now kept as it was sent and sent again to the next plain
+request ([Serving](serving.md#static-files)). One server core, the 1 KB file, kept-alive
+connections, medians of 10 rounds in turn on a noisy cloud host
+([all runs](../bench/results/2026-12-22-cloud-short-path/README.md)):
+
+| Requests per second | nginx | Allium before | Allium after |
+|---|---:|---:|---:|
+| Plain HTTP | 65,773 | 42,245 | 59,737 |
+| TLS 1.3 | 47,039 | 34,782 | 36,039 |
+
+Within a round, CPU per request fell by about 28% in the clear (lower in 10 of 10) and
+11% over TLS (7 of 10). With an access log written to a file the gain was about 3%
+(4 of 8), within the noise: writing the log then costs more than what the short path
+saves.
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes

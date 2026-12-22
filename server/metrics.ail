@@ -32,6 +32,8 @@ pub struct Metrics
     ## one another; a miss goes to `counts`. Copies of an `Atomic` share
     ## its cell, so the stripes count into the same cells.
     stripes List[Mutex[Counts]]
+    ## Requests answered by the short path (server/ready.ail).
+    ready Atomic[int]
     started_ms int
 
 ## How many stripes `count` spreads requests over.
@@ -59,6 +61,7 @@ pub fn new_metrics() Metrics
     Metrics(
         counts: Mutex(Counts()),
         stripes: [Mutex(Counts()) for _ in 0..STRIPES],
+        ready: Atomic(0),
         started_ms: time.now_ms(),
     )
 
@@ -134,6 +137,9 @@ pub fn render(m Metrics, inflight int, reloads int, pool proxy.Pool) str
     out.push("# HELP allium_requests_in_flight Requests being answered now.")
     out.push("# TYPE allium_requests_in_flight gauge")
     out.push("allium_requests_in_flight {inflight}")
+    out.push("# HELP allium_ready_replies_total Requests answered with a static file's reply kept in memory.")
+    out.push("# TYPE allium_ready_replies_total counter")
+    out.push("allium_ready_replies_total {m.ready.load()}")
     states := proxy.backend_states(pool)
     now := time.now_ms()
     out.push("# HELP allium_upstream_up Whether a backend is taking requests (not marked down, passing health checks).")
