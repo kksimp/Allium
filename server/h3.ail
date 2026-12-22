@@ -95,6 +95,9 @@ struct H3Sink
     key str
     id int
     go Channel[bool]
+    ## Pieces the task may still send without waiting for a credit: a reply
+    ## starts with `H3_CREDITS` of them, as nothing of it waits yet.
+    free Atomic[int]
 
 ## A reply being written by a task, and the credits it was given whose
 ## pieces have not arrived.
@@ -120,7 +123,9 @@ struct H3Tun
 ## A request stream being read.
 struct H3Req
     buf bytes = b""
-    fields List[http2.Field]? = none
+    fields List[http2.Field] = []
+    ## Its HEADERS were read into `fields`.
+    headed bool = false
     ## Payload bytes of the DATA frame being read that are still to come:
     ## a DATA payload is taken as it arrives, never held whole.
     data_left int = 0
@@ -333,7 +338,7 @@ fn h3_end_credits(hc H3Conn)
 ## A credit channel for a reply on stream `id` of `hc`.
 fn h3_credit(mut hc H3Conn, id int) Channel[bool]
     go := Channel[bool](H3_CREDITS)
-    hc.credits.push(H3Credit(id: id, go: go))
+    hc.credits.push(H3Credit(id: id, go: go, granted: H3_CREDITS))
     go
 
 ## Runs `hc`'s timers and sends what it has to send; while `draining`, an
@@ -520,7 +525,7 @@ fn h3_event(
         hc.next_req = ev.id + 4
     if ev.reset
         r := hc.reqs.get(ev.id) else H3Req()
-        if r.fields == none
+        if not r.headed
             # Its field section will never be read (RFC 9204 4.4.2).
             hc.qpack.cancel(ev.id)
         hc.reqs.remove(ev.id)
@@ -589,13 +594,14 @@ fn h3_read(
                     key: key,
                     id: id,
                     go: h3_credit(mut hc, id),
+                    free: Atomic(H3_CREDITS),
                 )))
                 return
             continue
         if r.data_left > 0 or r.buf.len() == 0
             break
         if dn := h3.data_start(r.buf)
-            if r.fields == none
+            if not r.headed
                 hc.q.close(h3.H3_FRAME_UNEXPECTED, "DATA before HEADERS")
                 return
             used, size := dn
@@ -610,7 +616,7 @@ fn h3_read(
         r.buf = r.buf[n..r.buf.len()]
         match f
             h3.H3Frame.Headers(section) =>
-                if r.fields == none
+                if not r.headed
                     got := hc.qpack.decode(id, section) else err
                         hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
                         return
@@ -627,6 +633,7 @@ fn h3_read(
                         return
                     r.blocked = false
                     r.fields = fields
+                    r.headed = true
                     # The route is looked up now only for a body that may
                     # follow; a request that has ended has none.
                     if not (r.fin and r.buf.len() == 0) and not is_ws(fields)
@@ -641,39 +648,46 @@ fn h3_read(
             hc.reqs.remove(id)
             hc.bodies.remove(id)
         return
-    if fields := r.fields
-        if not hc.q.done and not safe_method(fields)
+    if r.headed
+        if not hc.q.done and not safe_method(r.fields)
             # Early data can be replayed (RFC 8470): this request waits
             # for the handshake.
             r.held = true
             hc.reqs[id] = r
             return
         r.held = false
-        if is_ws(fields)
+        if is_ws(r.fields)
             # An extended CONNECT is answered at once: its stream stays open.
             r.sent = true
             r.ws = true
             hc.answers += 1
-            g.add(spawn h3_ws(fields, hc.q.peer, index, sh, H3Sink(
+            g.add(spawn h3_ws(r.fields, hc.q.peer, index, sh, H3Sink(
                 out: out,
                 key: key,
                 id: id,
                 go: h3_credit(mut hc, id),
+                free: Atomic(H3_CREDITS),
             )))
             hc.reqs[id] = r
             return
     if r.fin
-        fields := r.fields else
+        if not r.headed
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
         hc.answers += 1
         body := hc.bodies.remove(id) else List[u8]()
         g.add(spawn h3_job(env.answer, H3Job(
-            fields: fields,
+            fields: r.fields,
             body: bytes.from_list(body),
             peer: hc.q.peer,
-            sink: H3Sink(out: out, key: key, id: id, go: h3_credit(mut hc, id)),
+            sink: H3Sink(
+                out: out,
+                key: key,
+                id: id,
+                go: h3_credit(mut hc, id),
+                free: Atomic(H3_CREDITS),
+            ),
             early: if hc.q.done then none else hc.confirmed,
         )))
     hc.reqs[id] = r
@@ -1104,7 +1118,10 @@ fn h3_data(out Channel[H3Out], key str, id int, b bytes)
 fn h3_body_piece(sink H3Sink, b bytes) bool
     if b.len() == 0
         return true
-    _ := sink.go.recv() else return false
+    if sink.free.load() > 0
+        sink.free.add(-1)
+    else
+        _ := sink.go.recv() else return false
     sink.out.send(H3Out(
         conn: sink.key,
         id: sink.id,

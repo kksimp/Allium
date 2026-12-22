@@ -787,7 +787,7 @@ pub fn Conn.close(mut self, code int, reason str)
                 self.done,
                 now,
             )
-            if self.probe_pn >= 0 and sp == APP and r.acked.any(|p| p.pn == self.probe_pn)
+            if self.probe_pn >= 0 and sp == APP and r.probe == self.probe_pn
                 # The probe arrived: the path carries datagrams that large.
                 self.mtu = self.probe_target()
                 self.spaces[APP].rec.mss = self.mtu

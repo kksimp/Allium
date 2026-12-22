@@ -107,8 +107,12 @@ pub fn recovery() Recovery
 ## What an acknowledgement did: the packets it newly acknowledged and those
 ## it showed to be lost.
 pub struct AckResult
-    pub acked List[Sent]
-    pub lost List[Sent]
+    ## How many packets it newly acknowledged, and the number of the path
+    ## MTU probe among them (-1 for none).
+    pub acked int = 0
+    pub probe int = -1
+    ## The packets it showed to be lost.
+    pub lost List[Sent] = []
 
 ## Records a packet just sent.
 pub fn Recovery.on_sent(mut self, p Sent)
@@ -139,7 +143,7 @@ pub fn Recovery.on_ack(
 ) AckResult
     acked := self.take_acked(ranges)
     if acked.len() == 0
-        return AckResult(acked: [], lost: [])
+        return AckResult()
     largest := ranges[0].hi
     if largest > self.largest_acked
         self.largest_acked = largest
@@ -151,7 +155,10 @@ pub fn Recovery.on_ack(
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
             rtt = now - p.at_us
     mut bytes := 0
+    mut probe := -1
     for p in acked
+        if p.probe
+            probe = p.pn
         if p.ack_eliciting
             self.in_flight -= p.size
             bytes += p.size
@@ -161,7 +168,7 @@ pub fn Recovery.on_ack(
         self.on_acked_bbr(acked, bytes, rtt, now)
     lost := self.detect_lost(now)
     self.pto_count = 0
-    AckResult(acked: acked, lost: lost)
+    AckResult(acked: acked.len(), probe: probe, lost: lost)
 
 ## Takes the packets in `ranges` out of `sent`, in sending order. They are
 ## moved from the end of the list, and only as far back as the lowest one
@@ -318,7 +325,7 @@ fn in_ranges(pn int, ranges List[AckRange]) bool
     assert_eq(rc.in_flight, 7200)
     # 5 acknowledged: 0, 1 and 2 are 3 or more below it, so lost.
     got := rc.on_ack([AckRange(lo: 5, hi: 5)], 0, 25000, true, 50000)
-    assert_eq(got.acked.len(), 1)
+    assert_eq(got.acked, 1)
     assert_eq([p.pn for p in got.lost], [0, 1, 2])
     assert_eq(rc.in_flight, 2400)
     assert_eq(rc.cwnd, 6600)
