@@ -622,8 +622,20 @@ Requests over HTTP/3 go through the same sites, routes and handlers as
 the others. A request body is held only up to its route's `max_body`: past
 it the client gets `413` at once and is asked to stop sending
 (STOP_SENDING), and the handshake bytes a client may send are capped at
-64 KiB per encryption level. One task owns the UDP socket and every QUIC connection on it;
-each request is answered in a task of its own. What is built: the QUIC
+64 KiB per encryption level.
+
+A port's connections are shared among several loops, one per worker thread
+(at most 16), so HTTP/3 uses every core Allium has. One task reads the UDP
+socket and hands each packet to the loop that has its connection. The
+first byte of the connection ids Allium gives out names the loop, so a
+client that changes its address stays with it. Each request is answered in
+a task of its own, and its reply goes out as soon as it is ready; replies
+that become ready together share packets. A loop reads no further while 64
+of its requests wait to be started, so under heavy load packets wait
+their turn, and are dropped once 1,024 wait for one loop, instead of
+thousands of requests being half done.
+
+What is built: the QUIC
 handshake (TLS 1.3 inside QUIC), packet protection with every TLS 1.3
 cipher suite, acknowledgements, loss detection and resending with NewReno
 congestion control, flow control, and HTTP/3 requests and replies.

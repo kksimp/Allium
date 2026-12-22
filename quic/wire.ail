@@ -283,12 +283,7 @@ pub fn put_frame(mut out List[u8], f Frame)
             put_varint(mut out, token.len())
             out.push_bytes(token)
         Frame.Stream(id, off, data, fin) =>
-            # Always with its length, so more frames may follow.
-            put_varint(mut out, 8 | 2 | (if off > 0 then 4 else 0) | (if fin then 1 else 0))
-            put_varint(mut out, id)
-            if off > 0
-                put_varint(mut out, off)
-            put_varint(mut out, data.len())
+            put_stream_head(mut out, id, off, data.len(), fin)
             out.push_bytes(data)
         Frame.MaxData(n) =>
             put_varint(mut out, 16)
@@ -389,13 +384,50 @@ pub fn frames_len(frames List[Frame]) int
         n += frame_len(f)
     n
 
-## The wire form of `frames`.
-pub fn frames_bytes(frames List[Frame]) bytes
-    mut out := List[u8]()
-    out.reserve(frames_len(frames))
+## The wire form of `frames`, built with one copy of the data they carry.
+@allow("expr.match.3") pub fn frames_bytes(frames List[Frame]) bytes
+    mut parts := List[bytes]()
+    # The frames, and the starts of frames, since the last data.
+    mut small := List[u8]()
     for f in frames
-        put_frame(mut out, f)
-    bytes.from_list(out)
+        match f
+            Frame.Stream(id, off, data, fin) =>
+                put_stream_head(mut small, id, off, data.len(), fin)
+                parts.push(bytes.from_list(small))
+                small.clear()
+                parts.push(data)
+            _ => put_frame(mut small, f)
+    if parts.len() == 0
+        return bytes.from_list(small)
+    if small.len() > 0
+        parts.push(bytes.from_list(small))
+    bytes.concat(parts)
+
+## A STREAM frame up to its data, always with its length, so more frames
+## may follow.
+fn put_stream_head(mut out List[u8], id int, off int, n int, fin bool)
+    put_varint(mut out, 8 | 2 | (if off > 0 then 4 else 0) | (if fin then 1 else 0))
+    put_varint(mut out, id)
+    if off > 0
+        put_varint(mut out, off)
+    put_varint(mut out, n)
+
+## Frames with data between small ones come out in order, as each alone.
+@test fn frames_join_in_order()
+    fs := [
+        Frame.Ping,
+        Frame.Stream(id: 0, offset: 0, data: b"abc", fin: false),
+        Frame.MaxData(77),
+        Frame.Stream(id: 4, offset: 900, data: b"", fin: true),
+        Frame.Stream(id: 8, offset: 5, data: b"xyz", fin: true),
+        Frame.HandshakeDone,
+    ]
+    mut one := List[u8]()
+    for f in fs
+        put_frame(mut one, f)
+    assert_eq(frames_bytes(fs), bytes.from_list(one))
+    assert_eq(frames_bytes(fs).len(), frames_len(fs))
+    assert_eq(frames_bytes([Frame.Ping]), b"\x01")
 
 @test fn varints_round_trip()
     for v in [
