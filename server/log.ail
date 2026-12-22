@@ -24,23 +24,6 @@ pub struct LogFile
     ## Rolled files kept.
     pub keep int = 5
 
-## What one finished request is logged with.
-pub struct Entry
-    pub req msg.Request
-    pub status int
-    pub bytes int
-    pub ms float
-    pub upstream str = ""
-    ## The backend's status, the headers it sent and how long it took (ms),
-    ## when one answered.
-    pub upstream_status int = 0
-    pub upstream_headers List[msg.Header] = []
-    pub upstream_ms float = 0.0
-    ## The reply's headers as sent.
-    pub headers List[msg.Header] = []
-    ## Extra fields from the handler (`msg.Reply.note`), in the JSON format.
-    pub notes List[msg.Header] = []
-
 MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 ## Every log file a configuration names, so a writer can be started for
@@ -168,28 +151,61 @@ fn quiet_rename(from str, to str)
     assert(due(f, 0, 0, 1000))
     assert(not due(LogFile(path: "x", ch: Channel[str](1)), 1 << 40, 0, 1 << 40))
 
-## Logs `e` as the `log` setting in force says (with the global one as the
-## fallback).
 ## Where a request's access log goes (`log`'s `to`): the route's setting,
 ## else the global one, else "off". Read in place, with no copy of either.
 pub fn log_to(s List[config.Setting], global List[config.Setting]) str
-    for st in s
-        if st.name == "log"
-            return st.text("to", "off")
-    for st in global
-        if st.name == "log"
-            return st.text("to", "off")
+    i := log_at(s)
+    if i >= 0
+        return s[i].text("to", "off")
+    k := log_at(global)
+    if k >= 0
+        return global[k].text("to", "off")
     "off"
 
-pub fn record(logs Logs, s List[config.Setting], global List[config.Setting], e Entry)
-    mut found := config.find(s, "log")
-    if found == none
-        found = config.find(global, "log")
-    st := found else return
+## Whether the access log in force names a reply header, which only a
+## template can.
+fn logs_headers(s List[config.Setting], global List[config.Setting]) bool
+    i := log_at(s)
+    k := log_at(global)
+    tpl := if i >= 0 then s[i].text(
+        "template",
+        "",
+    ) elif k >= 0 then global[k].text("template", "") else ""
+    tpl.contains("\{response_header.")
+
+## Where the `log` setting is in `s`, or -1.
+fn log_at(s List[config.Setting]) int
+    for i in 0..s.len()
+        if s[i].name == "log"
+            return i
+    -1
+
+## Logs the request `req`, answered with `reply`, `bytes` of body and in `ms`
+## milliseconds, as the `log` setting in force says (with the global one as
+## the fallback). Everything is read in place: a copy of the request, the
+## reply or the setting for every line cost more than the line itself.
+pub fn record(
+    logs Logs,
+    s List[config.Setting],
+    global List[config.Setting],
+    req msg.Request,
+    reply msg.Reply,
+    bytes int,
+    ms float,
+)
+    i := log_at(s)
+    if i >= 0
+        record_as(logs, s[i], req, reply, bytes, ms)
+        return
+    k := log_at(global)
+    if k >= 0
+        record_as(logs, global[k], req, reply, bytes, ms)
+
+fn record_as(logs Logs, st config.Setting, req msg.Request, reply msg.Reply, bytes int, ms float)
     to := st.text("to", "off")
     if to == "off"
         return
-    l := line_of(st, e)
+    l := line_of(st, req, reply, bytes, ms)
     if to == "stdout"
         print(l)
     elif to == "stderr"
@@ -203,25 +219,37 @@ pub fn record(logs Logs, s List[config.Setting], global List[config.Setting], e 
             io.eprint("allium: can't write the access log {to}: {err}")
 
 ## One log line.
-pub fn line_of(st config.Setting, e Entry) str
+pub fn line_of(st config.Setting, req msg.Request, reply msg.Reply, bytes int, ms float) str
     if st.has("template")
-        return template(st.text("template", ""), e)
+        # `{remote_user}` is the user `auth` let in, which the reply holds.
+        mut r := req
+        r.user = reply.user
+        return template(st.text("template", ""), r, reply, bytes, ms)
     match st.text("format", "combined")
-        "common" => common(e)
-        "json" => json_line(e)
-        _ => "{common(e)} \"{q(e.req.header("referer") else "-")}\" \"{q(e.req.header("user-agent") else "-")}\""
+        "common" => common(req, reply, bytes)
+        "json" => json_line(req, reply, bytes, ms)
+        _ => "{common(req, reply, bytes)} \"{q(req.header("referer") else "-")}\" \"{q(req.header("user-agent") else "-")}\""
 
-fn common(e Entry) str
-    r := e.req
-    user := if r.user == "" then "-" else q(r.user)
-    "{r.remote_ip()} - {user} [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {e.status} {e.bytes}"
+fn common(r msg.Request, reply msg.Reply, bytes int) str
+    user := if reply.user == "" then "-" else q(reply.user)
+    "{r.remote_ip()} - {user} [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {reply.status} {bytes}"
 
 fn request_line(r msg.Request) str
     "{r.method} {r.target} {r.version}"
 
+## Whether every byte of `s` is printable ASCII other than `"` and `\`, so
+## no log format escapes any of it.
+fn plain_text(s str) bool
+    for c in s.to_bytes()
+        if c < 32 or c > 126 or c == 34 or c == 92
+            return false
+    true
+
 ## Quotes and backslashes escaped, control characters as `\xHH`, as nginx
 ## escapes log fields.
 fn q(s str) str
+    if plain_text(s)
+        return s
     mut out := List[str]()
     for c in s.chars()
         code := c.code()
@@ -235,43 +263,43 @@ fn q(s str) str
 
 ## `10/Oct/2000:13:55:36 +0000`, in UTC.
 fn clf_time(ms int) str
-    d := msg.http_date(ms).split(" ")
-    # d is ["Tue,", "10", "Oct", "2000", "13:55:36", "GMT"].
-    "{d[1]}/{d[2]}/{d[3]}:{d[4]} +0000"
+    y, m, d := msg.civil(ms / 86400000)
+    s := ms / 1000 % 86400
+    "{d:02}/{MONTHS[m - 1]}/{y}:{s / 3600:02}:{s % 3600 / 60:02}:{s % 60:02} +0000"
 
-fn json_line(e Entry) str
-    r := e.req
+## One JSON object, written straight to text; `Json` escapes what needs it.
+fn json_line(r msg.Request, e msg.Reply, bytes int, ms float) str
+    user := if e.user == "" then "" else ",\"user\":{js(e.user)}"
+    upstream := if e.upstream == "" then "" else ",\"upstream\":{js(e.upstream)}"
+    notes := json_notes(e.notes_now())
+    "\{\"time\":\"{iso(time.now_ms())}\",\"remote_ip\":{js(r.remote_ip())},\"host\":{js(r.host)},\"method\":{js(r.method)},\"uri\":{js(r.target)},\"protocol\":{js(r.version)},\"status\":{e.status},\"bytes\":{bytes},\"duration_ms\":{Json.Num(ms).to_text()},\"tls\":{r.tls}{user},\"referer\":{js(r.header("referer") else "")},\"user_agent\":{js(r.header("user-agent") else "")}{upstream}{notes}}"
+
+## `s` as a JSON string.
+fn js(s str) str
+    if plain_text(s) then "\"{s}\"" else Json.Str(s).to_text()
+
+## The handler's extra fields, each after a comma; the last of a name wins.
+fn json_notes(notes List[msg.Header]) str
+    if notes.len() == 0
+        return ""
     mut o := Json.Obj([])
-    o.set("time", Json.Str(iso(time.now_ms())))
-    o.set("remote_ip", Json.Str(r.remote_ip()))
-    o.set("host", Json.Str(r.host))
-    o.set("method", Json.Str(r.method))
-    o.set("uri", Json.Str(r.target))
-    o.set("protocol", Json.Str(r.version))
-    o.set("status", Json.Num(e.status.to_float()))
-    o.set("bytes", Json.Num(e.bytes.to_float()))
-    o.set("duration_ms", Json.Num(e.ms))
-    o.set("tls", Json.Bool(r.tls))
-    if r.user != ""
-        o.set("user", Json.Str(r.user))
-    o.set("referer", Json.Str(r.header("referer") else ""))
-    o.set("user_agent", Json.Str(r.header("user-agent") else ""))
-    if e.upstream != ""
-        o.set("upstream", Json.Str(e.upstream))
-    for n in e.notes
+    for n in notes
         if x := n.value.to_int()
             o.set(n.name, Json.Num(x.to_float()))
         else
             o.set(n.name, Json.Str(n.value))
-    o.to_text()
+    t := o.to_text()
+    ",{t.slice(1, t.len() - 1)}"
 
 fn iso(ms int) str
-    "{date.utc(ms).format("%Y-%m-%dT%H:%M:%S")}.{(ms % 1000).to_str().pad_left(3, '0')}Z"
+    y, m, d := msg.civil(ms / 86400000)
+    s := ms / 1000 % 86400
+    "{y:04}-{m:02}-{d:02}T{s / 3600:02}:{s % 3600 / 60:02}:{s % 60:02}.{ms % 1000:03}Z"
 
 ## A custom template: request placeholders plus the log-only ones.
-fn template(t str, e Entry) str
+fn template(t str, req msg.Request, reply msg.Reply, bytes int, ms float) str
     if not t.contains("\{")
-        return route.expand(t, route.Vars(req: e.req))
+        return route.expand(t, route.Vars(req: req))
     # Log-only placeholders are filled in first, their values with braces
     # doubled, then the request ones; `\{\{` stays a literal brace.
     mut out := List[str]()
@@ -285,23 +313,23 @@ fn template(t str, e Entry) str
             rest = rest.slice(2, rest.len())
             continue
         end := rest.find("}") else break
-        if got := log_value(rest.slice(1, end), e)
+        if got := log_value(rest.slice(1, end), req, reply, bytes, ms)
             out.push(got.replace("\{", "\{\{").replace("}", "}}"))
         else
             out.push(rest.slice(0, end + 1))
         rest = rest.slice(end + 1, rest.len())
     out.push(rest)
-    route.expand(out.join(""), route.Vars(req: e.req))
+    route.expand(out.join(""), route.Vars(req: req))
 
 ## A log-only placeholder's value, or none for a request placeholder.
-fn log_value(name str, e Entry) str?
+fn log_value(name str, req msg.Request, e msg.Reply, bytes int, ms float) str?
     up := e.upstream != ""
     match name
         "status" => "{e.status}"
-        "bytes_sent" => "{e.bytes}"
-        "duration" => "{e.ms}"
-        "duration_s" => seconds(e.ms)
-        "request_line" => request_line(e.req)
+        "bytes_sent" => "{bytes}"
+        "duration" => "{ms}"
+        "duration_s" => seconds(ms)
+        "request_line" => request_line(req)
         "upstream" => if up then e.upstream else "-"
         "upstream_status" => if up then "{e.upstream_status}" else "-"
         "upstream_duration" => if up then "{e.upstream_ms}" else "-"
@@ -339,13 +367,13 @@ fn seconds(ms float) str
         peer: "1.2.3.4:9",
         headers: [msg.Header(name: "user-agent", value: "curl")],
     )
-    e := Entry(req: req, status: 200, bytes: 12, ms: 1.5)
+    e := msg.Reply(status: 200)
     st := config.Setting(
         name: "log",
         values: {"to": config.Value.Text("x"), "format": config.Value.Text("combined")},
         at: config.Pos(),
     )
-    l := line_of(st, e)
+    l := line_of(st, req, e, 12, 1.5)
     assert(l.starts_with("1.2.3.4 - - ["))
     assert(l.ends_with("] \"GET /a\\\"b HTTP/1.1\" 200 12 \"-\" \"curl\""))
     js := config.Setting(
@@ -353,7 +381,7 @@ fn seconds(ms float) str
         values: {"to": config.Value.Text("x"), "format": config.Value.Text("json")},
         at: config.Pos(),
     )
-    j := parse_json(line_of(js, e))?
+    j := parse_json(line_of(js, req, e, 12, 1.5))?
     assert_eq(j.str("method"), "GET")
     assert_eq(j.num("status"), 200.0)
     tpl := config.Setting(
@@ -364,7 +392,7 @@ fn seconds(ms float) str
         },
         at: config.Pos(),
     )
-    assert_eq(line_of(tpl, e), "1.2.3.4 200 GET")
+    assert_eq(line_of(tpl, req, e, 12, 1.5), "1.2.3.4 200 GET")
 
 @test fn log_templates_with_backend_fields()
     req := msg.Request(
@@ -376,20 +404,67 @@ fn seconds(ms float) str
         host: "h",
         peer: "1.2.3.4:9",
     )
-    mut e := Entry(req: req, status: 200, bytes: 12, ms: 1234.4)
+    mut e := msg.Reply(status: 200)
     t := "\{duration_s} \{upstream} \{upstream_status} \{upstream_duration_s} \{upstream_header.X-User} \{response_header.Content-Type} \{\{status}}"
     tpl := config.Setting(
         name: "log",
         values: {"to": config.Value.Text("x"), "template": config.Value.Text(t)},
         at: config.Pos(),
     )
-    assert_eq(line_of(tpl, e), "1.234 - - - - - \{status}")
+    assert_eq(line_of(tpl, req, e, 12, 1234.4), "1.234 - - - - - \{status}")
     e.upstream = "127.0.0.1:3000"
     e.upstream_status = 502
     e.upstream_ms = 7.6
     e.upstream_headers = [msg.Header(name: "x-user", value: "ann")]
     e.headers = [msg.Header(name: "content-type", value: "text/html")]
-    assert_eq(line_of(tpl, e), "1.234 127.0.0.1:3000 502 0.008 ann text/html \{status}")
+    assert_eq(
+        line_of(tpl, req, e, 12, 1234.4),
+        "1.234 127.0.0.1:3000 502 0.008 ann text/html \{status}",
+    )
     assert_eq(seconds(0.4), "0.000")
     assert_eq(seconds(61000.0), "61.000")
     assert_eq(clf_time(784111777000), "06/Nov/1994:08:49:37 +0000")
+    assert_eq(iso(784111777007), "1994-11-06T08:49:37.007Z")
+
+@test fn json_lines_escape_like_json()
+    odd := "a\"b\\c\n\u{1}é😀"
+    mut r := msg.Request(
+        method: "GET",
+        target: "/{odd}",
+        path: "/",
+        query: "",
+        version: "HTTP/1.1",
+        host: "h",
+        peer: "[::1]:9",
+        headers: [msg.Header(name: "referer", value: odd)],
+    )
+    mut e := msg.Reply(status: 200, user: odd, upstream: "b:1")
+    e.note("tool", odd)
+    e.note("tokens", "7")
+    j := parse_json(json_line(r, e, 12, 1.25))?
+    assert_eq([m.key for m in (j.as_obj() else [])], [
+        "time",
+        "remote_ip",
+        "host",
+        "method",
+        "uri",
+        "protocol",
+        "status",
+        "bytes",
+        "duration_ms",
+        "tls",
+        "user",
+        "referer",
+        "user_agent",
+        "upstream",
+        "tool",
+        "tokens",
+    ])
+    assert_eq(j.str("remote_ip"), "::1")
+    assert_eq(j.str("uri"), "/{odd}")
+    assert_eq(j.str("user"), odd)
+    assert_eq(j.str("referer"), odd)
+    assert_eq(j.str("tool"), odd)
+    assert_eq(j.num("tokens"), 7.0)
+    assert_eq(j.num("duration_ms"), 1.25)
+    assert_eq(q("é \"x\"\n"), "é \\\"x\\\"\\x0a")

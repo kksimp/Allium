@@ -302,8 +302,25 @@ connections, medians of 10 rounds in turn on a noisy cloud host
 
 Within a round, CPU per request fell by about 28% in the clear (lower in 10 of 10) and
 11% over TLS (7 of 10). With an access log written to a file the gain was about 3%
-(4 of 8), within the noise: writing the log then costs more than what the short path
-saves.
+(4 of 8), within the noise, because writing the log then cost more than the short path
+saved. The next section is about that cost.
+
+### Access log lines (cloud check, 2026-12-22)
+
+Writing an access log line copied the request, the reply's headers and the `log` setting,
+and escaped the text one character at a time. A line is now made from them in place, and
+text with nothing to escape is used as it is. One server core, the 1 KB file, kept-alive
+plain connections, medians of rounds in turn
+([all runs](../bench/results/2026-12-22-cloud-access-log/README.md)):
+
+| Requests per second | nginx | Allium before | Allium after |
+|---|---:|---:|---:|
+| `format combined` | 68,817 | 40,355 | 52,182 |
+| `format json` | not run | 26,905 | 55,494 |
+
+Within a round, CPU per request fell by about 25% (lower in 6 of 7) and 51% (6 of 6).
+The two rows come from different sessions on a noisy host, so they do not show that JSON
+is the faster format.
 
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
