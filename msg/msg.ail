@@ -368,7 +368,7 @@ pub fn http_date(ms int) str
 
 ## The year, month and day of `days` since 1970-01-01 (H. Hinnant's
 ## civil_from_days).
-fn civil(days int)(int, int, int)
+pub fn civil(days int)(int, int, int)
     z := days + 719468
     era := z / 146097
     doe := z - era * 146097

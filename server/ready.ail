@@ -25,14 +25,14 @@ struct Ready
     sent int
     ## The route that answered, for its `log` setting.
     route int
-    ## The reply's headers, for the access log.
+    ## The reply's headers, when the access log names any.
     headers List[msg.Header]
 
 ## The replies kept for one site of one port, by path.
 struct ReadySite
     on bool
-    ## Whether any of its routes writes an access log.
-    logged bool
+    ## Whether the access log of any of its routes names a reply header.
+    log_headers bool
     shards List[Mutex[Map[str, Ready]]]
     ## Bytes kept by every site of the port.
     used Atomic[int]
@@ -67,7 +67,7 @@ fn ready_sites(plan route.Plan) List[ReadySite]
         on := simple_site(s.root, plan)
         out.push(ReadySite(
             on: on,
-            logged: s.root.ids().any(|i| log_to(plan.routes[i], plan.global) != "off"),
+            log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
             shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then READY_SHARDS else 0)],
             used: used,
         ))
@@ -123,7 +123,7 @@ fn send_ready(
                 out = bytes.concat([r.before, clock.date.to_bytes(), r.after])
                 sent = r.sent
                 id = r.route
-                if ctx.ready[site].logged
+                if ctx.ready[site].log_headers
                     reply.headers = r.headers
     if out.len() == 0
         return ROUND_NONE
@@ -158,7 +158,7 @@ fn keep_ready(rs ReadySite, path str, valid int, id int, r msg.Reply, x http1.Ex
                 after: head[at + x.date.byte_len()..head.len()] + b,
                 sent: b.len(),
                 route: id,
-                headers: if rs.logged then r.headers else [],
+                headers: if rs.log_headers then r.headers else [],
             ))
         Empty | File | Ranges | Stream => return
 
