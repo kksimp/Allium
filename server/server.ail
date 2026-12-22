@@ -7,6 +7,7 @@
 ## runtime decides how they share threads.
 use ai
 use config
+use extensions
 use files
 use http1
 use msg
@@ -104,6 +105,10 @@ struct Live
     header_ms int
     ## The address listeners open on (`bind`).
     bind str
+    ## Whether a request may be asked for the address its client reached: for
+    ## a PROXY protocol header, or by an extension. Asking the system costs a
+    ## call per connection, so HTTP/1 connections do it only then.
+    local_used bool
     ## The `geoip` database, empty when none is set.
     geo mw.GeoDb
     ## The stream blocks, as JSON: a reload may not change them.
@@ -463,6 +468,7 @@ fn live_of(c config.Config, plan route.Plan) Live
         pp: [reads_pp(c, p.port) for p in plan.ports],
         header_ms: ms_of(g, "header_timeout", 60000),
         bind: bind_host(c),
+        local_used: extensions.all().len() > 0 or config.render(c).contains("proxy_protocol"),
         geo: geo_of(c),
         # As text, so where the blocks were written doesn't count as a change.
         streams: config.render(config.Config(streams: c.streams)),
@@ -1036,6 +1042,9 @@ fn tls_flagged(
 ## Accepts connections on `l` until it is closed, serving each in a task.
 fn accept_loop(l net.Listener, index int, sh Shared)
     g := TaskGroup()
+    # A connection's task is spawned with this closure, which shares `sh`:
+    # spawned with `sh` itself, each task would copy all of it.
+    serve := |conn net.Conn, ip str| serve_counted(conn, index, sh, ip)
     while true
         conn := l.accept() else err
             if sh.stopping.load()
@@ -1055,8 +1064,12 @@ fn accept_loop(l net.Listener, index int, sh Shared)
                 conn.close()
                 continue
         sh.conns.add(1)
-        g.add(spawn serve_counted(conn, index, sh, ip))
+        g.add(spawn conn_task(serve, conn, ip))
     g.wait_all() else return
+
+## A connection's task: `serve` with it.
+fn conn_task(serve fn(net.Conn, str), conn net.Conn, ip str)
+    serve(conn, ip)
 
 ## Serves `conn`, then counts it out (and out of its address's count, when
 ## `ip` was counted).
@@ -1156,11 +1169,11 @@ fn serve_h1_with(
     rd.idle_ms = first.idle_ms
     rd.read_ms = first.header_ms
     tls_ver := conn.tls_version()
-    on := On(
+    mut on := On(
         peer: peer,
         tls_ver: tls_ver,
         client: if tls_ver == "" then "" else conn.client_name(),
-        here: conn.local(),
+        here: local_of(conn, first),
     )
     mut ver := ver0
     # A head read when a reload had just happened, for the next round.
@@ -1171,8 +1184,13 @@ fn serve_h1_with(
         return
     while true
         live := sh.live.get()
+        on.here = local_of(conn, live)
         if not h1_rounds(conn, index, sh, mut rd, on, live, live.ctxs[index], mut ver, mut next)
             return
+
+## The address the client of `conn` reached, or "" when nothing uses it.
+fn local_of(conn net.Conn, live Live) str
+    if live.local_used then conn.local() else ""
 
 ## What `serve_h1_with` knows about its connection.
 struct On

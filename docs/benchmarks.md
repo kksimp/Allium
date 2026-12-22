@@ -259,6 +259,25 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### New HTTP/1.1 connections (cloud check, 2026-12-22)
+
+Each accepted connection copied the server's shared state (the handles of its
+caches, limits and counters) into the task that serves it. The tasks now share it.
+Allium also asks the system for the address a client reached only when a
+`proxy_protocol` line or an extension can use it. One server core, the 1 KB
+file, a new connection for every request, medians of five runs in turn on one
+cloud host ([all runs](../bench/results/2026-12-22-cloud-new-conn/README.md)):
+
+| | nginx | Allium before | Allium after |
+|---|---:|---:|---:|
+| Requests per second | 43,568 | 30,689 | 37,880 |
+| Server CPU per request | 21.6 µs | 32.0 µs | 25.8 µs |
+
+Allium's share of nginx's rate on this workload went from 70% to 87%. In the same
+session Allium used less CPU than nginx for a new TLS 1.3 connection per request
+(246 µs against 277 µs), and more for kept-alive connections (about 14 to 17 µs
+against 10 µs in the clear, 24 µs against 16 µs over TLS).
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes

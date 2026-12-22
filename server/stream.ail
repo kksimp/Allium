@@ -105,12 +105,14 @@ fn reads_proxy_header(st config.Stream) bool
 ## Accepts stream connections until the listener closes.
 fn stream_accept_loop(s StreamListen, sh Shared)
     g := TaskGroup()
+    # Shares `s` and `sh` with the tasks, as `accept_loop` does.
+    serve := |conn net.Conn, ip str| stream_conn(conn, s, sh)
     while true
         conn := s.l.accept() else err
             if sh.stopping.load() or err.kind == net.NetKind.Closed
                 break
             continue
-        g.add(spawn stream_conn(conn, s, sh))
+        g.add(spawn conn_task(serve, conn, ""))
     g.wait_all() else return
 
 ## Joins one client connection to a backend.
