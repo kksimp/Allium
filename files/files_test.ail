@@ -118,6 +118,21 @@ fn go(o Options, r msg.Request) msg.Reply
     for p in ["/away/secret.txt", "/through.txt"]
         assert_eq(go(o, req(p, [])).status, 404)
 
+@needs(fs) @test fn precompressed_links_may_not_leave_the_root()
+    dir := test.temp_dir()
+    fs.make_dir("{dir}/root")?
+    fs.make_dir("{dir}/out")?
+    fs.write_text("{dir}/root/a.txt", "plain")?
+    fs.write_text("{dir}/out/secret.txt", "secret")?
+    fs.symlink("../out/secret.txt", "{dir}/root/a.txt.gz") else err
+        if err.kind == fs.IoKind.Permission
+            return
+        return err
+    o := Options(root: "{dir}/root", precompressed: true)
+    r := go(o, req("/a.txt", [msg.Header(name: "accept-encoding", value: "gzip")]))
+    assert_eq(r.status, 200)
+    assert(r.header("content-encoding") == none)
+
 @needs(fs) @test fn conditional_requests()
     dir := test.temp_dir()
     site(dir)?
