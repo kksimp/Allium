@@ -2,7 +2,7 @@
 ## derives from its traffic secret, the Initial secrets every server can
 ## derive from the client's first destination connection id, and the
 ## AEAD and header protection of each packet. The crypto is AIL's
-## (std.crypto.12-14); the TLS handshake that makes the Handshake and 1-RTT
+## (std.crypto.12-15); the TLS handshake that makes the Handshake and 1-RTT
 ## secrets is `net.quic_tls` (std.net.105-107).
 use std.crypto
 
@@ -12,7 +12,10 @@ INITIAL_SALT := "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
 ## The AEAD of the Initial packets.
 pub INITIAL_SUITE := "TLS_AES_128_GCM_SHA256"
 
-## The packet protection keys of one direction at one level.
+## The packet protection keys of one direction at one level. `key` and
+## `hp` are prepared by `crypto.aead_key` (std.crypto.15), so a packet does
+## not expand them again: they only mean something to `crypto`, for the
+## same `suite`, and are never sent, stored or compared.
 pub struct Keys
     pub suite str
     pub key bytes
@@ -30,15 +33,21 @@ fn key_len(suite str) int
         return 16
     32
 
+## The key of `secret` that `label` names, as derived: "quic key" for the
+## payloads or "quic hp" for the headers (RFC 9001 5.1).
+fn derived_key(suite str, secret bytes, label str) bytes
+    crypto.hkdf_expand_label(suite_hash(suite), secret, label, b"", key_len(suite))
+
+fn derived_iv(suite str, secret bytes) bytes
+    crypto.hkdf_expand_label(suite_hash(suite), secret, "quic iv", b"", 12)
+
 ## The keys of `secret`, a traffic secret of `suite` (RFC 9001 5.1).
 pub fn keys_from(suite str, secret bytes) Keys
-    h := suite_hash(suite)
-    n := key_len(suite)
     Keys(
         suite: suite,
-        key: crypto.hkdf_expand_label(h, secret, "quic key", b"", n),
-        iv: crypto.hkdf_expand_label(h, secret, "quic iv", b"", 12),
-        hp: crypto.hkdf_expand_label(h, secret, "quic hp", b"", n),
+        key: crypto.aead_key(suite, derived_key(suite, secret, "quic key")),
+        iv: derived_iv(suite, secret),
+        hp: crypto.aead_key(suite, derived_key(suite, secret, "quic hp")),
     )
 
 ## The next generation's secret after a key update (RFC 9001 6.1); the
@@ -50,17 +59,26 @@ pub fn next_secret(suite str, secret bytes) bytes
 ## The packet keys of the next generation's `secret`, keeping the header
 ## protection key of `k`, the keys being replaced.
 pub fn updated_keys(k Keys, secret bytes) Keys
-    n := keys_from(k.suite, secret)
-    Keys(suite: k.suite, key: n.key, iv: n.iv, hp: k.hp)
+    Keys(
+        suite: k.suite,
+        key: crypto.aead_key(k.suite, derived_key(k.suite, secret, "quic key")),
+        iv: derived_iv(k.suite, secret),
+        hp: k.hp,
+    )
 
 ## The Initial keys of a connection whose client sent `dcid` as its first
 ## destination id: the client's, then the server's (RFC 9001 5.2).
 pub fn initial_keys(dcid bytes)(Keys, Keys)
+    client, server := initial_secrets(dcid)
+    (keys_from(INITIAL_SUITE, client), keys_from(INITIAL_SUITE, server))
+
+## The Initial secrets behind `initial_keys`, in the same order.
+fn initial_secrets(dcid bytes)(bytes, bytes)
     salt := bytes.from_hex(INITIAL_SALT) else unreachable("a constant")
     initial := crypto.hkdf_extract("sha256", salt, dcid)
     client := crypto.hkdf_expand_label("sha256", initial, "client in", b"", 32)
     server := crypto.hkdf_expand_label("sha256", initial, "server in", b"", 32)
-    (keys_from(INITIAL_SUITE, client), keys_from(INITIAL_SUITE, server))
+    (client, server)
 
 ## The nonce of packet `pn`: the IV with the packet number xored into its
 ## last bytes (RFC 9001 5.3).
@@ -161,13 +179,14 @@ fn hx(s str) bytes
 
 ## RFC 9001 Appendix A.1: the Initial keys.
 @test fn initial_keys_match_rfc_9001()
-    c, s := initial_keys(hx("8394c8f03e515708"))
-    assert_eq(c.key.hex(), "1f369613dd76d5467730efcbe3b1a22d")
-    assert_eq(c.iv.hex(), "fa044b2f42a3fd3b46fb255c")
-    assert_eq(c.hp.hex(), "9f50449e04a0e810283a1e9933adedd2")
-    assert_eq(s.key.hex(), "cf3a5331653c364c88f0f379b6067e37")
-    assert_eq(s.iv.hex(), "0ac1493ca1905853b0bba03e")
-    assert_eq(s.hp.hex(), "c206b8d9b9f0f37644430b490eeaa314")
+    c, s := initial_secrets(hx("8394c8f03e515708"))
+    suite := INITIAL_SUITE
+    assert_eq(derived_key(suite, c, "quic key").hex(), "1f369613dd76d5467730efcbe3b1a22d")
+    assert_eq(derived_iv(suite, c).hex(), "fa044b2f42a3fd3b46fb255c")
+    assert_eq(derived_key(suite, c, "quic hp").hex(), "9f50449e04a0e810283a1e9933adedd2")
+    assert_eq(derived_key(suite, s, "quic key").hex(), "cf3a5331653c364c88f0f379b6067e37")
+    assert_eq(derived_iv(suite, s).hex(), "0ac1493ca1905853b0bba03e")
+    assert_eq(derived_key(suite, s, "quic hp").hex(), "c206b8d9b9f0f37644430b490eeaa314")
 
 ## RFC 9001 Appendix A.3: the server's Initial, protected and opened.
 @test fn server_initial_matches_rfc_9001() !
@@ -193,9 +212,15 @@ fn hx(s str) bytes
     suite := "TLS_CHACHA20_POLY1305_SHA256"
     secret := hx("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
     k := keys_from(suite, secret)
-    assert_eq(k.key.hex(), "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8")
-    assert_eq(k.iv.hex(), "e0459b3474bdd0e44a41c144")
-    assert_eq(k.hp.hex(), "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+    assert_eq(
+        derived_key(suite, secret, "quic key").hex(),
+        "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8",
+    )
+    assert_eq(derived_iv(suite, secret).hex(), "e0459b3474bdd0e44a41c144")
+    assert_eq(
+        derived_key(suite, secret, "quic hp").hex(),
+        "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4",
+    )
     assert_eq(
         next_secret(suite, secret).hex(),
         "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
@@ -206,6 +231,28 @@ fn hx(s str) bytes
     o := unprotect(got, hs[0], k, 654360563)?
     assert_eq(o.pn, 654360564)
     assert_eq(o.payload, hx("01"))
+
+## A key update makes new packet keys and keeps the header protection key
+## (RFC 9001 6.1), for each suite: the new keys open what they sealed, and
+## the old ones do not.
+@test fn key_update_keeps_the_header_key() !
+    for suite, n in {
+        "TLS_AES_128_GCM_SHA256": 32,
+        "TLS_AES_256_GCM_SHA384": 48,
+        "TLS_CHACHA20_POLY1305_SHA256": 32,
+    }
+        secret := crypto.random_bytes(n)
+        old := keys_from(suite, secret)
+        new := updated_keys(old, next_secret(suite, secret))
+        got := protect(hx("4400"), 1, 0, b"after the update", new)
+        hs := split_datagram(got, 0)?
+        o := unprotect(got, hs[0], new, -1)?
+        assert_eq(o.pn, 0)
+        assert_eq(o.payload, b"after the update")
+        m := unmask(got, hs[0], old, -1)?
+        assert_eq(m.first, 0x44)
+        opened := open_packet(got, hs[0], m, old) else continue
+        unreachable("the old key opened packet {opened.pn} of {suite}")
 
 @test fn decodes_packet_numbers()
     # RFC 9000 A.3's example.

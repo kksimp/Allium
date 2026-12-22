@@ -259,6 +259,45 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### HTTP/2 and HTTP/3 on AIL main 2cbb1440 (cloud check, 2026-12-22)
+
+Allium at `0957507` against nginx, on a 4-core cloud host: server on cores 0-1,
+load on 2-3, 3 runs of 10 s after a 3 s warm-up, no errors
+([summary](../bench/results/2026-12-22-cloud-2cbb-h2h3/summary.md)). Medians in
+requests per second.
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 5 | HTTP/2 over TLS | 302,451 | 17,348 | 6% |
+| 8 | HTTP/3 over QUIC | 204,241 | 23,609 | 12% |
+
+Cloud hosts differ from day to day (nginx's own HTTP/3 number is a third lower
+here than on 2026-12-19), so these rows can't be compared with the older tables
+on this page. To see what the AIL move did, builds were run in turn on this one
+host ([all runs](../bench/results/2026-12-22-cloud-2cbb-h2h3/README.md)):
+
+| Row | AIL 7197243d | AIL 2cbb1440 | Change |
+|---|---:|---:|---:|
+| 5, HTTP/2 | 15,770 req/s, 118 µs | 20,568 req/s, 93 µs | 30% more requests |
+| 8, HTTP/3 | 25,240 req/s, 62 µs | 28,924 req/s, 54 µs | 15% more requests |
+
+The time is the server's CPU per request. On HTTP/2 a waiting task no longer
+wakes an operating system thread
+([kksimp/ail#2560](https://github.com/kksimp/ail/issues/2560)): thread switches
+per request fell from between 3 and 4 to under 1.
+
+QUIC connections now prepare each AES key once, when it is derived, instead of
+for every packet (`crypto.aead_key`,
+[kksimp/ail#2643](https://github.com/kksimp/ail/issues/2643)). Key setup was
+about 2% of the server's CPU and is gone from the profile, but that is too
+little to show in requests per second on this host.
+
+Under a steady HTTP/2 load the server's memory grows well past the 128 MB heap
+goal: about 830 MB after 1.9 million requests, with both AIL commits. The data
+in use stays near 100 MB, so this is the collector's heap and not a leak in
+Allium; it is reported as
+[kksimp/ail#2969](https://github.com/kksimp/ail/issues/2969).
+
 ### Memory under `Connection: close` (cloud check, 2026-12-22)
 
 Four minutes of one new connection per request, two server cores, the 1 KB
