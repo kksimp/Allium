@@ -1257,11 +1257,19 @@ struct Clock
     sec int = -1
     date str = ""
 
+## Makes `c`'s `Date` value again when `now` is in another second.
+fn tick(mut c Clock, now int)
+    if now / 1000 != c.sec
+        c.sec = now / 1000
+        c.date = msg.http_date(now)
+
 ## What `h1_round` leaves the connection to do: read the next request, close
 ## it, or nothing (it went on as HTTP/2).
 ROUND_NEXT := 0
 ROUND_CLOSE := 1
 ROUND_HANDED := 2
+## The short path had no reply ready: the full path answers.
+ROUND_NONE := 3
 
 ## Answers one request, `req`, read in place where `h1_rounds` read it.
 fn h1_round(
@@ -1291,6 +1299,19 @@ fn h1_round(
     real_client(mut req, live.plan.global)
     req.country = mw.country_of(live.geo, req.remote_ip())
     begin_trace(mut req, live.plan.global)
+    # A plain request for a file answered a moment ago (server/ready.ail).
+    si := ctx.port.site_for(req.host)
+    plain := si >= 0
+        and ctx.ready[si].on
+        and framing == http1.Framing.NoBody
+        and not expect_continue
+        and keep_alive
+        and plain_get(req)
+    if plain and not sh.stopping.load()
+        step := send_ready(conn, sh, live, ctx, si, req, mut clock)
+        if step != ROUND_NONE
+            rd.read_ms = live.header_ms
+            return step
     t := target_of(ctx, req)
     if framing != http1.Framing.NoBody
         if expect_continue
@@ -1331,9 +1352,7 @@ fn h1_round(
     if reply.length < 0 and req.version == "HTTP/1.0"
         keep = false
     now := time.now_ms()
-    if now / 1000 != clock.sec
-        clock.sec = now / 1000
-        clock.date = msg.http_date(now)
+    tick(mut clock, now)
     x := http1.Exchange(
         method: req.method,
         version: req.version,
@@ -1347,6 +1366,8 @@ fn h1_round(
         log_one(sh, live, t, req, reply, 0)
         return ROUND_CLOSE
     sh.inflight.add(-1)
+    if plain and keep
+        keep_ready(ctx.ready[si], req.path, ctx.files.valid_ms(), t.chosen.id, reply, x)
     if tun := reply.tunnel
         # A WebSocket: the connection is the tunnel's until it ends, and
         # is logged then, with every byte sent to the client.

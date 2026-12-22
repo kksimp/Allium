@@ -162,6 +162,10 @@ pub fn Cache.packed_keep(self, key str, body bytes)
         self.packed_bytes.add(body.len())
 
 ## The entry for `key`, if it is still trusted.
+## How long an entry is trusted, in milliseconds; 0 when the cache is off.
+pub fn Cache.valid_ms(self) int
+    self.valid.load()
+
 fn Cache.find(self, key str) Stat?
     valid := self.valid.load()
     if valid <= 0

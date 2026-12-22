@@ -1148,6 +1148,29 @@ expect "http3 alt-svc" "$(curl_ -sI --cacert "$work/cert.pem" "https://localhost
 expect "http3 quic answers" "$(python3 tests/e2e/quicping.py "$hq" | tr -d '\r' | tr '\n' ' ')" "initial initial vn "
 kill "$hpid"
 
+# The short path for small static files sends what the full path sends
+# (tests/e2e/ready.py).
+if command -v python3 >/dev/null; then
+    rs=$((base + 48))
+    mkdir -p "$work/ready/sub"
+    echo home > "$work/ready/index.html"; echo sub > "$work/ready/sub/index.html"
+    head -c 700 /dev/urandom > "$work/ready/a.bin"; head -c 100000 /dev/urandom > "$work/ready/large.bin"
+    echo '{}' > "$work/ready/x.json"; echo no > "$work/ready/.hidden"; echo s > "$work/ready/sp ace.txt"; : > "$work/ready/empty.txt"
+    {
+        printf 'global\n    bind 127.0.0.1\n    metrics 127.0.0.1:%s\n' $((rs + 2))
+        for i in 0 1; do
+            printf ':%s\n    root %s/ready\n    files\n    log %s/logs/ready%s.log format json\n' $((rs + i)) "$work" "$work" "$i"
+            [ "$i" = 1 ] && echo '    compress off'
+            printf '    /sub/*\n        index index.html\n'
+        done
+    } > "$work/ready.conf"
+    .build/allium run "$work/ready.conf" 2>>"$work/allium.err" & rpid=$!; pids+=($rpid)
+    for _ in $(seq 100); do code "http://127.0.0.1:$rs/" | grep -q 200 && break; sleep 0.1; done
+    code "http://127.0.0.1:$((rs + 1))/" >/dev/null
+    expect "short path for static files" "$(python3 tests/e2e/ready.py "$rs" $((rs + 1)) $((rs + 2)) "$work/ready" "$work/logs/ready0.log" "$work/logs/ready1.log" 2>&1 | tail -1 | cut -c1-600 | sed 's/^same [0-9]*$/same/')" "same"
+    kill "$rpid"
+fi
+
 # allium stop: the server finishes and exits.
 expect "allium stop" "$(.build/allium stop "$work/allium.conf")" "allium: stopping"
 for _ in $(seq 50); do [ "$(alive "$apid")" = stopped ] && break; sleep 0.1; done

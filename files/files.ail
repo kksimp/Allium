@@ -47,6 +47,8 @@ struct Found
     ## alone, when the cache made them already, else "".
     etag str = ""
     ctype str = ""
+    ## When the file was looked at (`Stat.at`).
+    at int = 0
 
 ## The most ranges one request may ask for; more is answered with the
 ## whole file, as a client asking for that many gains nothing from ranges.
@@ -254,6 +256,7 @@ fn serve_path(req msg.Request, o Options, c Cache, p str, redirect_dirs bool) ms
         modified: m.modified,
         etag: m.etag,
         ctype: m.ctype,
+        at: m.at,
     ))
 
 ## The entity tag of a file of this modification time and size, stored
@@ -315,6 +318,7 @@ fn send_as(req msg.Request, o Options, path str, f Found, encoding str) msg.Repl
         r.body = msg.Body.Data(f.body)
         r.length = f.size
         r.file = f.path
+        r.file_at = f.at
         return r
     fd := fs.fd_open(f.path, 0) else err
         return if err.kind == fs.IoKind.Permission then msg.error_page(403) else msg.error_page(404)

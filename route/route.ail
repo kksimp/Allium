@@ -149,6 +149,17 @@ pub fn Node.choose(self, req msg.Request) Chosen
             return c
     Chosen(id: self.id, label: self.label)
 
+## Whether the path alone picks the route, here and below (no `when`).
+pub fn Node.by_path(self) bool
+    self.whens.len() == 0 and self.children.all(|c| c.by_path())
+
+## Where the settings of this node and every one below are.
+pub fn Node.ids(self) List[int]
+    mut out := [self.id]
+    for c in self.children
+        out.extend(c.ids())
+    out
+
 ## The named route `name` (`@app`, without the @) of this site, if it has
 ## one.
 pub fn Node.named_route(self, name str) Chosen?

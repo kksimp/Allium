@@ -28,6 +28,8 @@ pub struct Ctx
     ## a position of line 0.
     pub files_opts List[files.Options] = []
     pub files_at List[config.Pos] = []
+    ## Per site of the plan, replies ready to send again (server/ready.ail).
+    ready List[ReadySite] = []
 
 ## Where a request goes: the site's index (or `route.REDIRECT`, or -1 for
 ## none) and, for a site, the route chosen.
@@ -461,6 +463,7 @@ pub fn with_files(mut ctx Ctx)
             at.push(config.Pos())
     ctx.files_opts = opts
     ctx.files_at = at
+    ctx.ready = ready_sites(ctx.plan)
 
 fn files_options(ctx Ctx, s List[config.Setting], h config.Setting) files.Options
     mut root := text_setting(s, "root", "path", ".")
