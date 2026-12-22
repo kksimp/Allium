@@ -1,0 +1,76 @@
+old1 t=15s conns=546078 rssMB=216
+old1 t=30s conns=1135314 rssMB=264
+old1 t=45s conns=1710576 rssMB=217
+old1 t=60s conns=2271763 rssMB=285
+old1 t=75s conns=2803298 rssMB=286
+old1 t=90s conns=3364144 rssMB=292
+old1 t=105s conns=3975421 rssMB=292
+old1 t=120s conns=4505429 rssMB=521
+old1 t=135s conns=5083172 rssMB=488
+old1 t=150s conns=5664301 rssMB=485
+old1 t=165s conns=6262824 rssMB=497
+old1 t=180s conns=6867696 rssMB=468
+old1 t=195s conns=7483402 rssMB=497
+old1 t=210s conns=8081924 rssMB=494
+old1 t=225s conns=8682388 rssMB=910
+old1 t=240s conns=9215542 rssMB=857
+old1 idle+10s rssMB=802
+old1 idle+60s rssMB=802
+old1 peakMB=1195  9230656 requests in 4.00m, 10.92GB read Requests/sec: 38455.62 
+new1 t=15s conns=823852 rssMB=138
+new1 t=30s conns=1729825 rssMB=156
+new1 t=45s conns=2587586 rssMB=158
+new1 t=60s conns=3400708 rssMB=166
+new1 t=75s conns=4293635 rssMB=167
+new1 t=90s conns=5255966 rssMB=167
+new1 t=105s conns=6130549 rssMB=167
+new1 t=120s conns=6982349 rssMB=167
+new1 t=135s conns=7873605 rssMB=168
+new1 t=150s conns=8743968 rssMB=168
+new1 t=165s conns=9590510 rssMB=168
+new1 t=180s conns=10471902 rssMB=168
+new1 t=195s conns=11310636 rssMB=170
+new1 t=210s conns=12205865 rssMB=170
+new1 t=225s conns=13110787 rssMB=170
+new1 t=240s conns=13943043 rssMB=170
+new1 idle+10s rssMB=170
+new1 idle+60s rssMB=170
+new1 peakMB=193  13942966 requests in 4.00m, 16.49GB read Requests/sec: 58092.86 
+old2 t=15s conns=583777 rssMB=191
+old2 t=30s conns=1132122 rssMB=202
+old2 t=45s conns=1729232 rssMB=205
+old2 t=60s conns=2277289 rssMB=501
+old2 t=75s conns=2773311 rssMB=368
+old2 t=90s conns=3298159 rssMB=365
+old2 t=105s conns=3782845 rssMB=342
+old2 t=120s conns=4319919 rssMB=479
+old2 t=135s conns=4903096 rssMB=532
+old2 t=150s conns=5472210 rssMB=531
+old2 t=165s conns=6078010 rssMB=527
+old2 t=180s conns=6633280 rssMB=502
+old2 t=195s conns=7252894 rssMB=508
+old2 t=210s conns=7918789 rssMB=503
+old2 t=225s conns=8488524 rssMB=767
+old2 t=240s conns=9011743 rssMB=1068
+old2 idle+10s rssMB=1068
+old2 idle+60s rssMB=1068
+old2 peakMB=1198  9011666 requests in 4.00m, 10.66GB read Requests/sec: 37544.68 
+new2 t=15s conns=780302 rssMB=153
+new2 t=30s conns=1518391 rssMB=160
+new2 t=45s conns=2315894 rssMB=161
+new2 t=60s conns=3165911 rssMB=161
+new2 t=75s conns=3998346 rssMB=164
+new2 t=90s conns=4739192 rssMB=164
+new2 t=105s conns=5554413 rssMB=165
+new2 t=120s conns=6335892 rssMB=165
+new2 t=135s conns=7039042 rssMB=164
+new2 t=150s conns=7846018 rssMB=166
+new2 t=165s conns=8616482 rssMB=166
+new2 t=180s conns=9478561 rssMB=170
+new2 t=195s conns=10379251 rssMB=170
+new2 t=210s conns=11171591 rssMB=169
+new2 t=225s conns=11953294 rssMB=169
+new2 t=240s conns=12767306 rssMB=167
+new2 idle+10s rssMB=167
+new2 idle+60s rssMB=167
+new2 peakMB=195  12804688 requests in 4.00m, 15.15GB read Requests/sec: 53348.56 
