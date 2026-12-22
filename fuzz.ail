@@ -112,6 +112,7 @@ fn positionless(c config.Config) str
 @test fn fuzz_quic_frames(payload bytes)
     frames := quic.parse_frames(payload) else return
     once := quic.frames_bytes(frames)
+    assert_eq(quic.frames_len(frames), once.len())
     again := quic.parse_frames(once) else err
         unreachable("re-encoded frames don't parse: {err}")
     assert_eq(quic.frames_bytes(again), once)

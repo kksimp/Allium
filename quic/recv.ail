@@ -86,6 +86,14 @@ pub fn Reassembly.add(mut self, offset int, data bytes, fin bool) bytes ! QuicEr
                 reason: "a final size below data already received",
             )
         self.final_size = end
+    if self.pieces.len() == 0 and offset <= self.delivered
+        # In order, as nearly always: nothing to put back together.
+        if end <= self.delivered
+            return b""
+        fresh := if offset
+            == self.delivered then data else data[self.delivered - offset..data.len()]
+        self.delivered = end
+        return fresh
     # Keep only the part past what was delivered.
     if end > self.delivered and data.len() > 0
         start := if offset < self.delivered then self.delivered else offset

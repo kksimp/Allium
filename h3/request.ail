@@ -5,6 +5,7 @@
 ## needs, and none of HTTP/1.1's connection-specific fields.
 use http1
 use msg
+use quic
 use std.net.http2
 
 ## A request that breaks those rules (RFC 9114 8.1).
@@ -12,6 +13,28 @@ pub H3_MESSAGE_ERROR := 270
 
 fn malformed(reason str) H3Error
     H3Error(code: H3_MESSAGE_ERROR, reason: reason)
+
+## Whether `name` is one of HTTP/1.1's connection-specific fields, which
+## HTTP/3 has no use for (RFC 9114 4.2).
+fn hop_by_hop(name str) bool
+    match name
+        "connection" => true
+        "keep-alive" => true
+        "proxy-connection" => true
+        "transfer-encoding" => true
+        "upgrade" => true
+        _ => false
+
+## The bit of pseudo-header field `name` in the set of those seen, 0 for
+## an unknown one.
+fn pseudo_bit(name str) int
+    match name
+        ":method" => 1
+        ":scheme" => 2
+        ":path" => 4
+        ":authority" => 8
+        ":protocol" => 16
+        _ => 0
 
 ## The request a client's field section describes, with no body yet.
 pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
@@ -21,7 +44,7 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
     mut authority := ""
     mut protocol := ""
     mut regular := false
-    mut seen := Set[str]()
+    mut seen := 0
     mut headers := List[msg.Header]()
     for f in fields
         if f.name != f.name.to_lower() or f.name == ""
@@ -29,29 +52,21 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
         if f.name.starts_with(":")
             if regular
                 return malformed("pseudo-header {f.name} after a regular field")
-            if not seen.add(f.name)
-                return malformed("pseudo-header {f.name} twice")
-            if f.name == ":method"
-                method = f.value
-            elif f.name == ":scheme"
-                scheme = f.value
-            elif f.name == ":path"
-                target = f.value
-            elif f.name == ":authority"
-                authority = f.value
-            elif f.name == ":protocol"
-                protocol = f.value
-            else
+            bit := pseudo_bit(f.name)
+            if bit == 0
                 return malformed("unknown pseudo-header {f.name}")
+            if (seen & bit) != 0
+                return malformed("pseudo-header {f.name} twice")
+            seen = seen | bit
+            match bit
+                1 => method = f.value
+                2 => scheme = f.value
+                4 => target = f.value
+                8 => authority = f.value
+                _ => protocol = f.value
             continue
         regular = true
-        if [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "upgrade",
-        ].contains(f.name)
+        if hop_by_hop(f.name)
             return malformed("connection-specific field {f.name}")
         if f.name == "te" and f.value.to_lower() != "trailers"
             return malformed("te other than trailers")
@@ -65,10 +80,13 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
     elif scheme == "" or target == ""
         return malformed("no :scheme or :path")
     if authority != ""
-        hosts := headers.filter(|h| h.name == "host")
-        if hosts.any(|h| h.value != authority)
-            return malformed("host differs from :authority")
-        if hosts.len() == 0
+        mut hosts := 0
+        for h in headers
+            if h.name == "host"
+                hosts += 1
+                if h.value != authority
+                    return malformed("host differs from :authority")
+        if hosts == 0
             headers.push(msg.Header(name: "host", value: authority))
     q := target.find("?")
     raw_path := if q == none then target else target.slice(0, q else 0)
@@ -93,19 +111,27 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
 ## The HEADERS frame of a reply with `status` and `headers` (hop-by-hop
 ## fields left out, names lower case).
 pub fn reply_head(status int, headers List[msg.Header]) bytes
-    mut fields := [http2.Field(name: ":status", value: "{status}")]
+    reply_frames(status, headers, b"")
+
+## The HEADERS frame of a reply, and its whole body in a DATA frame when
+## `body` is not empty.
+pub fn reply_frames(status int, headers List[msg.Header], body bytes) bytes
+    mut section := section_start()
+    put_field(mut section, ":status", "{status}")
     for h in headers
         n := h.name.to_lower()
-        if [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "upgrade",
-        ].contains(n)
-            continue
-        fields.push(http2.Field(name: n, value: h.value))
-    frame_bytes(H3Frame.Headers(encode(fields)))
+        if not hop_by_hop(n)
+            put_field(mut section, n, h.value)
+    mut out := List[u8]()
+    out.reserve(section.len() + 16)
+    quic.put_varint(mut out, 1)
+    quic.put_varint(mut out, section.len())
+    out.extend(section)
+    if body.len() == 0
+        return bytes.from_list(out)
+    quic.put_varint(mut out, 0)
+    quic.put_varint(mut out, body.len())
+    bytes.from_list(out).concat(body)
 
 @test fn h3_requests()
     got := request_of([
@@ -139,6 +165,12 @@ pub fn reply_head(status int, headers List[msg.Header]) bytes
         assert_eq(err.code, H3_MESSAGE_ERROR)
         return
     unreachable("accepted a request with no :path ({got.path})")
+
+@test fn h3_reply_with_its_body()
+    hs := [msg.Header(name: "content-length", value: "5")]
+    got := reply_frames(200, hs, b"hello")
+    want := reply_head(200, hs).concat(frame_bytes(H3Frame.Data(b"hello")))
+    assert_eq(got, want)
 
 @test fn h3_reply_head()
     b := reply_head(200, [

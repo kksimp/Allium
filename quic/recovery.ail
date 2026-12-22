@@ -107,19 +107,23 @@ pub fn recovery() Recovery
 ## What an acknowledgement did: the packets it newly acknowledged and those
 ## it showed to be lost.
 pub struct AckResult
-    pub acked List[Sent]
-    pub lost List[Sent]
+    ## How many packets it newly acknowledged, and the number of the path
+    ## MTU probe among them (-1 for none).
+    pub acked int = 0
+    pub probe int = -1
+    ## The packets it showed to be lost.
+    pub lost List[Sent] = []
 
 ## Records a packet just sent.
 pub fn Recovery.on_sent(mut self, p Sent)
-    mut s := p
+    self.sent.push(p)
+    i := self.sent.len() - 1
     if self.in_flight == 0
-        self.first_at = s.at_us
-        self.delivered_at = s.at_us
-    s.delivered = self.delivered
-    s.delivered_at = self.delivered_at
-    s.first_at = self.first_at
-    self.sent.push(s)
+        self.first_at = p.at_us
+        self.delivered_at = p.at_us
+    self.sent[i].delivered = self.delivered
+    self.sent[i].delivered_at = self.delivered_at
+    self.sent[i].first_at = self.first_at
     if p.ack_eliciting
         self.in_flight += p.size
 
@@ -137,16 +141,9 @@ pub fn Recovery.on_ack(
     confirmed bool,
     now int,
 ) AckResult
-    mut acked := List[Sent]()
-    mut keep := List[Sent]()
-    for p in self.sent
-        if in_ranges(p.pn, ranges)
-            acked.push(p)
-        else
-            keep.push(p)
-    self.sent = keep
+    acked := self.take_acked(ranges)
     if acked.len() == 0
-        return AckResult(acked: [], lost: [])
+        return AckResult()
     largest := ranges[0].hi
     if largest > self.largest_acked
         self.largest_acked = largest
@@ -158,7 +155,10 @@ pub fn Recovery.on_ack(
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
             rtt = now - p.at_us
     mut bytes := 0
+    mut probe := -1
     for p in acked
+        if p.probe
+            probe = p.pn
         if p.ack_eliciting
             self.in_flight -= p.size
             bytes += p.size
@@ -168,7 +168,25 @@ pub fn Recovery.on_ack(
         self.on_acked_bbr(acked, bytes, rtt, now)
     lost := self.detect_lost(now)
     self.pto_count = 0
-    AckResult(acked: acked, lost: lost)
+    AckResult(acked: acked.len(), probe: probe, lost: lost)
+
+## Takes the packets in `ranges` out of `sent`, in sending order. They are
+## moved from the end of the list, and only as far back as the lowest one
+## acknowledged, so no packet's frames are copied.
+fn Recovery.take_acked(mut self, ranges List[AckRange]) List[Sent]
+    lowest := ranges[ranges.len() - 1].lo
+    mut acked := List[Sent]()
+    mut keep := List[Sent]()
+    while self.sent.len() > 0 and self.sent[self.sent.len() - 1].pn >= lowest
+        last := self.sent.len() - 1
+        if in_ranges(self.sent[last].pn, ranges)
+            acked.push(self.sent.remove_at(last))
+        else
+            keep.push(self.sent.remove_at(last))
+    while keep.len() > 0
+        self.sent.push(keep.remove_at(keep.len() - 1))
+    acked.reverse()
+    acked
 
 ## Removes and gives the packets lost by the packet or time threshold
 ## (RFC 9002 6.1), and reacts to the loss.
@@ -178,27 +196,27 @@ pub fn Recovery.detect_lost(mut self, now int) List[Sent]
     base := if self.rtt.latest > self.rtt.smoothed then self.rtt.latest else self.rtt.smoothed
     delay := (9 * base) / 8
     wait := if delay > GRANULARITY_US then delay else GRANULARITY_US
-    mut lost := List[Sent]()
-    mut keep := List[Sent]()
-    for p in self.sent
-        if p.pn > self.largest_acked
-            keep.push(p)
-        elif p.pn <= self.largest_acked - PACKET_THRESHOLD or p.at_us <= now - wait
-            lost.push(p)
-        else
-            keep.push(p)
-    self.sent = keep
-    if lost.len() > 0
-        mut newest := -1
-        for p in lost
-            if p.ack_eliciting
-                self.in_flight -= p.size
-                if not p.probe
-                    self.b.round_lost += p.size
-            if p.at_us > newest and not p.probe
-                newest = p.at_us
-        if newest >= 0
-            self.on_congestion(newest, now)
+    # `sent` is in sending order (numbers and times rise), so the lost
+    # packets are the first ones.
+    mut n := 0
+    while n < self.sent.len()
+        and self.sent[n].pn <= self.largest_acked
+        and (self.sent[n].pn <= self.largest_acked - PACKET_THRESHOLD or self.sent[n].at_us <= now - wait)
+        n += 1
+    if n == 0
+        return []
+    lost := self.sent.slice(0, n)
+    self.sent = self.sent.slice(n)
+    mut newest := -1
+    for p in lost
+        if p.ack_eliciting
+            self.in_flight -= p.size
+            if not p.probe
+                self.b.round_lost += p.size
+        if p.at_us > newest and not p.probe
+            newest = p.at_us
+    if newest >= 0
+        self.on_congestion(newest, now)
     lost
 
 ## When the loss timer next fires, or -1: the earliest time a packet
@@ -285,7 +303,10 @@ fn Recovery.on_congestion(mut self, sent_at int, now int)
     self.cwnd = if self.ssthresh > floor then self.ssthresh else floor
 
 fn in_ranges(pn int, ranges List[AckRange]) bool
-    ranges.any(|r| pn >= r.lo and pn <= r.hi)
+    for r in ranges
+        if pn >= r.lo and pn <= r.hi
+            return true
+    false
 
 @test fn rtt_samples()
     mut r := Rtt()
@@ -304,7 +325,7 @@ fn in_ranges(pn int, ranges List[AckRange]) bool
     assert_eq(rc.in_flight, 7200)
     # 5 acknowledged: 0, 1 and 2 are 3 or more below it, so lost.
     got := rc.on_ack([AckRange(lo: 5, hi: 5)], 0, 25000, true, 50000)
-    assert_eq(got.acked.len(), 1)
+    assert_eq(got.acked, 1)
     assert_eq([p.pn for p in got.lost], [0, 1, 2])
     assert_eq(rc.in_flight, 2400)
     assert_eq(rc.cwnd, 6600)

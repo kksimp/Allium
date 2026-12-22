@@ -336,9 +336,63 @@ pub fn put_frame(mut out List[u8], f Frame)
             out.push_bytes(r)
         Frame.HandshakeDone => out.push(30.to_u8())
 
+## The bytes `put_varint` writes for `v`.
+fn varint_len(v int) int
+    if v < 64 then 1 elif v < 16384 then 2 elif v < 1073741824 then 4 else 8
+
+## The bytes `put_frame` writes for `f`, without writing them: a packet is
+## filled by asking this for every frame.
+pub fn frame_len(f Frame) int
+    match f
+        Frame.Padding(n) => n
+        Frame.Ping => 1
+        Frame.Ack(ranges, delay, ecn, e0, e1, ce) =>
+            mut n := 1 + varint_len(ranges[0].hi) + varint_len(delay)
+            n += varint_len(ranges.len() - 1) + varint_len(ranges[0].hi - ranges[0].lo)
+            for i in 1..ranges.len()
+                n += varint_len(ranges[i - 1].lo - ranges[i].hi - 2)
+                n += varint_len(ranges[i].hi - ranges[i].lo)
+            if ecn
+                n += varint_len(e0) + varint_len(e1) + varint_len(ce)
+            n
+        Frame.ResetStream(
+            id,
+            code,
+            size,
+        ) => 1 + varint_len(id) + varint_len(code) + varint_len(size)
+        Frame.StopSending(id, code) => 1 + varint_len(id) + varint_len(code)
+        Frame.Crypto(off, data) => 1 + varint_len(off) + varint_len(data.len()) + data.len()
+        Frame.NewToken(token) => 1 + varint_len(token.len()) + token.len()
+        Frame.Stream(id, off, data, _) =>
+            at := if off > 0 then varint_len(off) else 0
+            1 + varint_len(id) + at + varint_len(data.len()) + data.len()
+        Frame.MaxData(n) => 1 + varint_len(n)
+        Frame.MaxStreamData(id, n) => 1 + varint_len(id) + varint_len(n)
+        Frame.MaxStreams(_, n) => 1 + varint_len(n)
+        Frame.DataBlocked(n) => 1 + varint_len(n)
+        Frame.StreamDataBlocked(id, n) => 1 + varint_len(id) + varint_len(n)
+        Frame.StreamsBlocked(_, n) => 1 + varint_len(n)
+        Frame.NewConnectionId(seq, prior, cid, token) =>
+            1 + varint_len(seq) + varint_len(prior) + 1 + cid.len() + token.len()
+        Frame.RetireConnectionId(seq) => 1 + varint_len(seq)
+        Frame.PathChallenge(data) => 1 + data.len()
+        Frame.PathResponse(data) => 1 + data.len()
+        Frame.ConnectionClose(app, code, ft, reason) =>
+            kind := if app then 0 else varint_len(ft)
+            1 + varint_len(code) + kind + varint_len(reason.byte_len()) + reason.byte_len()
+        Frame.HandshakeDone => 1
+
+## The bytes `frames` take on the wire.
+pub fn frames_len(frames List[Frame]) int
+    mut n := 0
+    for f in frames
+        n += frame_len(f)
+    n
+
 ## The wire form of `frames`.
 pub fn frames_bytes(frames List[Frame]) bytes
     mut out := List[u8]()
+    out.reserve(frames_len(frames))
     for f in frames
         put_frame(mut out, f)
     bytes.from_list(out)
@@ -395,9 +449,30 @@ pub fn frames_bytes(frames List[Frame]) bytes
         ),
         Frame.ConnectionClose(app: false, code: 10, frame_type: 6, reason: "bad"),
         Frame.ConnectionClose(app: true, code: 256, frame_type: 0, reason: ""),
+        Frame.Ack(
+            ranges: [AckRange(lo: 70, hi: 20000), AckRange(lo: 0, hi: 0)],
+            delay: 0,
+            ecn: true,
+            ect0: 1,
+            ect1: 64,
+            ce: 16384,
+        ),
+        Frame.ResetStream(id: 8, code: 268, final_size: 1073741824),
+        Frame.StopSending(id: 70, code: 256),
+        Frame.NewToken(b"token"),
+        Frame.MaxData(16777216),
+        Frame.MaxStreamData(id: 12, max: 1048576),
+        Frame.DataBlocked(5),
+        Frame.StreamDataBlocked(id: 4, limit: 16383),
+        Frame.StreamsBlocked(bidi: false, limit: 64),
+        Frame.RetireConnectionId(3),
+        Frame.PathChallenge(b"12345678"),
+        Frame.PathResponse(b"12345678"),
         Frame.HandshakeDone,
         Frame.Padding(3),
     ]
+    for f in frames
+        assert_eq(frame_len(f), frames_bytes([f]).len())
     got := parse_frames(frames_bytes(frames)) else err
         unreachable("{err}")
     assert_eq(got.len(), frames.len())
