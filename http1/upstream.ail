@@ -37,6 +37,14 @@ pub fn request_head(method str, target str, headers List[msg.Header]) bytes
 ## is one of `KNOWN` costs no allocation (this runs once per proxied
 ## request).
 pub fn parse_response(head bytes, method str) RespHead ! Bad
+    mut headers := List[msg.Header]()
+    mut r := parse_response_into(head, method, mut headers)?
+    r.headers = headers
+    r
+
+## `parse_response` with the fields put at the end of `headers`, a list the
+## caller keeps, instead of in the result.
+pub fn parse_response_into(head bytes, method str, mut headers List[msg.Header]) RespHead ! Bad
     n := head.len()
     # The status line: `HTTP/1.x SP 3DIGIT [SP reason]`.
     mut e := 0
@@ -63,7 +71,6 @@ pub fn parse_response(head bytes, method str) RespHead ! Bad
         status = status * 10 + (c - 48).to_int()
     if status < 100
         return bad(502, "malformed status code from the backend")
-    mut headers := List[msg.Header]()
     mut close := false
     mut te := ""
     mut tes := 0
@@ -127,7 +134,7 @@ pub fn parse_response(head bytes, method str) RespHead ! Bad
             cls += 1
         headers.push(msg.Header(name: name, value: value))
         at = next
-    mut r := RespHead(status: status, headers: headers, framing: Framing.NoBody)
+    mut r := RespHead(status: status, headers: [], framing: Framing.NoBody)
     r.keep_alive = not line.starts_with("HTTP/1.0") and not close
     if method == "HEAD" or status < 200 or status == 204 or status == 304
         return r

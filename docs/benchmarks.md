@@ -573,6 +573,23 @@ file, two runs of each AIL commit
 Memory no longer grows with the number of connections a server has ever
 accepted ([kksimp/ail#2830](https://github.com/kksimp/ail/issues/2830)).
 
+### Where a proxied request's CPU goes (cloud check, 2026-12-23)
+
+Row 3 in the cloud container (2 server cores, 256 connections, 1 KB replies). nginx spent
+about 27 µs of server CPU per request, 7.5 of it outside the kernel; Allium 52 to 58 µs, half
+of it outside the kernel.
+
+- The two sends take about 22 µs, most of it in the kernel, and the largest single part is
+  waking the process at the other end. Behind Allium the origin and the load generator went to
+  sleep 0.73 times per request, behind nginx 0.14 times: requests that come further apart find
+  the other end asleep more often, so CPU saved elsewhere also saves wakes.
+- Waiting for a socket (parking the task, `epoll_ctl`, resuming it) takes about 8 µs.
+- The rest is spread thin: no function of Allium's takes more than 3 µs.
+
+The backend's header fields are now read into the reply they belong to, and the request is no
+longer copied before the first backend is tried. Medians of four alternating runs: 57.9 to
+54.8 µs per request, which is close to this host's noise.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;
