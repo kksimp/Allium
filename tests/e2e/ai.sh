@@ -35,7 +35,7 @@ mkdir -p .build
 "$ail" build . -o .build/allium || { echo "ai e2e: allium does not build"; exit 1; }
 "$ail" build tests/e2e/model.ail -o "$work/model" || { echo "ai e2e: the mock model does not build"; exit 1; }
 
-base=$((20000 + RANDOM % 20000))
+base=$((20000 + RANDOM % 12000))
 http=$base; m1=$((base + 1)); m2=$((base + 2)); s1=$((base + 3)); s2=$((base + 4))
 
 cat > "$work/allium.conf" <<CONF

@@ -41,7 +41,7 @@ fi
 work="$(mktemp -d)"; pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work"; }
 trap cleanup EXIT
-base=$((20000 + RANDOM % 20000))
+base=$((20000 + RANDOM % 12000))
 dnsport=$base; https=$((base + 1))
 secret="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
 
