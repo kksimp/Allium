@@ -125,14 +125,18 @@ def main():
     closing = "GET {} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
     for p in PATHS:
         for r in [plain(p), closing.format(p).encode(), closing.format(p).encode(), plain(p)]:
-            used = ready_count()
             short = ask(SHORT, [r, r])
-            if p == "/a.bin" and r == closing.format(p).encode():
-                closed_ready = ready_count() - used
             if short != ask(FULL, [r, r]):
                 return f"different for {r!r}: {short}"
-    if closed_ready != 1:
-        return f"a closing request used the short path {closed_ready} times"
+    # Each thread keeps its own replies, so a thread's first closing request takes the full path.
+    r = closing.format("/a.bin").encode()
+    used = ready_count()
+    short = [ask(SHORT, [r]) for _ in range(100)]
+    closed_ready = ready_count() - used
+    if short != [ask(FULL, [r]) for _ in range(100)]:
+        return "different for closing requests in a row"
+    if closed_ready < 50:
+        return f"of 100 closing requests only {closed_ready} used the short path"
     if ready_count() - before < len(cases):
         return f"the short path answered only {ready_count() - before}"
     # The log is written by its own task, so it may come a little later.

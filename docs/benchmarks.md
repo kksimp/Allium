@@ -259,6 +259,37 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### State kept per worker thread (cloud check, 2026-12-23)
+
+With a second server core Allium gained less than nginx: on every request each core wrote to
+memory the other core had just written, and waited for it. Request counters, the count of
+requests in flight and the kept replies of small static files are now separate for each
+worker thread, and the counters are added up when they are read. AIL main c914473b does the
+same for the runtime's own state. Requests per second, medians of 10
+to 30 rounds in turn on one 4-core cloud host, no errors
+([all runs](../bench/results/2026-12-23-cloud-per-worker/README.md)); "Before" is Allium on
+AIL main 26bf1fb1:
+
+| | nginx | Before | After | After, of nginx | CPU per request (lower in) |
+|---|---:|---:|---:|---:|---:|
+| Plain, two cores, 1 KB | 171,190 | 129,117 | 171,191 | 100% | -24% (10 of 10) |
+| Plain, two cores, 100 KB | 67,164 | 63,418 | 65,298 | 97% | -4% (14 of 26) |
+| TLS, two cores, 1 KB | 114,034 | 109,109 | 133,451 | 117% | -16% (9 of 10) |
+| TLS, two cores, 100 KB | 19,924 | 17,873 | 18,796 | 94% | -5% (6 of 10) |
+| Plain, one core, 1 KB | 91,424 | 75,258 | 75,505 | 83% | -6% (18 of 30) |
+| Plain, one core, 100 KB | 39,644 | 38,686 | 38,676 | 98% | +5% (4 of 10) |
+| TLS, one core, 1 KB | 42,309 | 55,005 | 57,676 | 136% | -7% (8 of 10) |
+| TLS, one core, 100 KB | 11,894 | 9,530 | 9,440 | 79% | -1% (12 of 24) |
+
+- With two cores and the 1 KB file Allium uses 16% to 24% less CPU per request and is level
+  with nginx or ahead of it. Larger files gain little, since most of their time is copying
+  and encrypting.
+- With one core nothing changes beyond the noise. This host was noisy, and more so for
+  Allium than for nginx: the plain 1 KB row reads 83% of nginx here and 98% on a quieter host
+  [the same day](#plain-http-and-tls-on-ail-main-b24eb0c8-cloud-check-2026-12-23), and that
+  morning's build was as slow when run again on this host.
+- 100 KB files over TLS remain the widest gap that both hosts show.
+
 ### Plain HTTP and TLS on AIL main b24eb0c8 (cloud check, 2026-12-23)
 
 AIL main b24eb0c8 encrypts AES-GCM many blocks at once. Requests per second,

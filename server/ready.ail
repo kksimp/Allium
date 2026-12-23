@@ -37,21 +37,21 @@ struct Ready
     ## The reply's headers, when the access log names any.
     headers List[msg.Header]
 
-## The replies kept for one site of one port, by path: those that keep the
-## connection open, then those that close it (`ready_shard`).
+## The replies kept for one site of one port, by path. Each thread keeps its
+## own, first those that keep the connection open, then those that close it
+## (`ready_lane`): a list they all took them from would make every core wait
+## for the others.
 struct ReadySite
     on bool
     ## Whether the access log of any of its routes names a reply header.
     log_headers bool
-    shards List[Mutex[Map[str, Ready]]]
+    lanes List[Mutex[Map[str, Ready]]]
     ## Bytes kept by every site of the port.
     used Atomic[int]
 
-READY_SHARDS := 16
-
-## Paths kept per shard of a site, and bytes kept per port; a full shard
+## Paths kept per lane of a site, and bytes kept per port; a full lane
 ## starts again empty.
-READY_PATHS := 256
+READY_PATHS := 4096
 READY_BYTES := 33554432
 
 ## The settings that leave a `files` reply to the path alone.
@@ -78,7 +78,10 @@ fn ready_sites(plan route.Plan) List[ReadySite]
         out.push(ReadySite(
             on: on,
             log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
-            shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then 2 * READY_SHARDS else 0)],
+            lanes: [
+                Mutex(Map[str, Ready]())
+                for _ in 0..(if on then 2 * (task.threads() + 1) else 0)
+            ],
             used: used,
         ))
     out
@@ -102,13 +105,11 @@ fn plain_get(req msg.Request) bool
             return false
     true
 
-fn ready_shard(path str, keep_alive bool) int
-    b := path.to_bytes()
-    n := b.len()
-    first := if keep_alive then 0 else READY_SHARDS
-    if n == 0
-        return first
-    first + (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
+## The lane of `rs` this thread takes replies from. A pool that grew since
+## `ready_sites` shares the lanes there are.
+fn ready_lane(rs ReadySite, keep_alive bool) int
+    lane := 2 * task.worker() + (if keep_alive then 0 else 1)
+    lane % rs.lanes.len()
 
 ## Sends the reply kept for `req`'s path, counts it and logs it. `ROUND_NONE`
 ## when there is none, or its file must be looked at again.
@@ -131,7 +132,7 @@ fn send_ready(
     mut mtime := 0
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
-    with ctx.ready[site].shards[ready_shard(req.path, keep_alive)] as mut m
+    with ctx.ready[site].lanes[ready_lane(ctx.ready[site], keep_alive)] as mut m
         if r := m.get(req.path)
             if now - r.at < valid
                 if r.date != clock.date
@@ -217,7 +218,7 @@ fn keep(
 fn add_ready(rs ReadySite, path str, keep_alive bool, e Ready)
     mut freed := 0
     mut size := size_of(e)
-    with rs.shards[ready_shard(path, keep_alive)] as mut m
+    with rs.lanes[ready_lane(rs, keep_alive)] as mut m
         if m.contains(path)
             freed += size_of(m[path])
             m.remove(path)
@@ -282,7 +283,7 @@ fn with_date(whole bytes, at int, date str) bytes
         ))
         assert(rs.used.load() <= READY_BYTES)
     mut held := 0
-    for s in rs.shards
+    for s in rs.lanes
         held += s.get().len() * 65536
     assert_eq(rs.used.load(), held)
 

@@ -515,7 +515,8 @@ path, and the settings are among `root`, `index`, `media_type`, `default_media_t
 and a request with a range, a condition (`If-None-Match` and the like) or an upgrade take
 the usual way, with the same reply. For a larger file only the head of the reply is kept: the
 file is still looked up and opened for every request, and one whose size or modification
-time changed takes the usual way. Up to 32 MiB of replies are kept per port.
+time changed takes the usual way. Each worker thread keeps its own replies, so cores do
+not wait for one another, and up to 32 MiB of them are kept per port.
 `allium_ready_replies_total` counts the requests answered so.
 
 `try` lists paths to test in order; the first that names an existing file (or,

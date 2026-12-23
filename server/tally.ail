@@ -1,0 +1,42 @@
+## Counters and locks that every request touches are kept once for each
+## thread of the task pool (`task.worker()`), so two cores seldom write to
+## the same memory: a counter that they share costs each of them a wait for
+## the other's cache on every request.
+
+## Threads that can answer: the most the pool holds, and the main thread.
+LANES := 65
+
+## `Atomic` cells between those of two threads, which puts them on
+## different cache lines.
+APART := 8
+
+## A number that every request changes and few read.
+pub struct Tally
+    cells List[Atomic[int]]
+
+pub fn new_tally() Tally
+    Tally(cells: [Atomic(0) for _ in 0..LANES * APART])
+
+pub fn Tally.add(self, n int)
+    self.cells[task.worker() * APART].add(n)
+
+## The sum over all threads. An add on one thread and its opposite on
+## another cancel out here.
+pub fn Tally.load(self) int
+    mut n := 0
+    for i in 0..LANES
+        n += self.cells[i * APART].load()
+    n
+
+@test fn a_tally_adds_up_over_threads() !
+    t := new_tally()
+    g := TaskGroup()
+    for _ in 0..8
+        g.add(spawn add_many(t))
+    g.wait_all()?
+    t.add(-1000)
+    assert_eq(t.load(), 7000)
+
+fn add_many(t Tally)
+    for _ in 0..1000
+        t.add(1)
