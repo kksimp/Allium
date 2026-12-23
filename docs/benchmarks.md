@@ -372,6 +372,14 @@ nginx, within that noise, on both kept-alive rows, behind it on new plain connec
 ahead on new TLS connections. The gap to nginx differs between cloud hosts: on the host of
 2026-12-22 it was wider.
 
+### The short path for connections that close (cloud check, 2026-12-23)
+
+The short path for small static files now also answers requests with `Connection: close`.
+With a new plain connection for every request, one server core and the 1 KB file, Allium
+answered 45,280 requests per second, 41,610 before, and nginx 50,086 (medians of 14
+rounds in turn). CPU per request fell by about 6% within a round, lower in 11 of 14
+([all runs](../bench/results/2026-12-23-cloud-short-path-close/README.md)).
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes

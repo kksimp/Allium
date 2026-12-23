@@ -28,7 +28,8 @@ struct Ready
     ## The reply's headers, when the access log names any.
     headers List[msg.Header]
 
-## The replies kept for one site of one port, by path.
+## The replies kept for one site of one port, by path: those that keep the
+## connection open, then those that close it (`ready_shard`).
 struct ReadySite
     on bool
     ## Whether the access log of any of its routes names a reply header.
@@ -68,7 +69,7 @@ fn ready_sites(plan route.Plan) List[ReadySite]
         out.push(ReadySite(
             on: on,
             log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
-            shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then READY_SHARDS else 0)],
+            shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then 2 * READY_SHARDS else 0)],
             used: used,
         ))
     out
@@ -92,12 +93,13 @@ fn plain_get(req msg.Request) bool
             return false
     true
 
-fn ready_shard(path str) int
+fn ready_shard(path str, keep_alive bool) int
     b := path.to_bytes()
     n := b.len()
+    first := if keep_alive then 0 else READY_SHARDS
     if n == 0
-        return 0
-    (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
+        return first
+    first + (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
 
 ## Sends the reply kept for `req`'s path, counts it and logs it. `ROUND_NONE`
 ## when there is none, or its file must be looked at again.
@@ -108,6 +110,7 @@ fn send_ready(
     ctx Ctx,
     site int,
     req msg.Request,
+    keep_alive bool,
     mut clock Clock,
 ) int
     now := time.now_ms()
@@ -117,7 +120,7 @@ fn send_ready(
     mut sent := 0
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
-    with ctx.ready[site].shards[ready_shard(req.path)] as mut m
+    with ctx.ready[site].shards[ready_shard(req.path, keep_alive)] as mut m
         if r := m.get(req.path)
             if now - r.at < valid
                 out = bytes.concat([r.before, clock.date.to_bytes(), r.after])
@@ -136,7 +139,7 @@ fn send_ready(
         return ROUND_CLOSE
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
-    ROUND_NEXT
+    if keep_alive then ROUND_NEXT else ROUND_CLOSE
 
 ## Keeps `r`, the full path's reply to a plain `GET` for `path`, when it is
 ## a small file held whole by the open-file cache.
@@ -152,7 +155,7 @@ fn keep_ready(rs ReadySite, path str, valid int, id int, r msg.Reply, x http1.Ex
             mark := "\r\ndate: {x.date}\r\n".to_bytes()
             found := head.find(mark) else return
             at := found + 8
-            add_ready(rs, path, Ready(
+            add_ready(rs, path, x.keep_alive, Ready(
                 at: r.file_at,
                 before: head[0..at],
                 after: head[at + x.date.byte_len()..head.len()] + b,
@@ -162,10 +165,10 @@ fn keep_ready(rs ReadySite, path str, valid int, id int, r msg.Reply, x http1.Ex
             ))
         Empty | File | Ranges | Stream => return
 
-fn add_ready(rs ReadySite, path str, e Ready)
+fn add_ready(rs ReadySite, path str, keep_alive bool, e Ready)
     mut freed := 0
     mut size := size_of(e)
-    with rs.shards[ready_shard(path)] as mut m
+    with rs.shards[ready_shard(path, keep_alive)] as mut m
         if m.contains(path)
             freed += size_of(m[path])
             m.remove(path)
@@ -206,7 +209,7 @@ fn size_of(e Ready) int
     rs := ready_of(":80\n    root /w\n    files\n")[0]
     body := bytes.from_list([(97).to_u8() for _ in 0..65536])
     for i in 0..2000
-        add_ready(rs, "/{i}", Ready(
+        add_ready(rs, "/{i}", i % 3 > 0, Ready(
             at: 0,
             before: b"",
             after: body,
