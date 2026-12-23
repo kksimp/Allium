@@ -25,7 +25,7 @@ pub struct Shared
     version Atomic[int]
     stopping Atomic[bool]
     ## Requests being answered now (for a graceful stop).
-    inflight Atomic[int]
+    inflight Tally
     pub logs Logs
     ## ACME HTTP-01 answers: challenge path to key authorization.
     pub challenges Mutex[Map[str, str]]
@@ -532,7 +532,7 @@ fn serve(
         live: Mutex(live_of(c, plan)),
         version: Atomic(0),
         stopping: Atomic(false),
-        inflight: Atomic(0),
+        inflight: new_tally(),
         logs: logs,
         challenges: Mutex(Map[str, str]()),
         alpn: Mutex(List[net.TlsCert]()),
