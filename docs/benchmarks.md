@@ -353,6 +353,25 @@ Within a round, CPU per request fell by about 25% (lower in 6 of 7) and 51% (6 o
 The two rows come from different sessions on a noisy host, so they do not show that JSON
 is the faster format.
 
+### HTTP/1.1 on AIL main 44ed17fd (cloud check, 2026-12-23)
+
+This AIL commit reads and answers a kept-alive TLS request with three system calls instead
+of four. Requests per second on one server core with the 1 KB file, medians of 6 to 10
+rounds in turn ([all runs](../bench/results/2026-12-23-cloud-44ed17fd/README.md)):
+
+| Workload | nginx | Allium, AIL 2c24c859 | Allium, AIL 44ed17fd |
+|---|---:|---:|---:|
+| Plain, kept alive | 91,438 | 94,218 | 90,651 |
+| TLS 1.3, kept alive | 64,266 | 62,339 | 62,522 |
+| Plain, new connection | 51,973 | 45,232 | 42,812 |
+| TLS 1.3, new connection | 4,915 | 6,156 | 5,840 |
+
+Over 26 paired rounds the new commit used about 10% less CPU per kept-alive TLS request
+(lower in 21). The other rows did not change by more than the noise. Allium is level with
+nginx, within that noise, on both kept-alive rows, behind it on new plain connections, and
+ahead on new TLS connections. The gap to nginx differs between cloud hosts: on the host of
+2026-12-22 it was wider.
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes
