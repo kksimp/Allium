@@ -263,8 +263,9 @@ sets, peak memory stays between 130 and 160 MB in these runs.
 
 With a second server core Allium gained less than nginx: on every request each core wrote to
 memory the other core had just written, and waited for it. Request counters, the count of
-requests in flight and the kept replies of small static files are now separate for each worker thread and are added up when they are read. AIL
-main c914473b does the same for the runtime's own state. Requests per second, medians of 10
+requests in flight and the kept replies of small static files are now separate for each
+worker thread, and the counters are added up when they are read. AIL main c914473b does the
+same for the runtime's own state. Requests per second, medians of 10
 to 30 rounds in turn on one 4-core cloud host, no errors
 ([all runs](../bench/results/2026-12-23-cloud-per-worker/README.md)); "Before" is Allium on
 AIL main 26bf1fb1:
