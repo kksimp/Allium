@@ -380,6 +380,32 @@ answered 45,280 requests per second, 41,610 before, and nginx 50,086 (medians of
 rounds in turn). CPU per request fell by about 6% within a round, lower in 11 of 14
 ([all runs](../bench/results/2026-12-23-cloud-short-path-close/README.md)).
 
+### Larger files (cloud check, 2026-12-23)
+
+The checks above use a 1 KB file. With larger ones Allium was behind nginx, and two
+changes close most of that gap:
+
+- The short path now takes files of any size. A reply kept whole is sent as it is, and
+  copied only when the second in its `Date` changes. For a file over 64 KiB the head is
+  kept, and the file is still looked up, opened and sent with `sendfile` for every request.
+- AIL encrypts AES-GCM many blocks at once. That change is not in the AIL commit Allium
+  pins yet, so the TLS figures come with a later pin.
+
+Requests per second, medians of 6 to 8 rounds in turn on one 4-core cloud host
+([all runs](../bench/results/2026-12-23-cloud-larger-files/README.md)):
+
+| | nginx | Before | After |
+|---|---:|---:|---:|
+| Plain, 16 KB, one server core | 31,972 | 28,986 | 34,078 |
+| Plain, 100 KB, one server core | 19,375 | 14,908 | 18,000 |
+| Plain, 100 KB, two server cores | 29,398 | 25,516 | 29,708 |
+| TLS, 16 KB, one server core | 13,916 | 10,005 | 17,665 |
+| TLS, 100 KB, one server core | 4,808 | 1,800 | 4,447 |
+| TLS, 1 MB, one server core | 483 | 175 | 485 |
+
+The plain rows compare Allium without and with the new short path, the TLS rows the same
+Allium, short path included, without and with the AIL change.
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes

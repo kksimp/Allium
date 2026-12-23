@@ -9,6 +9,7 @@ reply ready; status line, headers, body and access log must be the same.
 Prints one line, `same N` or what differed.
 """
 
+import email.utils
 import json
 import os
 import random
@@ -54,6 +55,9 @@ def read_reply(s, req):
     dates = re.findall(rb"\r\ndate: \w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT", head)
     if len(dates) != 1:
         return ("dates", head)
+    # A kept reply is sent with the date of now, not of when it was made.
+    if abs(email.utils.parsedate_to_datetime(dates[0][8:].decode()).timestamp() - time.time()) > 3:
+        return ("old date", head)
     return (head.replace(dates[0], b"").replace(b":%d" % s.getpeername()[1], b":PORT"), body)
 
 
@@ -140,6 +144,18 @@ def main():
     for x, y in zip(sorted(a), sorted(b)):
         if x != y:
             return f"different log lines: {x} and {y}"
+    # A file too large to keep whole takes the short path too: its head is kept.
+    used = ready_count()
+    ask(SHORT, [plain("/large.bin")] * 3)
+    if ready_count() - used < 2:
+        return "a large file did not use the short path"
+    # It is looked up every time, so a new version is sent at once.
+    fresh = os.urandom(90000)
+    with open(os.path.join(WWW, "new"), "wb") as f:
+        f.write(fresh)
+    os.replace(os.path.join(WWW, "new"), os.path.join(WWW, "large.bin"))
+    if ask(SHORT, [plain("/large.bin")])[0][1] != fresh:
+        return "a replaced large file was sent old"
     # A replaced file is seen within `valid` (1 s).
     ask(SHORT, [plain("/x.json")])
     with open(os.path.join(WWW, "new"), "w") as f:

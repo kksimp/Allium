@@ -507,13 +507,15 @@ same cache keeps static files compressed on the fly (see
 [Compression](#compression)).
 
 Over HTTP/1.1, the whole reply for such a file is kept too, for the same time, and sent
-again with a new `Date` to the next plain `GET` for the path (one that keeps the
+again with the current `Date` to the next plain `GET` for the path (one that keeps the
 connection open and one that closes it are kept apart). This needs a site that only
 serves files: every route has `files` (without a block of its own) and is chosen by its
 path, and the settings are among `root`, `index`, `media_type`, `default_media_type`,
 `max_body`, `read_timeout`, `log`, `tls` and `http2`. Any other setting, a `when` route,
 and a request with a range, a condition (`If-None-Match` and the like) or an upgrade take
-the usual way, with the same reply. Up to 32 MiB of replies are kept per port.
+the usual way, with the same reply. For a larger file only the head of the reply is kept: the
+file is still looked up and opened for every request, and one whose size or modification
+time changed takes the usual way. Up to 32 MiB of replies are kept per port.
 `allium_ready_replies_total` counts the requests answered so.
 
 `try` lists paths to test in order; the first that names an existing file (or,
@@ -891,7 +893,7 @@ authenticated, and it names every site and backend.
 | `allium_request_duration_seconds` | histogram | `site` |
 | `allium_response_bytes_total` | counter | `site` |
 | `allium_requests_in_flight` | gauge | |
-| `allium_ready_replies_total` | counter | static files answered with a kept reply |
+| `allium_ready_replies_total` | counter | static files answered with a kept reply or a kept head |
 | `allium_upstream_up` | gauge | `backend`: 0 while it is marked down or failing health checks |
 | `allium_upstream_active_requests` | gauge | `backend` |
 | `allium_upstream_failures` | gauge | `backend`: failures in a row |

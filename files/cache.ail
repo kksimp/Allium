@@ -279,6 +279,12 @@ fn read_whole(path str, m Stat) Stat?
     out.ctype = type_of(path)
     out
 
+## Whether the file at `path` still has the size and modification time a
+## reply's headers were made from. Asked of the file system every time.
+pub fn unchanged(path str, size int, mtime int) bool
+    m := fs.metadata(path) else return false
+    not m.is_dir and m.size == size and m.modified_ms == mtime
+
 fn stat_now(path str) Stat
     now := time.now_ms()
     m := fs.metadata(path) else err

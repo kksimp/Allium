@@ -217,8 +217,11 @@ pub struct Reply
     ## cache keeps small files), so caches keyed by file treat it as a
     ## `File` body of the whole file.
     pub file str = ""
-    ## When that file was looked at, in milliseconds since 1970.
+    ## When the file of a whole-file reply was looked at, in milliseconds
+    ## since 1970.
     pub file_at int = 0
+    ## The modification time its headers were made from, in milliseconds.
+    pub file_mtime int = 0
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

@@ -427,6 +427,8 @@ fn send_as(req msg.Request, o Options, path str, f Found, encoding str) msg.Repl
                 return multipart(r.headers, fd, f, rs, ctype)
     r.body = msg.Body.File(fd: fd, path: f.path, offset: 0, length: f.size)
     r.length = f.size
+    r.file_at = f.at
+    r.file_mtime = f.mtime
     r
 
 ## A `multipart/byteranges` reply for several ranges.
