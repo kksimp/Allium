@@ -51,6 +51,34 @@ pub APP := 2
 ## The length of the connection ids Allium chooses.
 pub CID_LEN := 8
 
+## Which of a port's `n` server loops a connection belongs to: loop `at`.
+## The first byte of each connection id says it, so a packet finds its loop
+## wherever the client sends it from.
+pub struct Lane
+    pub at int = 0
+    pub n int = 1
+
+## The loop, of `n`, that datagram `d` goes to: by the first byte of its
+## first packet's destination id. A client picks the id of its first
+## Initial, and Allium's ids for the connection keep to the same loop. -1
+## when `d` is too short to be a QUIC packet.
+pub fn lane_of(d bytes, n int) int
+    at := if d.len() > 0 and d[0].to_int() < 128 then 1 else 6
+    if d.len() <= at
+        return -1
+    d[at].to_int() % n
+
+## A new connection id that leads to loop `lane`.
+pub fn new_cid(lane Lane) bytes
+    cid := crypto.random_bytes(CID_LEN)
+    if lane.n < 2
+        return cid
+    first := cid[0].to_int()
+    mut lead := first - first % lane.n + lane.at
+    if lead > 255
+        lead -= lane.n
+    bytes.from_list([lead.to_u8()]).concat(cid[1..CID_LEN])
+
 ## What Allium lets a client send before it reads more: per stream, in all,
 ## and how many request streams at once.
 STREAM_WINDOW := 1048576
@@ -224,6 +252,8 @@ pub struct Conn
     ## taken yet, the client's spare ones, and the sequence number of the
     ## client's id in use (`dcid`).
     our_cids List[(int, bytes)] = []
+    ## The server loop that all of them lead to.
+    lane Lane
     ## The key of the stateless reset tokens of Allium's ids.
     tokens TokenKey
     next_cid_seq int = 1
@@ -289,8 +319,9 @@ pub fn accept(
     tokens TokenKey,
     early bool,
     now int,
+    lane Lane,
 ) Conn ! QuicError
-    scid := crypto.random_bytes(CID_LEN)
+    scid := new_cid(lane)
     mut p := Params(
         original_dcid: h.dcid,
         initial_scid: scid,
@@ -331,6 +362,7 @@ pub fn accept(
         validated: retried != none,
         our_cids: [(0, scid)],
         tokens: tokens,
+        lane: lane,
     )
 
 ## The limits a client remembers with a ticket for 0-RTT (RFC 9000 7.4.1),
@@ -381,6 +413,7 @@ pub fn connect(host str, opts net.TlsOptions, peer str, now int) Conn ! QuicErro
         validated: true,
         our_cids: [(0, scid)],
         tokens: token_key(),
+        lane: Lane(),
         client: true,
         hello: hello,
         next_uni: 2,
@@ -716,7 +749,7 @@ fn Conn.on_retire_cid(mut self, seq int) ! QuicError
 
 ## Gives the client a new connection id of Allium's.
 fn Conn.issue_cid(mut self)
-    cid := crypto.random_bytes(CID_LEN)
+    cid := new_cid(self.lane)
     seq := self.next_cid_seq
     self.next_cid_seq += 1
     self.our_cids.push((seq, cid))
@@ -1506,28 +1539,25 @@ fn sendable(st Stream, conn_room int, fit int) int
     n
 
 ## The first `n` unsent bytes of `st` (at most what it holds), taken off
-## its queue.
+## its queue. A piece that goes whole is not copied.
 fn take_unsent(mut st Stream, n int) bytes
-    mut got := List[u8]()
-    mut whole := b""
+    mut parts := List[bytes]()
     mut left := n
     while left > 0 and st.out.len() > 0
-        piece := st.out[0]
-        k := if piece.len() - st.out_head < left then piece.len() - st.out_head else left
-        part := piece[st.out_head..st.out_head + k]
-        if left == n and k == n
-            whole = part
-        else
-            got.push_bytes(part)
-        st.out_head += k
+        rest := st.out[0].len() - st.out_head
+        k := if rest < left then rest else left
         st.out_len -= k
         left -= k
-        if st.out_head == piece.len()
-            st.out.remove_at(0)
+        if k < rest
+            parts.push(st.out[0][st.out_head..st.out_head + k])
+            st.out_head += k
+        else
+            piece := st.out.remove_at(0)
+            parts.push(if st.out_head == 0 then piece else piece[st.out_head..piece.len()])
             st.out_head = 0
-    if got.len() > 0
-        return bytes.from_list(got)
-    whole
+    if parts.len() == 1
+        return parts[0]
+    bytes.concat(parts)
 
 ## One protected packet of space `sp` carrying `frames`.
 fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes

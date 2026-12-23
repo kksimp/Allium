@@ -259,6 +259,29 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### HTTP/3 on every core (cloud check, 2026-12-22)
+
+One task used to do all of a port's QUIC work, so HTTP/3 stopped getting
+faster at about two cores. Each worker thread now has a loop of its own.
+Allium before and after, run in turn on one 4-core cloud host, medians of
+six runs with two workers and five with three
+([all runs](../bench/results/2026-12-22-cloud-h3-loops/README.md)):
+
+| | Before | After |
+|---|---:|---:|
+| Requests per second, 2 workers | 75,714 | 80,384 |
+| Requests per second, 3 workers | 71,879 | 103,253 |
+| Mean time of a lone request | 1.12 ms | 0.14 ms |
+
+Runs on this host vary by up to half, so the gain with two workers is
+uncertain; the one with three is not. A lone request is quicker because its
+reply no longer waits for the loop's next turn.
+
+On the benchmark harness with two server cores, on the same host and day,
+nginx answers 284,876 requests per second on this row and Allium 74,675, or
+26% ([summary](../bench/results/2026-12-22-cloud-h3-loops/summary.md)). It was
+23% in the check below.
+
 ### HTTP/2 and HTTP/3 on AIL main d2a59896 (cloud check, 2026-12-22)
 
 Allium at `564ca83` built with each AIL commit, five runs of each in turn on one

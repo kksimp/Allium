@@ -667,7 +667,7 @@ fn serve(
         if wants_demand(plan.ports[o.index])
             g.add(spawn demand_loop(o.l, o.index, c, sh))
     for x in h3s
-        g.add(spawn h3_loop(x.0, x.1.l, x.1.index, sh))
+        h3_start(x.0, x.1.l, x.1.index, sh, g)
     first := sh.live.get()
     g.add(spawn proxy.mirror_runner(first.pool.mirror))
     for chk in proxy

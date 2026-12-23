@@ -341,8 +341,8 @@ Each WebSocket is one stream, so the connection goes on serving the page's
 other requests beside it. Over HTTP/2 the connection's task carries every
 tunnel on the connection, waiting on the client and all their backends at
 once; while it answers one of the connection's ordinary requests the
-tunnels pause until that answer is under way. Over HTTP/3 the task that
-owns the UDP socket carries them, and backend bytes reach the client on its
+tunnels pause until that answer is under way. Over HTTP/3 the loop that
+has the connection carries them, and backend bytes reach the client on its
 next turn, within 5 ms.
 
 ## LLM backends and the MCP gateway

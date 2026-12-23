@@ -1,8 +1,10 @@
 ## HTTP/3 (spec 3.1, RFC 9114): with `http3 on`, a TLS port also listens
 ## for QUIC on the same UDP port and answers HTTP/3 there, with the TLS
-## port's certificates. One task owns the UDP socket and every QUIC
-## connection on it (quic/conn.ail); each request is answered in a task of
-## its own, which hands the reply back to the loop in pieces.
+## port's certificates. One task reads the UDP socket (`h3_reader`) and
+## hands each datagram to one of the port's loops (`h3_loop`), a task each,
+## one for every worker thread. A loop owns the QUIC connections whose ids
+## lead to it (quic/conn.ail, `lane_of`); each request is answered in a task
+## of its own, which hands the reply back to the loop in pieces.
 ##
 ## Field sections are decoded with a QPACK dynamic table (h3/qpack.ail):
 ## the client's encoder stream fills it, Allium's decoder stream
@@ -50,9 +52,26 @@ RETRY_PENDING := 64
 ## asks a backend that said 425 Too Early again.
 H3_CONFIRM_MS := 10000
 
-## The longest the loop waits for a datagram before it looks at its timers
-## and the replies of request tasks.
+## The longest a loop waits for a datagram or a reply before it looks at
+## its timers, and the longest one without connections does.
 H3_TICK_MS := 5
+H3_IDLE_MS := 100
+
+## The most loops a port has.
+H3_LOOPS := 16
+## The datagrams that may wait for a loop; more are dropped, as the system
+## drops those a full socket has no room for.
+H3_INBOX := 1024
+## How long after a loop looked a reply may wait for others to go with it,
+## in microseconds, and the longest it then waits, in milliseconds.
+H3_GATHER_US := 200
+H3_GATHER_MS := 1
+## A loop stops reading while this many of its request tasks have not begun.
+## Without it a loop runs ahead of its tasks under load, thousands of
+## requests are half done at once, and each costs more.
+H3_FRESH := 64
+## The most datagrams, and replies, a loop takes before it sends.
+H3_BATCH := 64
 
 ## How often, in microseconds, the loop runs every connection's timers and
 ## sending (loss and probe timers, pacing, WebSocket tunnels, the idle
@@ -86,12 +105,64 @@ struct H3Out
     ## A body piece sent on a credit from the loop.
     credited bool = false
 
+## A loop's replies, and how its request tasks wake it. A loop woken for
+## every reply would send each in a packet of its own, so a reply waits for
+## those of the other tasks that are running (`busy`), but only while the
+## loop has just looked (`H3_GATHER_US`); the last of them wakes it.
+struct H3Replies
+    ch Channel[H3Out]
+    wake Channel[bool]
+    ## The request tasks running.
+    busy Atomic[int]
+    ## Those of them that have not begun (`H3_FRESH`).
+    fresh Atomic[int]
+    ## When the loop last looked, in monotonic microseconds.
+    seen Atomic[int]
+    ## A reply was left without waking the loop.
+    owed Atomic[bool]
+
+fn h3_replies() H3Replies
+    H3Replies(
+        ch: Channel[H3Out](1024),
+        wake: Channel[bool](1),
+        busy: Atomic(0),
+        fresh: Atomic(0),
+        seen: Atomic(0),
+        owed: Atomic(false),
+    )
+
+fn H3Replies.send(self, piece H3Out)
+    self.ch.send(piece)
+    if self.busy.load() > 1 and time.mono_ns() / 1000 - self.seen.load() < H3_GATHER_US
+        self.owed.store(true)
+        # The last task may have ended just before that.
+        if self.busy.load() > 1
+            return
+    self.ring()
+
+## A request task has begun: once half of `H3_FRESH` are left, the loop
+## reads on.
+fn H3Replies.begun(self)
+    if self.fresh.add(-1) == H3_FRESH / 2
+        self.ring()
+
+## A request task has ended: the last one wakes the loop for the replies
+## left behind.
+fn H3Replies.done(self)
+    if self.busy.add(-1) == 1 and self.owed.load()
+        self.ring()
+
+fn H3Replies.ring(self)
+    select
+        self.wake.send(true) => return
+        after 0 => return
+
 ## Where a request task writes its reply: the loop's channel, the
 ## connection and stream, and the credits the loop gives it for body
 ## pieces (`h3_grant`). The channel is closed when the stream or the
 ## connection is gone, and the task then stops.
 struct H3Sink
-    out Channel[H3Out]
+    out H3Replies
     key str
     id int
     go Channel[bool]
@@ -105,6 +176,8 @@ struct H3Credit
     id int
     go Channel[bool]
     granted int = 0
+    ## A piece came on a credit: the task may be waiting for the next.
+    used bool = false
 
 ## A WebSocket stream the loop carries to its backend connection.
 struct H3Tun
@@ -179,6 +252,8 @@ struct H3Conn
     next_req int = 0
     ## The replies being written, by the credits they get.
     credits List[H3Credit] = []
+    ## How many of them are used: only those can be waiting.
+    using int = 0
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -202,17 +277,79 @@ fn open_h3(c config.Config, plan route.Plan, opened List[Open]) List[(net.Udp, O
             out.push((u, o))
     out
 
-## Serves HTTP/3 on `u`, the UDP socket of TLS port `index` whose
-## listener `l` holds the certificates, until the server stops.
-fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
+## How many loops serve each HTTP/3 port: one per worker thread. Where
+## waiting tasks hold a thread each (`acceptors`), one.
+fn h3_loops() int
+    n := task.threads()
+    if acceptors() == 1 or n < 2
+        return 1
+    if n < H3_LOOPS then n else H3_LOOPS
+
+## Starts HTTP/3 on `u`, the UDP socket of TLS port `index` whose listener
+## `l` holds the certificates: its loops and their reader, in `g`.
+fn h3_start(u net.Udp, l net.Listener, index int, sh Shared, g TaskGroup)
+    n := h3_loops()
+    running := Atomic(n)
+    broken := Atomic(false)
+    # Every loop can check the tokens and make the resets of the others.
+    tokens := quic.token_key()
+    mut ins := List[Channel[net.Datagram]]()
+    for at in 0..n
+        inbox := Channel[net.Datagram](H3_INBOX)
+        ins.push(inbox)
+        g.add(spawn h3_loop(
+            u,
+            l,
+            index,
+            sh,
+            inbox,
+            quic.Lane(at: at, n: n),
+            tokens,
+            running,
+            broken,
+        ))
+    g.add(spawn h3_reader(u, ins, running, broken))
+
+## Hands each datagram on `u` to its loop, until every loop has ended. When
+## the socket fails, `broken` tells the loops to end.
+fn h3_reader(u net.Udp, ins List[Channel[net.Datagram]], running Atomic[int], broken Atomic[bool])
+    while running.load() > 0
+        got := u.recv(H3_IDLE_MS) else err
+            io.eprint("allium: http3: {err}")
+            broken.store(true)
+            break
+        d := got else continue
+        at := quic.lane_of(d.data, ins.len())
+        if at < 0
+            continue
+        select
+            ins[at].send(d) => continue
+            after 0 => continue
+    while running.load() > 0
+        time.sleep_ms(H3_TICK_MS)
+    u.close()
+
+## One of an HTTP/3 port's loops, `lane`: serves the connections whose
+## datagrams come to `inbox` until the server stops.
+fn h3_loop(
+    u net.Udp,
+    l net.Listener,
+    index int,
+    sh Shared,
+    inbox Channel[net.Datagram],
+    lane quic.Lane,
+    tokens quic.TokenKey,
+    running Atomic[int],
+    broken Atomic[bool],
+)
+    defer running.add(-1)
     mut conns := Map[str, H3Conn]()
     # Other ids that lead to a connection: the one a client's first Initial
     # was sent to (a resent Initial still carries it), and the spare ids
     # Allium gave the client.
     mut first_ids := Map[str, str]()
-    out := Channel[H3Out](1024)
+    out := h3_replies()
     g := TaskGroup()
-    tokens := quic.token_key()
     retry_all := sh.live.get().plan.ports[index].http3_retry
     # The configuration is copied once here, and again after a reload, not
     # once or twice per request: request tasks read it through `env.answer`.
@@ -223,6 +360,8 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
     # When the server stops, connections get a GOAWAY, finish the requests
     # they have, and close; the server waits for them within its grace.
     mut draining := false
+    # The last wait ended with nothing new.
+    mut quiet := false
     while true
         if sh.stopping.load() and not draining
             draining = true
@@ -234,13 +373,30 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
         if sh.version.load() != ver
             ver = sh.version.load()
             env = h3_env(sh.live.get(), index, sh)
-        got := u.recv(H3_TICK_MS) else err
-            io.eprint("allium: http3: {err}")
+        # Something new, or time to look at the timers.
+        mut got := no_datagram()
+        # A reply may have been left to wait for others (`H3Replies.send`).
+        gather := not quiet and out.busy.load() > 0
+        wait := if gather then H3_GATHER_MS elif conns.len() > 0 then H3_TICK_MS else H3_IDLE_MS
+        quiet = false
+        if out.fresh.load() >= H3_FRESH
+            select
+                _ := out.wake.recv() => quiet = false
+                after H3_GATHER_MS => quiet = false
+                closed => break
+        else
+            select
+                d := inbox.recv() => got = d
+                _ := out.wake.recv() => quiet = false
+                after wait => quiet = true
+                closed => break
+        if broken.load()
             break
         now := time.mono_ns() / 1000
         # The connections that have something new: a datagram or a reply.
         mut touched := List[str]()
-        if d := got
+        mut fed_n := 0
+        while d := got
             fed := h3_datagram(
                 u,
                 l,
@@ -257,12 +413,19 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 retry_all,
                 mut resets,
                 not draining,
+                lane,
             )
-            if fed != ""
+            if fed != "" and not touched.contains(fed)
                 touched.push(fed)
+            fed_n += 1
+            got = if fed_n < H3_BATCH
+                and out.fresh.load() < H3_FRESH then inbox.try_recv() else none
         # Replies from request tasks.
-        while true
-            piece := out.try_recv() else break
+        out.owed.store(false)
+        out.seen.store(now)
+        mut taken := 0
+        while taken < H3_BATCH
+            piece := out.ch.try_recv() else break
             # A connection is always changed in place, through `conns[key]`:
             # a copy of it would copy every request body it holds.
             if conns.contains(piece.conn)
@@ -271,8 +434,12 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                     touched.push(piece.conn)
             elif tun := piece.tun
                 ws_drop(tun)
+            taken += 1
+        if taken == H3_BATCH
+            # There may be more: the next turn does not wait.
+            out.ring()
         mut gone := List[str]()
-        if got == none or now - swept >= H3_SWEEP_US or draining
+        if quiet or now - swept >= H3_SWEEP_US or draining
             swept = now
             for key in conns.keys()
                 if h3_tick(mut conns[key], u, now, draining)
@@ -295,8 +462,10 @@ fn h3_loop(u net.Udp, l net.Listener, index int, sh Shared)
                 ws_drop(tun)
     if draining
         sh.inflight.add(-1)
-    u.close()
     g.wait_all() else return
+
+fn no_datagram() net.Datagram?
+    none
 
 ## Sends a request task's reply `piece` on its stream.
 fn h3_piece(mut hc H3Conn, piece H3Out)
@@ -305,8 +474,13 @@ fn h3_piece(mut hc H3Conn, piece H3Out)
         for i in 0..hc.credits.len()
             if hc.credits[i].id == piece.id
                 if piece.fin
+                    if hc.credits[i].used
+                        hc.using -= 1
                     hc.credits.remove_at(i).go.close()
                 else
+                    if not hc.credits[i].used
+                        hc.credits[i].used = true
+                        hc.using += 1
                     hc.credits[i].granted -= 1
                 break
     if piece.fin
@@ -320,8 +494,12 @@ fn h3_piece(mut hc H3Conn, piece H3Out)
 fn h3_grant(mut hc H3Conn)
     mut i := 0
     while i < hc.credits.len()
+        if not hc.credits[i].used
+            i += 1
+            continue
         if not hc.q.writable(hc.credits[i].id)
             # The client stopped the stream: the task stops reading.
+            hc.using -= 1
             hc.credits.remove_at(i).go.close()
             continue
         while hc.credits[i].granted < H3_CREDITS
@@ -346,7 +524,8 @@ fn h3_credit(mut hc H3Conn, id int) Channel[bool]
 fn h3_tick(mut hc H3Conn, u net.Udp, now int, draining bool) bool
     if hc.tuns.len() > 0
         ws_pump(mut hc)
-    h3_grant(mut hc)
+    if hc.using > 0
+        h3_grant(mut hc)
     if hc.q.timeout() <= now
         hc.q.on_timer(now)
     if draining and hc.answers <= 0 and hc.tuns.len() == 0 and hc.q.quiet()
@@ -380,12 +559,13 @@ fn h3_datagram(
     now int,
     mut conns Map[str, H3Conn],
     mut first_ids Map[str, str],
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
     tokens quic.TokenKey,
     retry_all bool,
     mut resets Resets,
     accepting bool,
+    lane quic.Lane,
 ) str
     hs := quic.split_datagram(d.data, quic.CID_LEN) else return ""
     if hs.len() == 0
@@ -420,18 +600,22 @@ fn h3_datagram(
         # this address is validated; without one, the client gets a Retry
         # first when the port asks for it or many handshakes are pending.
         retried := quic.check_token(tokens, h, d.from, now / 1000)
-        if retried == none and (retry_all or pending(conns) >= RETRY_PENDING)
-            pkt := quic.retry_packet(
-                tokens,
-                h,
-                d.from,
-                crypto.random_bytes(quic.CID_LEN),
-                now / 1000,
-            )
+        if retried == none and (retry_all or pending(conns) * lane.n >= RETRY_PENDING)
+            pkt := quic.retry_packet(tokens, h, d.from, quic.new_cid(lane), now / 1000)
             u.send_to(d.from, pkt) else return ""
             return ""
         port := env.live.plan.ports[index]
-        mut q := quic.accept(l, h, d.from, ["h3"], retried, tokens, port.http3_early, now) else err
+        mut q := quic.accept(
+            l,
+            h,
+            d.from,
+            ["h3"],
+            retried,
+            tokens,
+            port.http3_early,
+            now,
+            lane,
+        ) else err
             io.eprint("allium: http3: {err.reason}")
             return ""
         if port.http3_bbr
@@ -456,7 +640,7 @@ fn h3_conn_datagram(
     index int,
     sh Shared,
     env H3Env,
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
 )
     was_done := hc.q.done
@@ -515,7 +699,7 @@ fn h3_event(
     index int,
     sh Shared,
     env H3Env,
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
 )
     if (ev.id & 2) == 2
@@ -550,7 +734,7 @@ fn h3_progress(
     index int,
     sh Shared,
     env H3Env,
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
 )
     mut r := hc.reqs.remove(id) else return
@@ -567,7 +751,7 @@ fn h3_read(
     index int,
     sh Shared,
     env H3Env,
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
 )
     if r.sent and not r.ws
@@ -677,6 +861,8 @@ fn h3_read(
         r.sent = true
         hc.answers += 1
         body := hc.bodies.remove(id) else List[u8]()
+        out.busy.add(1)
+        out.fresh.add(1)
         g.add(spawn h3_job(env.answer, H3Job(
             fields: r.fields,
             body: bytes.from_list(body),
@@ -724,7 +910,7 @@ fn h3_uni(
     index int,
     sh Shared,
     env H3Env,
-    out Channel[H3Out],
+    out H3Replies,
     g TaskGroup,
 )
     mut data := ev.data
@@ -1008,6 +1194,8 @@ fn h3_env(live Live, index int, sh Shared) H3Env
 
 ## A request task: `answer` with job `j`.
 fn h3_job(answer fn(H3Job), j H3Job)
+    j.sink.out.begun()
+    defer j.sink.out.done()
     answer(j)
 
 ## Answers one request and hands the reply to the loop. `early` is the
@@ -1109,7 +1297,7 @@ fn h3_reply(sink H3Sink, method str, r msg.Reply) int
             b
         _ => none
 
-fn h3_data(out Channel[H3Out], key str, id int, b bytes)
+fn h3_data(out H3Replies, key str, id int, b bytes)
     if b.len() > 0
         out.send(H3Out(conn: key, id: id, data: h3.frame_bytes(h3.H3Frame.Data(b)), fin: false))
 
