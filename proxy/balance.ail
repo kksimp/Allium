@@ -16,7 +16,6 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
         if tried.len() == 0
             return g.backends[0]
     now := time.now_ms()
-    policy := policy_of(g.opts)
     # One lock for the whole choice: the shared stats are read and, for
     # round-robin, updated in place. The in-flight counts kept outside the
     # lock (`Pool.active`) are copied in first, for the policies that read
@@ -30,20 +29,13 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
                 if not m.contains(key)
                     m[key] = Stat()
                 m[key].active = counts[k]
-        i = pick(mut m, g, req, tried, policy, now)
+        i = pick(mut m, g, req, tried, now)
     if i < 0
         return none
     g.backends[i]
 
 ## The index of the backend to use, or -1; `m` is the locked stats.
-fn pick(
-    mut m Map[str, Stat],
-    g Group,
-    req msg.Request,
-    tried List[str],
-    policy (str, str),
-    now int,
-) int
+fn pick(mut m Map[str, Stat], g Group, req msg.Request, tried List[str], now int) int
     mut live := List[int]()
     for i in 0..g.backends.len()
         b := g.backends[i]
@@ -62,14 +54,14 @@ fn pick(
         return -1
     if si := sticky_pick(g, live, req)
         return si
-    match policy.0
+    match g.policy.0
         "least-conn" => least(mut m, g, live, now)
         "least-time" => least_time(g, live, m, now)
         "queue-depth" => shortest_queue(g, live, m, now)
         "first" => live[0]
         "random" => two_choices(g, live, m)
         "ip-hash" => hashed(g, live, req.remote_ip())
-        "hash" => hashed(g, live, route.expand(policy.1, route.Vars(req: req)))
+        "hash" => hashed(g, live, route.expand(g.policy.1, route.Vars(req: req)))
         _ => smooth(mut m, g, live, now)
 
 fn up(s Stat, now int) bool

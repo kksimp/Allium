@@ -234,6 +234,11 @@ pub struct Group
     pub backends List[Backend]
     ## The proxy block's settings, then the upstream block's.
     pub opts List[config.Setting]
+    ## The `balance` policy and its key (`policy_of`), read from `opts` once
+    ## so that a request does not look them up.
+    pub policy(str, str) = ("round-robin", "")
+    ## The reply header with a backend's load (`load_header_of`), or "".
+    pub load_from str = ""
 
 ## The group for a `proxy` setting.
 @allow("expr.match.3") pub fn group_of(pool Pool, h config.Setting) Group
@@ -275,7 +280,13 @@ pub struct Group
         b.text = b.target.text()
         b.keep = keep
         b.pool = if tls_scheme(b.target) then "{b.key}#{tk}" else b.key
-    Group(name: name, backends: backends, opts: opts)
+    Group(
+        name: name,
+        backends: backends,
+        opts: opts,
+        policy: policy_of(opts),
+        load_from: load_header_of(opts) else "",
+    )
 
 ## Sends `req` to the backends of proxy setting `h`, with `s` the settings
 ## in force, and returns the backend's reply (or 502/504).
@@ -486,9 +497,10 @@ fn is_token_stream(hs List[msg.Header]) bool
 ## Records the load a backend reports in `load_header` (for `balance
 ## queue-depth`); `x-queue-depth` when the header is not named.
 fn note_load(pool Pool, g Group, b Backend, hs List[msg.Header])
-    name := load_header_of(g.opts) else return
+    if g.load_from == ""
+        return
     for h in hs
-        if h.name == name
+        if h.name == g.load_from
             n := load_number(h.value) else return
             inflight := counter(pool, b.key)
             calm := pool.calm

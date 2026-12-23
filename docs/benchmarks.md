@@ -625,6 +625,27 @@ The backend's header fields are now read into the reply they belong to, and the 
 longer copied before the first backend is tried. Medians of four alternating runs: 57.9 to
 54.8 µs per request, which is close to this host's noise.
 
+### What balancing adds to a proxied request (cloud check, 2026-12-23)
+
+Balancing over 8 backends cost Allium about 6 µs of CPU per request more than
+proxying to one (63 µs against 57 on that host). More than a third of that
+went to finding the `balance` line in the configuration, twice per request.
+A group's policy is now read once, when the configuration is loaded. Row 11's
+workload on two server cores, the earlier and the later build in turn:
+
+| Round | Before | After |
+|---|---:|---:|
+| 1 | 28,345 req/s, 69.6 µs | 28,949 req/s, 67.7 µs |
+| 2 | 25,280 req/s, 76.3 µs | 31,217 req/s, 62.5 µs |
+| 3 | 26,304 req/s, 74.2 µs | 27,882 req/s, 69.3 µs |
+| 4 | 26,336 req/s, 74.6 µs | 27,775 req/s, 69.8 µs |
+| 5 | 26,451 req/s, 74.6 µs | 29,736 req/s, 66.4 µs |
+| Median | 26,336 req/s, 74.6 µs | 28,949 req/s, 67.7 µs |
+
+Plain proxying does not change. Choosing a backend now takes about 3 µs.
+Keeping a separate set of idle backend connections for each worker thread was
+tried as well and dropped: on two cores it made no difference beyond the noise.
+
 ### AI rows, first measurement (2026-12-04)
 
 Rows 16 to 18 at commit `695c673`, on Evas-PC (Windows, WSL2 and Docker;

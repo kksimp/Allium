@@ -35,7 +35,7 @@ fn least_time(g Group, live List[int], stats Map[str, Stat], now int) int
 fn note_answer(pool Pool, g Group, b Backend, us int)
     # With every backend calm there is no failure to forget, and only
     # `least-time` reads the times.
-    if pool.calm.load() and policy_of(g.opts).0 != "least-time"
+    if pool.calm.load() and g.policy.0 != "least-time"
         return
     t := if us < 1 then 1 else us
     # One lock: the success (proxy.note_success) and the time together.
