@@ -23,7 +23,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
     -out "$work/cert.pem" -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
 mkdir -p "$work/www"
 head -c 2000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
-port=$(( 20000 + RANDOM % 20000 ))
+port=$(( 20000 + RANDOM % 12000 ))
 back=$((port + 1))
 retry_port=$((port + 2))
 early_port=$((port + 3))

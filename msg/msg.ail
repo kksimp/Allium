@@ -125,6 +125,9 @@ pub fn ip_of(peer str) str
 
 ## Whether a comma-separated header value holds `token`, ignoring case.
 pub fn token_in(value str, token str) bool
+    if not value.contains(",")
+        # One token, as nearly always: no list of parts.
+        return value.trim().to_lower() == token
     for part in value.split(",")
         if part.trim().to_lower() == token
             return true

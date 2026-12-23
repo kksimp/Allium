@@ -4,7 +4,7 @@
 pub VERSION := "0.1.0-dev"
 
 ## The AIL commit in `.ail-version`. `tools/test.sh` fails when the two differ.
-pub AIL_COMMIT := "b24eb0c832763c44879d1b441523abf63300c562"
+pub AIL_COMMIT := "26bf1fb121270b4d9994089f00f6215ea03b291e"
 
 ## One line for `allium version` and `allium --version`.
 pub fn line() str

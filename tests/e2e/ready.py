@@ -69,6 +69,11 @@ def ask(port, requests):
             try:
                 s.sendall(r)
                 out.append(read_reply(s, r))
+            except (BrokenPipeError, ConnectionResetError):
+                # The server had closed: whether that reads as an end or a
+                # reset is down to timing (macOS reports the reset).
+                out.append(("closed", b""))
+                break
             except OSError as e:
                 out.append(("error", type(e).__name__))
                 break

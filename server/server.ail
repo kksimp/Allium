@@ -1442,7 +1442,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str, ver int,
     # Each stream reads the configuration and its context in place
     # (`Live.ctxs`); a stream after a reload takes the new ones.
     # Extended CONNECT carries WebSockets over HTTP/2 (RFC 8441, server/ws.ail).
-    opts := http2.ServeOpts(early: early, extended_connect: true, parallel: true)
+    opts := http2.ServeOpts(early: early, extended_connect: true, parallel: true, fields_only: true)
     http2.serve_streams_with(conn, opts, |s| h2_stream_in(
         s,
         index,
@@ -1557,17 +1557,7 @@ fn h2_websocket(s http2.Stream, sh Shared, live Live, t Target, req msg.Request,
         sent := h2_send(s, req.method, reply)
         log_one(sh, live, t, req, reply, sent)
         return
-    mut hs := Map[str, str]()
-    hs["server"] = "allium"
-    hs["date"] = msg.http_date(time.now_ms())
-    for h in reply.headers
-        if h.name == "server" or h.name == "date"
-            continue
-        if prior := hs.get(h.name)
-            hs[h.name] = "{prior}, {h.value}"
-        else
-            hs[h.name] = h.value
-    s.respond(200, hs) else
+    s.respond_fields(200, h2_reply_fields(reply)) else
         drop_tunnel(tun)
         log_one(sh, live, t, req, reply, 0)
         return
@@ -1602,11 +1592,12 @@ fn ws_ended(
     done()
     log_one(sh, live, t, req, reply, sent)
 
-## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
-fn h2_send(s http2.Stream, method str, r msg.Reply) int
-    mut hs := Map[str, str]()
-    hs["server"] = "allium"
-    hs["date"] = msg.http_date(time.now_ms())
+## The header fields of a reply over HTTP/2, a repeated name (`set-cookie`) as fields of its own.
+fn h2_reply_fields(r msg.Reply) List[http2.Field]
+    mut fs := List[http2.Field]()
+    fs.reserve(r.headers.len() + 2)
+    fs.push(http2.Field(name: "server", value: "allium"))
+    fs.push(http2.Field(name: "date", value: msg.http_date(time.now_ms())))
     for h in r.headers
         # Allium's own `server` and `date` stand; a backend's are left out.
         if h.name == "connection"
@@ -1615,21 +1606,37 @@ fn h2_send(s http2.Stream, method str, r msg.Reply) int
             or h.name == "server"
             or h.name == "date"
             continue
-        if prior := hs.get(h.name)
-            sep := if h.name == "set-cookie" then "\n" else ", "
-            hs[h.name] = "{prior}{sep}{h.value}"
-        else
-            hs[h.name] = h.value
-    if r.length >= 0 and not msg.bodiless(method, r.status)
-        hs["content-length"] = "{r.length}"
-    s.respond(r.status, hs) else return 0
-    sent := h2_body(s, r.body, msg.bodiless(method, r.status))
-    mut ts := Map[str, str]()
+        fs.push(http2.Field(name: h.name, value: h.value))
+    fs
+
+## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
+fn h2_send(s http2.Stream, method str, r msg.Reply) int
+    fs := h2_reply_fields(r)
+    skip := msg.bodiless(method, r.status)
     if tr := r.trailers
+        # The trailers are known once the body has passed (gRPC).
+        s.respond_fields(r.status, fs) else return 0
+        sent := h2_body(s, r.body, skip)
+        mut ts := Map[str, str]()
         for t in tr.cell.get()
             ts[t.name] = t.value
-    s.finish(ts) else return sent
+        s.finish(ts) else return sent
+        return sent
+    if whole := in_memory(r.body)
+        # Headers and body leave in one message to the connection's task.
+        s.reply(r.status, fs, if skip then b"" else whole) else return 0
+        return if skip then 0 else whole.len()
+    s.respond_fields(r.status, fs) else return 0
+    sent := h2_body(s, r.body, skip)
+    s.finish(Map[str, str]()) else return sent
     sent
+
+## The body of a reply that is in memory, none for one that is read as it is sent.
+fn in_memory(body msg.Body) bytes?
+    match body
+        msg.Body.Empty => return b""
+        msg.Body.Data(b) => return b
+        _ => return none
 
 fn h2_body(s http2.Stream, body msg.Body, skip bool) int
     match body

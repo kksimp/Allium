@@ -43,7 +43,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
     -out "$work/cert.pem" -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
 mkdir -p "$work/www"
 head -c 20000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
-port=$(( 20000 + RANDOM % 20000 ))
+port=$(( 20000 + RANDOM % 12000 ))
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    root %s/www\n    files\n' \
     "$port" "$work" "$work" "$work" > "$work/allium.conf"
 sed 's/^    http3 on$/    http3 on\n    http3_congestion bbr/' "$work/allium.conf" > "$work/bbr.conf"
