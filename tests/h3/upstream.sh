@@ -25,7 +25,7 @@ mkdir -p "$work/www"
 head -c 2000000 /dev/zero | tr '\0' 'b' > "$work/www/big.txt"
 head -c 300000 /dev/urandom > "$work/small.bin"
 head -c 3000000 /dev/urandom > "$work/large.bin"
-base=$(( 20000 + RANDOM % 20000 ))
+base=$(( 20000 + RANDOM % 12000 ))
 h3a=$base          # Allium, HTTP/3
 h3r=$((base + 1))  # Allium, HTTP/3 with Retry
 aq=$((base + 2))   # aioquic
