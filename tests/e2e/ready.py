@@ -112,6 +112,18 @@ def main():
         if short != full:
             return f"different for {c!r}: {short} and {full}"
         replies += len(short)
+    # A reply that closes the connection is kept apart from one that does not.
+    closing = "GET {} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+    for p in PATHS:
+        for r in [plain(p), closing.format(p).encode(), closing.format(p).encode(), plain(p)]:
+            used = ready_count()
+            short = ask(SHORT, [r, r])
+            if p == "/a.bin" and r == closing.format(p).encode():
+                closed_ready = ready_count() - used
+            if short != ask(FULL, [r, r]):
+                return f"different for {r!r}: {short}"
+    if closed_ready != 1:
+        return f"a closing request used the short path {closed_ready} times"
     if ready_count() - before < len(cases):
         return f"the short path answered only {ready_count() - before}"
     # The log is written by its own task, so it may come a little later.

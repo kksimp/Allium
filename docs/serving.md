@@ -507,7 +507,8 @@ same cache keeps static files compressed on the fly (see
 [Compression](#compression)).
 
 Over HTTP/1.1, the whole reply for such a file is kept too, for the same time, and sent
-again with a new `Date` to the next plain `GET` for the path. This needs a site that only
+again with a new `Date` to the next plain `GET` for the path (one that keeps the
+connection open and one that closes it are kept apart). This needs a site that only
 serves files: every route has `files` (without a block of its own) and is chosen by its
 path, and the settings are among `root`, `index`, `media_type`, `default_media_type`,
 `max_body`, `read_timeout`, `log`, `tls` and `http2`. Any other setting, a `when` route,

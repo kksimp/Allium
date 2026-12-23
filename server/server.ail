@@ -1305,10 +1305,9 @@ fn h1_round(
         and ctx.ready[si].on
         and framing == http1.Framing.NoBody
         and not expect_continue
-        and keep_alive
         and plain_get(req)
     if plain and not sh.stopping.load()
-        step := send_ready(conn, sh, live, ctx, si, req, mut clock)
+        step := send_ready(conn, sh, live, ctx, si, req, keep_alive, mut clock)
         if step != ROUND_NONE
             rd.read_ms = live.header_ms
             return step
@@ -1366,7 +1365,7 @@ fn h1_round(
         log_one(sh, live, t, req, reply, 0)
         return ROUND_CLOSE
     sh.inflight.add(-1)
-    if plain and keep
+    if plain and keep == keep_alive
         keep_ready(ctx.ready[si], req.path, ctx.files.valid_ms(), t.chosen.id, reply, x)
     if tun := reply.tunnel
         # A WebSocket: the connection is the tunnel's until it ends, and
