@@ -328,7 +328,7 @@ fn push_field(mut s List[bytes], h msg.Header)
     s.push(h.value.to_bytes())
     s.push(b"\r\n")
 
-fn wr(conn net.Conn, b bytes) ! Bad
+pub fn wr(conn net.Conn, b bytes) ! Bad
     conn.write_bytes(b) else err
         return bad(0, "write failed: {err}")
 
@@ -415,7 +415,7 @@ fn write_ranges(
 
 ## Sends `n` bytes of `fd` from `off`, with `sendfile` where the platform
 ## has it.
-fn send_range(conn net.Conn, fd int, off int, n int) ! Bad
+pub fn send_range(conn net.Conn, fd int, off int, n int) ! Bad
     mut at := off
     mut left := n
     while left > 0

@@ -1,4 +1,4 @@
-## The short path for small static files over HTTP/1.1: a reply the full
+## The short path for static files over HTTP/1.1: a reply the full
 ## path made, kept as the bytes it sent, and sent again to the next plain
 ## `GET` for the same path of the same site.
 ##
@@ -11,16 +11,25 @@
 ##
 ## tests/e2e/ready.py asks both paths the same questions and compares.
 use config
+use files
 use http1
 use msg
 use route
 
-## A reply as it was sent, around its `Date` value.
+## A reply as it was sent: all of it for a small file, the head for a file
+## that is sent from its descriptor.
 struct Ready
     ## When its file was looked at (`msg.Reply.file_at`).
     at int
-    before bytes
-    after bytes
+    ## The bytes, with the `Date` value `date` at `date_at`. It is
+    ## made anew when the second changes, so replies in between copy nothing.
+    whole bytes
+    date str
+    date_at int
+    ## The file to send after them, `sent` bytes long, or "".
+    file str
+    ## Its modification time: a file that changed takes the full path.
+    mtime int
     ## Body bytes, for logs and counters.
     sent int
     ## The route that answered, for its `log` setting.
@@ -28,7 +37,8 @@ struct Ready
     ## The reply's headers, when the access log names any.
     headers List[msg.Header]
 
-## The replies kept for one site of one port, by path.
+## The replies kept for one site of one port, by path: those that keep the
+## connection open, then those that close it (`ready_shard`).
 struct ReadySite
     on bool
     ## Whether the access log of any of its routes names a reply header.
@@ -68,7 +78,7 @@ fn ready_sites(plan route.Plan) List[ReadySite]
         out.push(ReadySite(
             on: on,
             log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
-            shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then READY_SHARDS else 0)],
+            shards: [Mutex(Map[str, Ready]()) for _ in 0..(if on then 2 * READY_SHARDS else 0)],
             used: used,
         ))
     out
@@ -92,12 +102,13 @@ fn plain_get(req msg.Request) bool
             return false
     true
 
-fn ready_shard(path str) int
+fn ready_shard(path str, keep_alive bool) int
     b := path.to_bytes()
     n := b.len()
+    first := if keep_alive then 0 else READY_SHARDS
     if n == 0
-        return 0
-    (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
+        return first
+    first + (b[n - 1].to_int() * 31 + b[n / 2].to_int() * 7 + n) % READY_SHARDS
 
 ## Sends the reply kept for `req`'s path, counts it and logs it. `ROUND_NONE`
 ## when there is none, or its file must be looked at again.
@@ -108,6 +119,7 @@ fn send_ready(
     ctx Ctx,
     site int,
     req msg.Request,
+    keep_alive bool,
     mut clock Clock,
 ) int
     now := time.now_ms()
@@ -115,57 +127,97 @@ fn send_ready(
     valid := ctx.files.valid_ms()
     mut out := b""
     mut sent := 0
+    mut file := ""
+    mut mtime := 0
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
-    with ctx.ready[site].shards[ready_shard(req.path)] as mut m
+    with ctx.ready[site].shards[ready_shard(req.path, keep_alive)] as mut m
         if r := m.get(req.path)
             if now - r.at < valid
-                out = bytes.concat([r.before, clock.date.to_bytes(), r.after])
+                if r.date != clock.date
+                    m[req.path].whole = with_date(r.whole, r.date_at, clock.date)
+                    m[req.path].date = clock.date
+                out = m[req.path].whole
                 sent = r.sent
+                file = r.file
+                mtime = r.mtime
                 id = r.route
                 if ctx.ready[site].log_headers
                     reply.headers = r.headers
     if out.len() == 0
         return ROUND_NONE
+    mut fd := -1
+    if file != ""
+        # Looked up and opened for every request, as on the full path, so it
+        # is never sent with another version's headers.
+        if not files.unchanged(file, sent, mtime)
+            return ROUND_NONE
+        fd = fs.fd_open(file, 0) else return ROUND_NONE
     t := Target(site: site, chosen: route.Chosen(id: id))
     sh.metrics.ready.add(1)
     sh.inflight.add(1)
-    conn.write_bytes(out) else
+    send_kept(conn, out, fd, sent) else
         sh.inflight.add(-1)
         log_one(sh, live, t, req, reply, 0)
         return ROUND_CLOSE
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
-    ROUND_NEXT
+    if keep_alive then ROUND_NEXT else ROUND_CLOSE
+
+## The kept bytes, then the `n` bytes of the open file `fd`, which is closed
+## after, if there is one.
+fn send_kept(conn net.Conn, out bytes, fd int, n int) ! http1.Bad
+    if fd < 0
+        http1.wr(conn, out)?
+        return
+    defer fs.fd_close(fd)
+    http1.wr(conn, out)?
+    http1.send_range(conn, fd, 0, n)?
 
 ## Keeps `r`, the full path's reply to a plain `GET` for `path`, when it is
-## a small file held whole by the open-file cache.
+## a whole file.
 fn keep_ready(rs ReadySite, path str, valid int, id int, r msg.Reply, x http1.Exchange)
-    if valid <= 0 or r.status != 200 or r.handler != "files" or r.file == ""
+    if valid <= 0 or r.status != 200 or r.handler != "files" or r.file_at == 0
         return
     # An ACME challenge's answer comes before a file of the same name.
     if path.starts_with("/.well-known/acme-challenge/")
         return
     match r.body
         msg.Body.Data(b) =>
-            head := http1.head_bytes(r, x, false)
-            mark := "\r\ndate: {x.date}\r\n".to_bytes()
-            found := head.find(mark) else return
-            at := found + 8
-            add_ready(rs, path, Ready(
-                at: r.file_at,
-                before: head[0..at],
-                after: head[at + x.date.byte_len()..head.len()] + b,
-                sent: b.len(),
-                route: id,
-                headers: if rs.log_headers then r.headers else [],
-            ))
-        Empty | File | Ranges | Stream => return
+            if r.file != ""
+                keep(rs, path, id, r, x, b, "", b.len())
+        msg.Body.File(fd, file, off, n) => keep(rs, path, id, r, x, b"", file, n)
+        Empty | Ranges | Stream => return
 
-fn add_ready(rs ReadySite, path str, e Ready)
+fn keep(
+    rs ReadySite,
+    path str,
+    id int,
+    r msg.Reply,
+    x http1.Exchange,
+    body bytes,
+    file str,
+    sent int,
+)
+    head := http1.head_bytes(r, x, false)
+    mark := "\r\ndate: {x.date}\r\n".to_bytes()
+    found := head.find(mark) else return
+    add_ready(rs, path, x.keep_alive, Ready(
+        at: r.file_at,
+        whole: head + body,
+        date: x.date,
+        date_at: found + 8,
+        file: file,
+        mtime: r.file_mtime,
+        sent: sent,
+        route: id,
+        headers: if rs.log_headers then r.headers else [],
+    ))
+
+fn add_ready(rs ReadySite, path str, keep_alive bool, e Ready)
     mut freed := 0
     mut size := size_of(e)
-    with rs.shards[ready_shard(path)] as mut m
+    with rs.shards[ready_shard(path, keep_alive)] as mut m
         if m.contains(path)
             freed += size_of(m[path])
             m.remove(path)
@@ -180,7 +232,11 @@ fn add_ready(rs ReadySite, path str, e Ready)
     rs.used.add(size - freed)
 
 fn size_of(e Ready) int
-    e.before.len() + e.after.len()
+    e.whole.len()
+
+## `whole` with the date at `at` replaced by `date`; every date is as long.
+fn with_date(whole bytes, at int, date str) bytes
+    bytes.concat([whole[0..at], date.to_bytes(), whole[at + date.byte_len()..whole.len()]])
 
 @test fn only_plain_file_sites_are_simple()
     on := |text str| ready_of(text)[0].on
@@ -202,14 +258,24 @@ fn size_of(e Ready) int
     assert(not on(":80\n    root /w\n    files\n    /a\n        respond 200\n"))
     assert(not on(":80\n    root /w\n    files\n    when header x-a\n        root /v\n"))
 
+@test fn a_kept_reply_gets_a_new_date()
+    whole := b"HTTP/1.1 200 OK\r\ndate: Tue, 22 Dec 2026 10:00:00 GMT\r\n\r\nbody"
+    assert_eq(
+        with_date(whole, 23, "Wed, 23 Dec 2026 00:00:01 GMT"),
+        b"HTTP/1.1 200 OK\r\ndate: Wed, 23 Dec 2026 00:00:01 GMT\r\n\r\nbody",
+    )
+
 @test fn kept_replies_stay_within_their_budget()
     rs := ready_of(":80\n    root /w\n    files\n")[0]
     body := bytes.from_list([(97).to_u8() for _ in 0..65536])
     for i in 0..2000
-        add_ready(rs, "/{i}", Ready(
+        add_ready(rs, "/{i}", i % 3 > 0, Ready(
             at: 0,
-            before: b"",
-            after: body,
+            whole: body,
+            date: "",
+            date_at: 0,
+            file: "",
+            mtime: 0,
             sent: 0,
             route: 0,
             headers: [],
