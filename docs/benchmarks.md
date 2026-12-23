@@ -261,7 +261,7 @@ sets, peak memory stays between 130 and 160 MB in these runs.
 
 ### Plain HTTP and TLS on AIL main b24eb0c8 (cloud check, 2026-12-23)
 
-The AIL commit Allium now pins encrypts AES-GCM many blocks at once. Requests per second,
+AIL main b24eb0c8 encrypts AES-GCM many blocks at once. Requests per second,
 medians of 8 rounds in turn on one 4-core cloud host whose CPU has AES-NI and VAES, no
 errors ([all runs](../bench/results/2026-12-23-cloud-b24eb0c8-h1/README.md)). "Before" is
 Allium on AIL main 44ed17fd.
@@ -289,6 +289,41 @@ Allium on AIL main 44ed17fd.
 - Allium gains less than nginx from a second server core: with the 1 KB file its CPU per
   request grows from 10.9 to 13.8 µs, that of nginx from 10.6 to 11.4 µs. On the slower
   host used for [larger files](#larger-files-cloud-check-2026-12-23) that gap did not show.
+
+### HTTP/2 with whole replies, and the proxy rows again (cloud check, 2026-12-23)
+
+Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,
+no errors, on AIL main 26bf1fb1
+([summary](../bench/results/2026-12-23-cloud-26bf1fb/summary.md)):
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 3 | Reverse proxy | 65,292 | 34,380 | 53% |
+| 5 | HTTP/2 over TLS | 231,801 | 63,714 | 27% |
+| 8 | HTTP/3 over QUIC | 167,680 | 65,283 | 39% |
+| 9 | Proxy cache hit | 113,331 | 59,630 | 53% |
+| 11 | Least-connections balancing | 65,327 | 26,658 | 41% |
+
+This host was slower than the one behind the
+[table for b24eb0c8](#http2-http3-and-the-proxy-rows-on-ail-main-b24eb0c8-cloud-check-2026-12-23),
+for nginx as well, so the two tables do not show what changed between the
+versions. On rows 8 and 11 the load generator was at its limit with nginx,
+and close to it on row 3, so nginx could be faster than shown. Allium's three
+HTTP/2 runs were uneven (62,878 to 82,831).
+
+For HTTP/2 the earlier and the later Allium also ran in turn on that host,
+nine times each
+([all runs](../bench/results/2026-12-23-cloud-26bf1fb/README.md)). The medians:
+
+| | AIL b24eb0c8 | AIL 26bf1fb1 | Change |
+|---|---:|---:|---:|
+| Requests per second | 40,109 | 65,626 | 64% more |
+| CPU per request | 47.7 µs | 29.7 µs | 38% less |
+
+A reply whose body is in memory now reaches the connection's task in one
+message instead of four, replies that are ready together share one write, and
+AIL no longer builds header maps that Allium does not read
+([kksimp/ail#3138](https://github.com/kksimp/ail/pull/3138)).
 
 ### HTTP/2, HTTP/3 and the proxy rows on AIL main b24eb0c8 (cloud check, 2026-12-23)
 
