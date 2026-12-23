@@ -259,6 +259,37 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### Plain HTTP and TLS on AIL main b24eb0c8 (cloud check, 2026-12-23)
+
+The AIL commit Allium now pins encrypts AES-GCM many blocks at once. Requests per second,
+medians of 8 rounds in turn on one 4-core cloud host whose CPU has AES-NI and VAES, no
+errors ([all runs](../bench/results/2026-12-23-cloud-b24eb0c8-h1/README.md)). "Before" is
+Allium on AIL main 44ed17fd.
+
+| Server cores and file | nginx | Before | Now | Now, of nginx |
+|---|---:|---:|---:|---:|
+| Plain, one core, 1 KB | 93,648 | 92,040 | 91,671 | 98% |
+| Plain, one core, 1 KB, new connection per request | 42,905 | 42,470 | 42,448 | 99% |
+| Plain, one core, 16 KB | 74,686 | 81,330 | 77,893 | 104% |
+| Plain, one core, 100 KB | 46,778 | 44,022 | 45,388 | 97% |
+| Plain, two cores, 1 KB | 171,102 | 142,855 | 140,840 | 82% |
+| Plain, two cores, 100 KB | 76,924 | 69,400 | 67,458 | 88% |
+| TLS, one core, 1 KB | 65,559 | 64,002 | 75,494 | 115% |
+| TLS, one core, 1 KB, new connection per request | 4,233 | 5,061 | 4,962 | 117% |
+| TLS, one core, 16 KB | 42,280 | 17,764 | 45,384 | 107% |
+| TLS, one core, 100 KB | 12,788 | 3,544 | 9,434 | 74% |
+| TLS, one core, 1 MB | 1,377 | 358 | 1,430 | 104% |
+| TLS, two cores, 1 KB | 137,984 | 100,308 | 114,836 | 83% |
+| TLS, two cores, 100 KB | 24,276 | 6,778 | 19,216 | 79% |
+
+- Larger files over TLS are answered 2.6 to 4 times as fast as before. 100 KB files stay
+  behind nginx.
+- The plain rows do not depend on the AIL change. The 16 KB row used more CPU than before
+  in 6 of 8 rounds; the others moved both ways.
+- Allium gains less than nginx from a second server core: with the 1 KB file its CPU per
+  request grows from 10.9 to 13.8 µs, that of nginx from 10.6 to 11.4 µs. On the slower
+  host used for [larger files](#larger-files-cloud-check-2026-12-23) that gap did not show.
+
 ### HTTP/2, HTTP/3 and the proxy rows on AIL main b24eb0c8 (cloud check, 2026-12-23)
 
 Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,
@@ -441,8 +472,8 @@ changes close most of that gap:
 - The short path now takes files of any size. A reply kept whole is sent as it is, and
   copied only when the second in its `Date` changes. For a file over 64 KiB the head is
   kept, and the file is still looked up, opened and sent with `sendfile` for every request.
-- AIL encrypts AES-GCM many blocks at once. That change is not in the AIL commit Allium
-  pins yet, so the TLS figures come with a later pin.
+- AIL encrypts AES-GCM many blocks at once. The AIL commit Allium pinned that day did not
+  have it; [main b24eb0c8](#plain-http-and-tls-on-ail-main-b24eb0c8-cloud-check-2026-12-23) does.
 
 Requests per second, medians of 6 to 8 rounds in turn on one 4-core cloud host
 ([all runs](../bench/results/2026-12-23-cloud-larger-files/README.md)):
