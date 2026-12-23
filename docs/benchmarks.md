@@ -259,6 +259,36 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### HTTP/2, HTTP/3 and the proxy rows on AIL main b24eb0c8 (cloud check, 2026-12-23)
+
+Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,
+no errors ([summary](../bench/results/2026-12-23-cloud-b24eb0c8/summary.md)):
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 3 | Reverse proxy | 97,279 | 41,952 | 43% |
+| 5 | HTTP/2 over TLS | 270,603 | 62,280 | 23% |
+| 8 | HTTP/3 over QUIC | 201,087 | 62,544 | 31% |
+| 9 | Proxy cache hit | 132,438 | 74,877 | 57% |
+| 11 | Least-connections balancing | 76,260 | 32,528 | 43% |
+
+On rows 3 and 11 the load generator was close to its limit with nginx, so
+nginx could be faster than shown there.
+
+The same Allium built with the earlier and the later AIL commit, five runs of
+each in turn, medians
+([all runs](../bench/results/2026-12-23-cloud-b24eb0c8/README.md)):
+
+| Row | AIL 9d55cac9 | AIL b24eb0c8 | Change |
+|---|---:|---:|---:|
+| 5, HTTP/2 | 31,447 req/s, 61 µs | 48,603 req/s, 39 µs | 55% more requests |
+| 8, HTTP/3 | 57,880 req/s, 30 µs | 62,700 req/s, 28 µs | within the noise |
+
+The time is the server's CPU per request. An HTTP/2 request now runs in one
+AIL task instead of two
+([kksimp/ail#3040](https://github.com/kksimp/ail/pull/3040)). The proxy, cache
+and balancing rows did not change by more than the runs vary.
+
 ### HTTP/3 on every core (cloud check, 2026-12-22)
 
 One task used to do all of a port's QUIC work, so HTTP/3 stopped getting
