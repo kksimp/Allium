@@ -1174,6 +1174,7 @@ fn serve_h1_with(
         tls_ver: tls_ver,
         client: if tls_ver == "" then "" else conn.client_name(),
         here: local_of(conn, first),
+        clock: Mutex(Clock()),
     )
     mut ver := ver0
     # A head read when a reload had just happened, for the next round.
@@ -1198,6 +1199,8 @@ struct On
     tls_ver str
     client str
     here str
+    ## The `Date` value of the connection's HTTP/2 replies, made once a second.
+    clock Mutex[Clock]
 
 ## Answers requests with one configuration, `live`. True when a reload
 ## happened: the head already read is in `next`, for a round with the new
@@ -1438,6 +1441,7 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str, ver int,
         tls_ver: tls_ver,
         client: if tls_ver == "" then "" else conn.client_name(),
         here: conn.local(),
+        clock: Mutex(Clock()),
     )
     # Each stream reads the configuration and its context in place
     # (`Live.ctxs`); a stream after a reload takes the new ones.
@@ -1463,7 +1467,7 @@ fn local_addr(here str, bind str, port int) str
 
 fn h2_stream(s http2.Stream, index int, sh Shared, peer str, tls_ver str, client str, here str)
     live := sh.live.get()
-    on := On(peer: peer, tls_ver: tls_ver, client: client, here: here)
+    on := On(peer: peer, tls_ver: tls_ver, client: client, here: here, clock: Mutex(Clock()))
     h2_answer(s, index, sh, on, live, live.ctxs[index])
 
 ## A stream of a connection that copied the configuration of version
@@ -1481,7 +1485,7 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
     mut authority := ""
     mut headers := List[msg.Header]()
     if s.protocol != "" and s.protocol != "websocket"
-        h2_send(s, method, msg.error_page(501))
+        h2_send(s, on, method, msg.error_page(501))
         return
     for f in s.fields
         if f.name == ":method"
@@ -1495,15 +1499,15 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
     if authority != "" and not headers.any(|h| h.name == "host")
         headers.push(msg.Header(name: "host", value: authority))
     if too := http1.fields_over(headers, live.limits)
-        h2_send(s, method, msg.error_page(too.status))
+        h2_send(s, on, method, msg.error_page(too.status))
         return
     q := target.find("?")
     raw_path := if q == none then target else target.slice(0, q else 0)
     path := http1.normalize(raw_path) else err
-        h2_send(s, method, msg.error_page(400))
+        h2_send(s, on, method, msg.error_page(400))
         return
     host := http1.host_name(if authority != "" then authority else (headers.find(|h| h.name == "host") else msg.Header(name: "", value: "")).value) else err
-        h2_send(s, method, msg.error_page(400))
+        h2_send(s, on, method, msg.error_page(400))
         return
     mut req := msg.Request(
         method: method,
@@ -1533,31 +1537,39 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
         sh.inflight.add(1)
         reply := ws_reply(answer(ctx, req, t))
         sh.inflight.add(-1)
-        h2_websocket(s, sh, live, t, req, reply)
+        h2_websocket(s, on, sh, live, t, req, reply)
         return
     body := s.read_all() else err
         return
     if body.len() > max_body(t, live)
-        h2_send(s, method, msg.error_page(413))
+        h2_send(s, on, method, msg.error_page(413))
         return
     req.body = body
     sh.inflight.add(1)
     mut reply := answer(ctx, req, t)
     if alt := alt_svc(ctx.port)
         reply.headers.push(alt)
-    sent := h2_send(s, method, reply)
+    sent := h2_send(s, on, method, reply)
     sh.inflight.add(-1)
     log_one(sh, live, t, req, reply, sent)
 
 ## Answers an extended CONNECT for a WebSocket: with a tunnel, `200` and
 ## then the stream carried to the backend (std.net.http2.18) while the
 ## connection serves its other streams; logged when the tunnel ends.
-fn h2_websocket(s http2.Stream, sh Shared, live Live, t Target, req msg.Request, reply msg.Reply)
+fn h2_websocket(
+    s http2.Stream,
+    on On,
+    sh Shared,
+    live Live,
+    t Target,
+    req msg.Request,
+    reply msg.Reply,
+)
     tun := reply.tunnel else
-        sent := h2_send(s, req.method, reply)
+        sent := h2_send(s, on, req.method, reply)
         log_one(sh, live, t, req, reply, sent)
         return
-    s.respond_fields(200, h2_reply_fields(reply)) else
+    s.respond_fields(200, h2_reply_fields(reply, on)) else
         drop_tunnel(tun)
         log_one(sh, live, t, req, reply, 0)
         return
@@ -1593,11 +1605,16 @@ fn ws_ended(
     log_one(sh, live, t, req, reply, sent)
 
 ## The header fields of a reply over HTTP/2, a repeated name (`set-cookie`) as fields of its own.
-fn h2_reply_fields(r msg.Reply) List[http2.Field]
+fn h2_reply_fields(r msg.Reply, on On) List[http2.Field]
     mut fs := List[http2.Field]()
     fs.reserve(r.headers.len() + 2)
     fs.push(http2.Field(name: "server", value: "allium"))
-    fs.push(http2.Field(name: "date", value: msg.http_date(time.now_ms())))
+    now := time.now_ms()
+    mut date := ""
+    with on.clock as mut c
+        tick(mut c, now)
+        date = c.date
+    fs.push(http2.Field(name: "date", value: date))
     for h in r.headers
         # Allium's own `server` and `date` stand; a backend's are left out.
         if h.name == "connection"
@@ -1610,8 +1627,8 @@ fn h2_reply_fields(r msg.Reply) List[http2.Field]
     fs
 
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.
-fn h2_send(s http2.Stream, method str, r msg.Reply) int
-    fs := h2_reply_fields(r)
+fn h2_send(s http2.Stream, on On, method str, r msg.Reply) int
+    fs := h2_reply_fields(r, on)
     skip := msg.bodiless(method, r.status)
     if tr := r.trailers
         # The trailers are known once the body has passed (gRPC).
