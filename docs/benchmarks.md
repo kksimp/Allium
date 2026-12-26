@@ -643,9 +643,29 @@ What changed:
   request's headers are decoded into the list the request keeps.
 
 One of 25 runs of the new build was much slower than the others, at 56,000
-requests per second. It did not happen again in 24 more runs. Builds from
-before this change had shown the same on 23 December (30,000 to 68,000), so it
-is probably not new, but its cause is not known.
+requests per second. The next section says why.
+
+### HTTP/3 loops on threads of their own (cloud check, 2026-12-26)
+
+Each HTTP/3 port has one loop per worker thread. A task in AIL stays on the
+thread where it first waits, and one thread could start two loops before
+another looked for work. That thread then did all of the QUIC work and the
+others only answered requests, until the next restart. How often it happened,
+in 200 starts:
+
+| Worker threads | Before | After |
+|---|---:|---:|
+| 2 | 24% | 1% |
+| 4 | 88% | 2% |
+
+A loop now keeps its thread at the start until all of its port's loops have
+begun, for at most 100 ms. What is left comes from AIL's scheduler, which can
+leave two tasks queued together to one thread. With a trial fix there, it did
+not happen in 600 starts.
+
+With three threads, that fix and this change, HTTP/3 went from 174,500 to
+189,100 requests per second (medians of 12 runs of 5 s of each build in turn).
+With two threads the medians differ by less than the runs do.
 
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
