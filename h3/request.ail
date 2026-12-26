@@ -108,30 +108,56 @@ pub fn request_of(fields List[http2.Field]) msg.Request ! H3Error
         tls: true,
     )
 
-## The HEADERS frame of a reply with `status` and `headers` (hop-by-hop
-## fields left out, names lower case).
-pub fn reply_head(status int, headers List[msg.Header]) bytes
-    reply_frames(status, headers, b"")
-
-## The HEADERS frame of a reply, and its whole body in a DATA frame when
-## `body` is not empty.
-pub fn reply_frames(status int, headers List[msg.Header], body bytes) bytes
-    mut section := section_start()
-    put_field(mut section, ":status", "{status}")
+## The start of a reply: the HEADERS frame with
+## `status`, `server`, `date`, the `headers` that are neither of those two,
+## and `content-length` when `length` is not negative; then, when `body` is
+## not 0, the start of a DATA frame that takes that many bytes.
+pub fn answer_head(status int, date str, headers List[msg.Header], length int, body int) bytes
+    mut out := head_start(status)
+    put_field(mut out, "server", "allium")
+    put_field(mut out, "date", date)
     for h in headers
-        n := h.name.to_lower()
-        if not hop_by_hop(n)
-            put_field(mut section, n, h.value)
+        if h.name != "server" and h.name != "date"
+            put_header(mut out, h)
+    if length >= 0
+        put_field(mut out, "content-length", "{length}")
+    head_end(mut out)
+    if body > 0
+        quic.put_varint(mut out, 0)
+        quic.put_varint(mut out, body)
+    bytes.from_list(out)
+
+## A HEADERS frame being written: its type, two bytes for its length
+## (`head_end`), and its field section up to `:status`.
+fn head_start(status int) List[u8]
     mut out := List[u8]()
-    out.reserve(section.len() + 16)
-    quic.put_varint(mut out, 1)
-    quic.put_varint(mut out, section.len())
+    out.reserve(256)
+    out.push(1.to_u8())
+    for _ in 0..4
+        # The length, and an empty section prefix.
+        out.push(0.to_u8())
+    put_field(mut out, ":status", "{status}")
+    out
+
+## Appends `h` with its name in lower case, unless it is hop-by-hop.
+fn put_header(mut out List[u8], h msg.Header)
+    n := h.name.to_lower()
+    if not hop_by_hop(n)
+        put_field(mut out, n, h.value)
+
+## Writes the length of the HEADERS frame that is all of `out`: two bytes
+## take up to 16,383 (RFC 9000 16), and a longer section moves up for four.
+fn head_end(mut out List[u8])
+    n := out.len() - 3
+    if n < 16384
+        out[1] = (64 | (n >> 8)).to_u8()
+        out[2] = (n & 255).to_u8()
+        return
+    section := out[3..out.len()]
+    out.clear()
+    out.push(1.to_u8())
+    quic.put_varint(mut out, n)
     out.extend(section)
-    if body.len() == 0
-        return bytes.from_list(out)
-    quic.put_varint(mut out, 0)
-    quic.put_varint(mut out, body.len())
-    bytes.from_list(out).concat(body)
 
 @test fn h3_requests()
     got := request_of([
@@ -166,28 +192,41 @@ pub fn reply_frames(status int, headers List[msg.Header], body bytes) bytes
         return
     unreachable("accepted a request with no :path ({got.path})")
 
-@test fn h3_reply_with_its_body()
-    hs := [msg.Header(name: "content-length", value: "5")]
-    got := reply_frames(200, hs, b"hello")
-    want := reply_head(200, hs).concat(frame_bytes(H3Frame.Data(b"hello")))
-    assert_eq(got, want)
+@test fn h3_answer_with_its_body()
+    hs := [msg.Header(name: "server", value: "x"), msg.Header(name: "date", value: "never")]
+    mut buf := answer_head(200, "today", hs, 5, 5).concat(b"hello")
+    want := [(":status", "200"), ("server", "allium"), ("date", "today"), ("content-length", "5")]
+    assert_eq([(f.name, f.value) for f in head_fields(buf)], want)
+    # The DATA frame follows: type 0, length 5.
+    assert(buf.ends_with(b"\x00\x05hello"))
 
-@test fn h3_reply_head()
-    b := reply_head(200, [
-        msg.Header(name: "Content-Type", value: "text/plain"),
-        msg.Header(name: "connection", value: "close"),
-    ])
+## The fields of the HEADERS frame that `b` starts with.
+@allow("expr.match.3") fn head_fields(b bytes) List[http2.Field]
     got := next_frame(b) else err
         unreachable("{err}")
     pair := got else unreachable("incomplete")
     match pair.0
-        H3Frame.Headers(s) =>
-            fields := decode(s) else err
-                unreachable("{err}")
-            assert_eq(fields.len(), 2)
-            assert_eq((fields[1].name, fields[1].value), ("content-type", "text/plain"))
-        H3Frame.Data(_) | H3Frame.CancelPush(_) | H3Frame.Settings(_) | H3Frame.PushPromise(
-            _,
-            _,
-        ) | H3Frame.Goaway(_) | H3Frame.MaxPushId(_) | H3Frame.Unknown(_) =>
-            unreachable("not HEADERS")
+        H3Frame.Headers(s) => decode(s) else err
+            unreachable("{err}")
+        _ => unreachable("not HEADERS")
+
+## Sections on both sides of the two-byte length read back whole.
+@test fn h3_answer_head_lengths()
+    for n in [1, 100, 16000, 16300, 16384, 20000]
+        b := answer_head(200, "d", [msg.Header(name: "x-long", value: "a".repeat(n))], -1, 0)
+        assert_eq(head_fields(b)[3].value.len(), n)
+
+@test fn h3_answer_head_names()
+    b := answer_head(
+        200,
+        "d",
+        [
+            msg.Header(name: "Content-Type", value: "text/plain"),
+            msg.Header(name: "connection", value: "close"),
+        ],
+        -1,
+        0,
+    )
+    fields := head_fields(b)
+    assert_eq(fields.len(), 4)
+    assert_eq((fields[3].name, fields[3].value), ("content-type", "text/plain"))
