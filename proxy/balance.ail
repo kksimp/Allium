@@ -15,6 +15,10 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
     if g.backends.len() == 1 and pool.calm.load() and not g.backends[0].backup
         if tried.len() == 0
             return g.backends[0]
+    if g.alike and tried.len() == 0 and pool.calm.load()
+        at := least_even(pool, g)
+        if at >= 0
+            return g.backends[at]
     now := time.now_ms()
     # One lock for the whole choice: the shared stats are read and, for
     # round-robin, updated in place. The in-flight counts kept outside the
@@ -33,6 +37,35 @@ pub fn choose(pool Pool, g Group, req msg.Request, tried List[str]) Backend?
     if i < 0
         return none
     g.backends[i]
+
+## Whether `least-conn` over `backends` may go by their requests in flight
+## alone while all are up: they weigh the same, none is a backup, and no
+## option makes one differ (`sticky`, `slow_start`).
+fn alike(backends List[Backend], opts List[config.Setting]) bool
+    policy_of(opts).0 == "least-conn"
+        and backends.all(|b| not b.backup and b.weight == backends[0].weight)
+        and config.find(opts, "sticky") == none
+        and ramp_of(opts) == 0
+
+## The backend of `g` with the fewest requests in flight, without the stats
+## lock, for backends that are all up and alike; -1 when one has no count of
+## its own. The search starts one further each time, so equal backends take
+## turns.
+fn least_even(pool Pool, g Group) int
+    n := g.backends.len()
+    from := pool.turn.add(1).bit_and(1048575) % n
+    mut best := -1
+    mut few := 0
+    for k in 0..n
+        at := if from + k < n then from + k else from + k - n
+        slot := g.backends[at].slot
+        if slot < 0
+            return -1
+        busy := pool.active[slot].load()
+        if best < 0 or busy < few
+            best = at
+            few = busy
+    best
 
 ## The index of the backend to use, or -1; `m` is the locked stats.
 fn pick(mut m Map[str, Stat], g Group, req msg.Request, tried List[str], now int) int
@@ -170,3 +203,41 @@ fn fnv(s str) int
     for c in s.to_bytes()
         h = (h ^ c.to_int()).wrapping_mul(1099511628211)
     h & 9223372036854775807
+
+@test fn even_backends_need_no_lock()
+    mut pool := new_pool(route.Plan())
+    mut g := Group(name: "", backends: [], opts: [], policy: ("least-conn", ""), alike: true)
+    for i in 0..3
+        t := config.Target(host: "b{i}", port: 1)
+        g.backends.push(Backend(target: t, key: "b{i}", slot: i))
+        pool.active.push(Atomic(0))
+    req := msg.Request(method: "GET", target: "/", path: "/", query: "", version: "HTTP/1.1")
+    # Idle backends take turns; then the one with the fewest requests is picked.
+    mut seen := Set[str]()
+    for _ in 0..3
+        b := choose(pool, g, req, []) else continue
+        seen.add(b.key)
+    assert_eq(seen.len(), 3)
+    pool.active[0].store(2)
+    pool.active[1].store(1)
+    pool.active[2].store(3)
+    for _ in 0..4
+        assert_eq((choose(pool, g, req, []) else g.backends[0]).key, "b1")
+    # Once one is down the state of each counts again.
+    with pool.stats as mut m
+        m["b1"] = Stat(healthy: false)
+    pool.calm.store(false)
+    assert_eq((choose(pool, g, req, []) else g.backends[1]).key, "b0")
+    # A weight, a backup or slow start makes backends differ.
+    assert(not alike(g.backends, []))
+    least := config.Setting(
+        name: "balance",
+        values: {"policy": config.Value.Text("least-conn")},
+        at: config.Pos(line: 1, col: 1),
+    )
+    assert(alike(g.backends, [least]))
+    g.backends[2].weight = 2
+    assert(not alike(g.backends, [least]))
+    g.backends[2].weight = 1
+    g.backends[2].backup = true
+    assert(not alike(g.backends, [least]))

@@ -215,6 +215,7 @@ fn scrape(conn net.Conn, sh Shared)
         groups: Mutex(Map[str, proxy.GroupStat]()),
         found: Mutex(Map[str, List[config.Server]]()),
         calm: Atomic(true),
+        turn: Atomic(0),
         hushed: Atomic(true),
     )
     text := render(m, 2, 1, pool)

@@ -386,6 +386,27 @@ differ from that table in both directions, so a share depends on the host as
 well as on the version. On rows 3 and 11 the load generator was at its limit
 with nginx, so nginx could be faster than shown.
 
+### Balancing and the proxy with less work per request (cloud check, 2026-12-26)
+
+Allium before and after the changes below, run in turn on one 4-core cloud host
+with two server cores, medians of eight 10-second runs
+([all runs](../bench/results/2026-12-26-cloud-proxy-choice/README.md)):
+
+| Row | Before | After | Change |
+|---|---:|---:|---:|
+| 3, reverse proxy | 69,605 req/s, 28.6 µs | 72,601 req/s, 27.4 µs | 4% more requests |
+| 11, least-connections balancing | 66,294 req/s, 30.1 µs | 72,774 req/s, 27.4 µs | 10% more requests |
+
+- `least-conn` over backends of equal weight takes no lock while all of them
+  are up. It compares the requests in flight, and equal backends take turns.
+- A backend's reply head is checked and split in one pass over its bytes
+  instead of three.
+- The `date` header of HTTP/2 replies is made once per second for each
+  connection. HTTP/2 did not change by more than the runs vary.
+
+Balancing now costs about as much as proxying to one backend. More than half
+of what is left is the kernel sending and waking the backend and the client.
+
 ### HTTP/2 with whole replies, and the proxy rows again (cloud check, 2026-12-23)
 
 Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,

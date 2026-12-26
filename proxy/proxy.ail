@@ -51,6 +51,8 @@ pub struct Backend
     ## The idle-pool key: `key`, plus the TLS settings for a TLS backend, so
     ## two proxies to one address with different checks share no connection.
     pub pool str = ""
+    ## Where its count is in `Pool.active`, or -1 when it has none there.
+    pub slot int = -1
 
 ## The live state of one backend, shared by every connection.
 pub struct Stat
@@ -117,6 +119,8 @@ pub struct Pool
     ## clear those (`note_answer`), and a group of one backend needs no
     ## choice (`choose`). It changes only under the stats lock.
     pub calm Atomic[bool]
+    ## Where `least_even` starts looking, a step on for each request.
+    pub turn Atomic[int]
     ## False once a group has logged a line (`say_group`), so a request
     ## looks at `groups` only after something went wrong.
     pub hushed Atomic[bool]
@@ -148,6 +152,7 @@ pub fn new_pool(plan route.Plan) Pool
         groups: Mutex(Map[str, GroupStat]()),
         found: Mutex(Map[str, List[config.Server]]()),
         calm: Atomic(true),
+        turn: Atomic(0),
         hushed: Atomic(true),
     )
     for r in plan.routes
@@ -184,11 +189,12 @@ fn cache_groups(mut p Pool, list List[config.Setting])
             k := pos_key(st.at)
             if not p.gidx.contains(k)
                 p.gidx[k] = p.gtab.len()
-                g := group_of(p, st)
-                for b in g.backends
+                mut g := group_of(p, st)
+                for mut b in g.backends
                     if not p.aidx.contains(b.key)
                         p.aidx[b.key] = p.active.len()
                         p.active.push(Atomic(0))
+                    b.slot = p.aidx.get(b.key) else -1
                 p.gtab.push(g)
                 p.gsrc.push(st)
         cache_groups(mut p, st.children)
@@ -239,6 +245,9 @@ pub struct Group
     pub policy(str, str) = ("round-robin", "")
     ## The reply header with a backend's load (`load_header_of`), or "".
     pub load_from str = ""
+    ## Whether requests may be spread by their number alone (`even`): the
+    ## policy is `least-conn` and no backend differs from another.
+    pub alike bool = false
 
 ## The group for a `proxy` setting.
 @allow("expr.match.3") pub fn group_of(pool Pool, h config.Setting) Group
@@ -286,6 +295,7 @@ pub struct Group
         opts: opts,
         policy: policy_of(opts),
         load_from: load_header_of(opts) else "",
+        alike: alike(backends, opts),
     )
 
 ## Sends `req` to the backends of proxy setting `h`, with `s` the settings
@@ -875,6 +885,9 @@ fn body_done(pool Pool, b Backend, st ref Up, ok bool)
 
 ## Counts a request in flight to `b` (for least-conn).
 fn begin(pool Pool, b Backend)
+    if b.slot >= 0
+        pool.active[b.slot].add(1)
+        return
     if i := pool.aidx.get(b.key)
         pool.active[i].add(1)
         return
@@ -884,6 +897,9 @@ fn begin(pool Pool, b Backend)
         m[b.key].active += 1
 
 fn end(pool Pool, b Backend)
+    if b.slot >= 0
+        pool.active[b.slot].add(-1)
+        return
     if i := pool.aidx.get(b.key)
         pool.active[i].add(-1)
         return
