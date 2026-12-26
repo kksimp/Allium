@@ -178,7 +178,7 @@ fn fetch_ocsp(url str, request bytes) bytes ! Fail
     path := if slash < rest.len() then rest.slice(slash) else "/"
     colon := hostport.rfind(":")
     host := if c := colon then hostport.slice(0, c) else hostport
-    port := if c := colon then hostport.slice(c + 1).to_int() else 80 else 80
+    port := if c := colon then (hostport.slice(c + 1).to_int() else 80) else 80
     conn := net.connect_within(host, port, 10000) else err
         return Fail(msg: "can't reach {url}: {err}")
     defer conn.close()

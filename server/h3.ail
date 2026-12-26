@@ -120,6 +120,8 @@ struct H3Replies
     seen Atomic[int]
     ## A reply was left without waking the loop.
     owed Atomic[bool]
+    ## The loop has ended: it takes no more replies.
+    over Atomic[bool]
 
 fn h3_replies() H3Replies
     H3Replies(
@@ -129,6 +131,7 @@ fn h3_replies() H3Replies
         fresh: Atomic(0),
         seen: Atomic(0),
         owed: Atomic(false),
+        over: Atomic(false),
     )
 
 fn H3Replies.send(self, piece H3Out)
@@ -190,8 +193,9 @@ struct H3Tun
     half bool = false
     ## Bytes sent to the client, with the backend's first bytes.
     down int
-    ## Runs once the tunnel has ended, with `down`.
-    done fn(int)
+    ## Takes `down` once the tunnel has ended: the request's task waits for
+    ## it (`ws_carried`).
+    ended Channel[int]
 
 ## A request stream being read.
 struct H3Req
@@ -462,6 +466,12 @@ fn h3_loop(
                 ws_drop(tun)
     if draining
         sh.inflight.add(-1)
+    # A tunnel that came too late for the loop: its task waits for the end.
+    out.over.store(true)
+    while true
+        late := out.ch.try_recv() else break
+        if tun := late.tun
+            ws_drop(tun)
     g.wait_all() else return
 
 fn no_datagram() net.Datagram?
@@ -1036,15 +1046,25 @@ fn h3_ws(fields List[http2.Field], peer str, index int, sh Shared, sink H3Sink)
     out.send(H3Out(conn: key, id: id, data: h3.reply_head(200, hs), fin: false))
     h3_data(out, key, id, tun.early)
     tun.conn.set_timeout(H3_WS_WRITE_MS)
+    ended := Channel[int](1)
     carried := H3Tun(
         id: id,
         conn: tun.conn,
         idle_ms: tun.idle_ms,
         last: time.mono_ns() / 1000000,
         down: tun.early.len(),
-        done: |down| ws_ended(sh, live, t, req, reply, tun, down),
+        ended: ended,
     )
     out.send(H3Out(conn: key, id: id, data: b"", fin: false, tun: carried))
+    # The request and its reply stay with this task, which logs them once
+    # the loop has carried the tunnel to its end. A loop that had ended
+    # before may not have seen the tunnel, so then nothing waits for it.
+    if out.over.load()
+        tun.conn.close()
+        ws_ended(sh, live, t, req, reply, tun, tun.early.len())
+        return
+    down := ended.recv() else tun.early.len()
+    ws_ended(sh, live, t, req, reply, tun, down)
 
 ## The loop takes WebSocket `tun` over; what the client sent meanwhile
 ## goes to the backend first.
@@ -1106,8 +1126,7 @@ fn ws_end(mut hc H3Conn, id int, fin bool)
 
 fn ws_drop(tun H3Tun)
     tun.conn.close()
-    done := tun.done
-    done(tun.down)
+    tun.ended.send(tun.down)
 
 ## Carries the WebSockets of `hc` from their backends to the client: what
 ## is ready now, without waiting (std.net.117), and the idle ones end.

@@ -259,6 +259,38 @@ transcript as it grows and computes X25519 in 51-bit limbs. Keep-alive
 requests are about 5% cheaper. With the 128 MB heap goal that `allium run`
 sets, peak memory stays between 130 and 160 MB in these runs.
 
+### Plain HTTP and TLS on AIL main 2a9be56c (cloud check, 2026-12-26)
+
+For each file sent over TLS, AIL read the file into new memory and encrypted it into more
+new memory, which is not in the processor's cache. AIL main 2a9be56c keeps two buffers per
+worker thread and uses them again ([kksimp/ail#3220](https://github.com/kksimp/ail/pull/3220)).
+Requests per second, medians of 8 rounds in turn on one 4-core cloud host with AES-NI and
+VAES ([all runs](../bench/results/2026-12-26-cloud-2a9be56c/README.md)); "Before" is Allium
+on AIL main c914473b:
+
+| Server cores and file | nginx | Before | Now | Now, of nginx | CPU per request (lower in) |
+|---|---:|---:|---:|---:|---:|
+| Plain, one core, 1 KB | 98,536 | 107,594 | 104,528 | 106% | -2% (4 of 8) |
+| Plain, one core, 1 KB, new connection per request | 53,572 | 50,579 | 50,038 | 93% | +0% (3 of 8) |
+| Plain, one core, 16 KB | 97,608 | 91,482 | 96,742 | 99% | -11% (6 of 8) |
+| Plain, one core, 100 KB | 45,850 | 50,912 | 53,644 | 117% | -6% (6 of 8) |
+| Plain, two cores, 1 KB | 233,069 | 232,773 | 235,289 | 101% | -1% (5 of 8) |
+| Plain, two cores, 100 KB | 110,766 | 104,701 | 105,064 | 95% | +1% (2 of 8) |
+| TLS, one core, 1 KB | 72,804 | 83,142 | 87,417 | 120% | -6% (6 of 8) |
+| TLS, one core, 1 KB, new connection per request | 5,070 | 6,106 | 5,916 | 117% | +4% (3 of 8) |
+| TLS, one core, 16 KB | 57,857 | 59,659 | 71,356 | 123% | -16% (7 of 8) |
+| TLS, one core, 100 KB | 15,944 | 13,220 | 21,230 | 133% | -39% (8 of 8) |
+| TLS, one core, 1 MB | 1,666 | 1,722 | 2,264 | 136% | -24% (8 of 8) |
+| TLS, two cores, 1 KB | 183,872 | 209,193 | 205,196 | 112% | -1% (4 of 8) |
+| TLS, two cores, 100 KB | 30,832 | 25,408 | 35,812 | 116% | -30% (8 of 8) |
+
+- Allium answers more requests per second than nginx in every TLS case measured here. 100 KB
+  files, the widest gap until now, went from 83% of nginx to 133% on one core.
+- Plain HTTP does not depend on this change. Allium is between 93% and 117% of nginx: behind
+  it with a new connection per request and with 100 KB files on two cores, and about level
+  or ahead in the other cases.
+- These are short runs on a shared cloud host. They do not replace [the gate run](#the-gate-run).
+
 ### State kept per worker thread (cloud check, 2026-12-23)
 
 With a second server core Allium gained less than nginx: on every request each core wrote to
@@ -288,7 +320,8 @@ AIL main 26bf1fb1:
   Allium than for nginx: the plain 1 KB row reads 83% of nginx here and 98% on a quieter host
   [the same day](#plain-http-and-tls-on-ail-main-b24eb0c8-cloud-check-2026-12-23), and that
   morning's build was as slow when run again on this host.
-- 100 KB files over TLS remain the widest gap that both hosts show.
+- 100 KB files over TLS were the widest gap that both hosts showed. It has since been
+  [closed](#plain-http-and-tls-on-ail-main-2a9be56c-cloud-check-2026-12-26).
 
 ### Plain HTTP and TLS on AIL main b24eb0c8 (cloud check, 2026-12-23)
 
