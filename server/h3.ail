@@ -70,6 +70,9 @@ H3_GATHER_MS := 1
 ## Without it a loop runs ahead of its tasks under load, thousands of
 ## requests are half done at once, and each costs more.
 H3_FRESH := 64
+## The longest a port's loops hold their threads at the start so that each
+## begins on its own (`h3_place`), in milliseconds.
+H3_PLACE_MS := 100
 ## The most datagrams, and replies, a loop takes before it sends.
 H3_BATCH := 64
 
@@ -303,6 +306,7 @@ fn h3_start(u net.Udp, l net.Listener, index int, sh Shared, g TaskGroup)
     n := h3_loops()
     running := Atomic(n)
     broken := Atomic(false)
+    begun := Atomic(0)
     # Every loop can check the tokens and make the resets of the others.
     tokens := quic.token_key()
     mut ins := List[Channel[net.Datagram]]()
@@ -319,8 +323,24 @@ fn h3_start(u net.Udp, l net.Listener, index int, sh Shared, g TaskGroup)
             tokens,
             running,
             broken,
+            begun,
         ))
+    # Another port's loops would need the threads these hold.
+    began := time.mono_ns()
+    while begun.load() < n and time.since_ms(began) < H3_PLACE_MS
+        time.sleep_ms(1)
     g.add(spawn h3_reader(u, ins, running, broken))
+
+## Keeps a loop on its thread until all `n` of the port's loops have begun.
+## A task goes on for good on the thread where it first waits, and one thread
+## can start several of them before the others look for work. Loops that share
+## a thread leave the other threads only request tasks, and every request
+## then moves between two cores.
+fn h3_place(begun Atomic[int], n int)
+    begun.add(1)
+    began := time.mono_ns()
+    while begun.load() < n and time.since_ms(began) < H3_PLACE_MS
+        continue
 
 ## Hands each datagram on `u` to its loop, until every loop has ended. When
 ## the socket fails, `broken` tells the loops to end.
@@ -353,8 +373,10 @@ fn h3_loop(
     tokens quic.TokenKey,
     running Atomic[int],
     broken Atomic[bool],
+    begun Atomic[int],
 )
     defer running.add(-1)
+    h3_place(begun, lane.n)
     mut conns := Map[str, H3Conn]()
     # Other ids that lead to a connection: the one a client's first Initial
     # was sent to (a resent Initial still carries it), and the spare ids
