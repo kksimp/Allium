@@ -198,7 +198,7 @@ start_upstream() {
 # Builds an AIL program of this checkout once, as tools/test.sh would: ail_bin NAME SOURCE prints .build/NAME.
 ail_bin() {
     local bin="$root/.build/$1" ail
-    if [ ! -x "$bin" ]; then
+    if [ ! -x "$bin" ] || [ -n "$(find "$root" -path "$root/.build" -prune -o \( -name '*.ail' -o -name .ail-version \) -newer "$bin" -print -quit)" ]; then
         ail="$("$root/tools/ail.sh" --path)" && mkdir -p "$root/.build" && (cd "$root" && "$ail" build "$2" -o ".build/$1") >&2 || return 1
     fi
     echo "$bin"
