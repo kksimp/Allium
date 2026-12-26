@@ -366,6 +366,13 @@ The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
 client. The [admin API](admin-api.md) purges entries by key or prefix.
 
+A busy hit of up to 64 KB is sent again without another lookup, for at most a second at a
+time: until its `Age` goes up, it is no longer fresh, or anything is purged. This needs a site
+whose routes are chosen by path alone and use only `cache` (with `size`, `ttl`, `stale` or
+`coalesce`), `proxy` and the settings that static files allow (see
+[the open-file cache](#the-open-file-cache)); a request with a range, a condition or an upgrade, and a reply with
+`Vary`, always take the lookup. The replies sent are the same.
+
 `disk PATH [max SIZE]` in a `cache` block also keeps replies in files under
 `PATH` (1 GiB at most by default), so they outlive a restart and the cache
 can hold more than its memory `size`. A memory miss looks on disk, and a
@@ -511,12 +518,15 @@ again with the current `Date` to the next plain `GET` for the path (one that kee
 connection open and one that closes it are kept apart). This needs a site that only
 serves files: every route has `files` (without a block of its own) and is chosen by its
 path, and the settings are among `root`, `index`, `media_type`, `default_media_type`,
-`max_body`, `read_timeout`, `log`, `tls` and `http2`. Any other setting, a `when` route,
+`max_body`, `read_timeout`, `log`, `tls`, `http2`, `http3`, `http3_retry`,
+`http3_early_data` and `http3_congestion`. Any other setting, a `when` route,
 and a request with a range, a condition (`If-None-Match` and the like) or an upgrade take
 the usual way, with the same reply. For a larger file only the head of the reply is kept: the
 file is still looked up and opened for every request, and one whose size or modification
 time changed takes the usual way. Each worker thread keeps its own replies, so cores do
 not wait for one another, and up to 32 MiB of them are kept per port.
+Over HTTP/3 the same sites keep replies for files of up to 64 KB, by the same rules. Such a
+reply is sent by the task that reads the connection, with no task of its own for the request.
 `allium_ready_replies_total` counts the requests answered so.
 
 `try` lists paths to test in order; the first that names an existing file (or,
@@ -906,7 +916,7 @@ authenticated, and it names every site and backend.
 | `allium_request_duration_seconds` | histogram | `site` |
 | `allium_response_bytes_total` | counter | `site` |
 | `allium_requests_in_flight` | gauge | |
-| `allium_ready_replies_total` | counter | static files answered with a kept reply or a kept head |
+| `allium_ready_replies_total` | counter | static files and cache hits answered with a kept reply or a kept head |
 | `allium_upstream_up` | gauge | `backend`: 0 while it is marked down or failing health checks |
 | `allium_upstream_active_requests` | gauge | `backend` |
 | `allium_upstream_failures` | gauge | `backend`: failures in a row |

@@ -225,6 +225,11 @@ pub struct Reply
     pub file_at int = 0
     ## The modification time its headers were made from, in milliseconds.
     pub file_mtime int = 0
+    ## Set on a response-cache hit that a plain `GET` for the same host and
+    ## target may be sent again as it is, without another lookup: until when,
+    ## in milliseconds since 1970, and the cache's `changes` when it was read.
+    pub again_until int = 0
+    pub again_at int = 0
 
 ## A reply with a text body.
 pub fn text(status int, body str) Reply

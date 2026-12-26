@@ -642,6 +642,24 @@ Requests per second, medians of 6 to 8 rounds in turn on one 4-core cloud host
 The plain rows compare Allium without and with the new short path, the TLS rows the same
 Allium, short path included, without and with the AIL change.
 
+### The short path over HTTP/3 and for cache hits (cloud check, 2026-12-26)
+
+Small static files over HTTP/3, and busy cache hits, now take the short path that small
+static files over HTTP/1.1 had: the reply is kept as the bytes that were sent. Rows 8 and 9 on
+one 4-core cloud host with two server cores, requests per second
+([all runs](../bench/results/2026-12-26-cloud-ready/README.md)):
+
+| Row | nginx | Allium before | Allium after | After, share of nginx |
+|---|---:|---:|---:|---:|
+| 8, HTTP/3, 1 KB file | 240,738 | 95,418 | 145,225 | 60% |
+| 9, cache hit, 1 KB | 164,628 | 71,045 | 151,713 | 92% |
+
+The server uses about a third less CPU per HTTP/3 request, and about half for a cache hit.
+Over HTTP/3 the loop that reads the connection sends such a reply itself; it started a task
+for each request before. A cache hit is sent again without a lookup for at most a second at a
+time ([Caching](serving.md#caching)), so the gain is for objects asked for more than once a
+second; others are looked up as before.
+
 ### HTTP/3 replies with fewer copies (cloud check, 2026-12-26)
 
 Answering a 1 KB file over HTTP/3 allocated 12.2 KB in 136 pieces. It now takes

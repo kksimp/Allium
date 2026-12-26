@@ -1,0 +1,1 @@
+Proxy cache hit, 1 KB object, 256 connections

@@ -1183,6 +1183,8 @@ if command -v python3 >/dev/null; then
     code "http://127.0.0.1:$((rs + 1))/" >/dev/null
     expect "short path for static files" "$(python3 tests/e2e/ready.py "$rs" $((rs + 1)) $((rs + 2)) "$work/ready" "$work/logs/ready0.log" "$work/logs/ready1.log" 2>&1 | tail -1 | cut -c1-600 | sed 's/^same [0-9]*$/same/')" "same"
     kill "$rpid"
+    # The same for cache hits: right until they expire or are purged.
+    expect "short path for cache hits" "$(python3 tests/e2e/ready_cache.py "$work" .build/allium $((rs + 3)) $((rs + 4)) $((rs + 5)) 2>&1 | tail -1 | cut -c1-600)" "same"
 fi
 
 # allium stop: the server finishes and exits.

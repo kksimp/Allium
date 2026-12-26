@@ -35,6 +35,19 @@ printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_re
 # The third port takes requests in 0-RTT.
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_early_data on\n    /hello\n        respond 200 "hello early"\n    /early-data\n        proxy -> 127.0.0.1:%s\n    /too-early\n        proxy -> 127.0.0.1:%s\n' \
     "$early_port" "$work" "$work" "$back" "$back" >> "$work/allium.conf"
+# The fourth and fifth serve the same files, one by the short path for static
+# files and one by the full path (tests/h3/ready.py).
+short_port=$((port + 4)); full_port=$((port + 5)); metrics_port=$((port + 6))
+mkdir -p "$work/ready/sub"
+echo home > "$work/ready/index.html"; echo sub > "$work/ready/sub/index.html"
+head -c 700 /dev/urandom > "$work/ready/a.bin"; head -c 100000 /dev/urandom > "$work/ready/large.bin"
+echo '{}' > "$work/ready/x.json"; echo s > "$work/ready/sp ace.txt"; : > "$work/ready/empty.txt"
+for p in "$short_port" "$full_port"; do
+    printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    root %s/ready\n    files\n    log %s/ready%s.log format json\n' \
+        "$p" "$work" "$work" "$work" "$work" "$p" >> "$work/allium.conf"
+done
+echo '    compress off' >> "$work/allium.conf"
+printf 'global\n    metrics 127.0.0.1:%s\n' "$metrics_port" >> "$work/allium.conf"
 "$work/backend" one "127.0.0.1:$back" & bpid=$!
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; kill "$bpid" 2>/dev/null; rm -rf "$work"' EXIT
 "$work/allium" run "$work/allium.conf" 2> "$work/allium.err" & pid=$!
@@ -57,6 +70,8 @@ check "websocket" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ws.py "$port
 for _ in $(seq 20); do [ -s "$work/ws.log" ] && break; sleep 0.1; done
 check "websocket logged" "$(python3 -c 'import json, sys
 for l in open(sys.argv[1]): d = json.loads(l); print(d["uri"], d["status"], d["bytes"], d["upstream"] != "")' "$work/ws.log" 2>&1)" "/ws 200 31 True"
+check "short path for static files" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ready.py "$short_port" "$full_port" "$metrics_port" \
+    "$work/cert.pem" "$work/ready" "$work/ready$short_port.log" "$work/ready$full_port.log" 2>&1 | tail -1 | cut -c1-900)" "same"
 # A 300 KB body arrives over many packets and is read as it comes.
 check "POST body" "$(client --post 300000 /hello)" "200 13 hello over h3"
 check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 404 "

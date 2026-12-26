@@ -127,9 +127,12 @@ struct H3Replies
     owed Atomic[bool]
     ## The loop has ended: it takes no more replies.
     over Atomic[bool]
+    ## Which of the port's loops it is.
+    loop int
 
-fn h3_replies() H3Replies
+fn h3_replies(loop int) H3Replies
     H3Replies(
+        loop: loop,
         ch: Channel[H3Out](1024),
         wake: Channel[bool](1),
         busy: Atomic(0),
@@ -382,7 +385,7 @@ fn h3_loop(
     # was sent to (a resent Initial still carries it), and the spare ids
     # Allium gave the client.
     mut first_ids := Map[str, str]()
-    out := h3_replies()
+    out := h3_replies(lane.at)
     g := TaskGroup()
     retry_all := sh.live.get().plan.ports[index].http3_retry
     # The configuration is copied once here, and again after a reload, not
@@ -566,10 +569,7 @@ fn h3_credit(mut hc H3Conn, id int) Channel[bool]
 ## Where the task that answers stream `id` of `hc` puts its reply. The date
 ## is written once a second for each connection, not for every reply.
 fn h3_sink(mut hc H3Conn, id int, key str, out H3Replies) H3Sink
-    now := time.now_ms()
-    if now / 1000 != hc.date_s
-        hc.date_s = now / 1000
-        hc.date = msg.http_date(now)
+    h3_date(mut hc)
     H3Sink(
         out: out,
         key: key,
@@ -579,6 +579,13 @@ fn h3_sink(mut hc H3Conn, id int, key str, out H3Replies) H3Sink
         date: hc.date,
         date_s: hc.date_s,
     )
+
+## Makes `hc.date` that of this second.
+fn h3_date(mut hc H3Conn)
+    now := time.now_ms()
+    if now / 1000 != hc.date_s
+        hc.date_s = now / 1000
+        hc.date = msg.http_date(now)
 
 ## The `Date` for a reply sent now.
 fn H3Sink.date_now(self) str
@@ -914,6 +921,17 @@ fn h3_read(
             hc.q.close(h3.H3_MESSAGE_ERROR, "a request stream with no HEADERS")
             return
         r.sent = true
+        if hc.q.done and not hc.bodies.contains(id)
+            # A file answered a moment ago goes out with no task of its own
+            # (server/ready.ail).
+            h3_date(mut hc)
+            if ready := h3_ready(r.fields, hc.q.peer, index, sh, env.live, hc.date, out.loop)
+                head, whole := ready
+                hc.q.send(id, head, whole.len() == 0)
+                if whole.len() > 0
+                    hc.q.send(id, whole, true)
+                hc.reqs[id] = r
+                return
         hc.answers += 1
         body := hc.bodies.remove(id) else List[u8]()
         out.busy.add(1)
@@ -1291,6 +1309,12 @@ fn h3_answer(j H3Job, index int, sh Shared, live Live)
                 reply = msg.error_page(425)
     sent := h3_reply(sink, req.method, reply)
     sh.inflight.add(-1)
+    if t.site >= 0
+        and live.ctxs[index].ready[t.site].on
+        and body.len() == 0
+        and not own
+        and plain_fields(fields, live.ctxs[index])
+        keep_ready_h3(live.ctxs[index], t.site, req, t.chosen.id, reply, sink.date, sink.out.loop)
     log_one(sh, live, t, req, reply, sent)
 
 fn is_early(early Atomic[bool]?) bool
