@@ -107,6 +107,12 @@ pub struct Pool
     pub gtab List[Group] = []
     pub gsrc List[config.Setting] = []
     pub gidx Map[int, int] = {}
+    ## Whether `gsrc[i]` is the plan's only setting written at its place, so
+    ## that the place alone tells it (`cached_group`). A snippet used twice
+    ## with other values gives two settings at one place.
+    pub gsole List[bool] = []
+    ## The places (`pos_key`) of settings whose group is made per request.
+    pub varied List[int] = []
     ## Requests in flight to each backend of the cached groups, counted
     ## without the stats lock (`begin`, `end`). A backend of a group made
     ## per request counts in its `Stat` instead.
@@ -185,9 +191,12 @@ pub fn reloaded(old Pool, plan route.Plan) Pool
 ## changes as answers come, so it is made per request instead.
 fn cache_groups(mut p Pool, list List[config.Setting])
     for st in list
-        if HANDLERS.contains(st.name) and not discovers(p, st)
+        if HANDLERS.contains(st.name)
             k := pos_key(st.at)
-            if not p.gidx.contains(k)
+            if i := p.gidx.get(k)
+                if p.gsrc[i].at == st.at and p.gsrc[i] != st
+                    p.gsole[i] = false
+            elif not discovers(p, st)
                 p.gidx[k] = p.gtab.len()
                 mut g := group_of(p, st)
                 for mut b in g.backends
@@ -197,6 +206,9 @@ fn cache_groups(mut p Pool, list List[config.Setting])
                     b.slot = p.aidx.get(b.key) else -1
                 p.gtab.push(g)
                 p.gsrc.push(st)
+                p.gsole.push(not p.varied.contains(k))
+            else
+                p.varied.push(k)
         cache_groups(mut p, st.children)
 
 ## The settings whose backends form a group (`group_of`).
@@ -223,14 +235,14 @@ pub fn stream_requests_on(pool Pool, h config.Setting) bool
     false
 
 ## A number for where a setting was written: its line and column. Two
-## files can share one; `cached_group` compares the whole setting.
+## files can share one, which `cached_group` tells apart by the file.
 fn pos_key(at config.Pos) int
     at.line * 65536 + at.col
 
 ## The index in `pool.gtab` of the group made for `h`, or -1.
 fn cached_group(pool Pool, h config.Setting) int
     i := pool.gidx.get(pos_key(h.at)) else return -1
-    if pool.gsrc[i] != h
+    if pool.gsrc[i].at != h.at or not pool.gsole[i] and pool.gsrc[i] != h
         return -1
     i
 

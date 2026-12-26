@@ -241,3 +241,21 @@ fn fnv(s str) int
     g.backends[2].weight = 1
     g.backends[2].backup = true
     assert(not alike(g.backends, [least]))
+
+@test fn groups_are_found_by_place()
+    at := config.Pos(file: "a", line: 3, col: 5)
+    to := |port int| config.Setting(
+        name: "proxy",
+        values: {"to": config.Value.Dest(config.Target(host: "h", port: port))},
+        at: at,
+    )
+    one := new_pool(route.Plan(routes: [[to(1)], [to(1)]]))
+    assert_eq(cached_group(one, to(1)), 0)
+    # The same line and column in another file.
+    mut other := to(1)
+    other.at.file = "b"
+    assert_eq(cached_group(one, other), -1)
+    # A snippet used twice with other values: one place, two groups.
+    two := new_pool(route.Plan(routes: [[to(1)], [to(2)]]))
+    assert_eq(cached_group(two, to(1)), 0)
+    assert_eq(cached_group(two, to(2)), -1)
