@@ -27,8 +27,8 @@ port=$(( 20000 + RANDOM % 12000 ))
 back=$((port + 1))
 retry_port=$((port + 2))
 early_port=$((port + 3))
-printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n    /slow\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
-    "$port" "$work" "$work" "$back" "$back" "$work" > "$work/allium.conf"
+printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    /hello\n        respond 200 "hello over h3"\n    /ws\n        proxy -> 127.0.0.1:%s\n        log %s/ws.log format json\n    /slow\n        proxy -> 127.0.0.1:%s\n    root %s/www\n    files\n' \
+    "$port" "$work" "$work" "$back" "$work" "$back" "$work" > "$work/allium.conf"
 # The second port checks every new client's address with a Retry first.
 printf 'localhost:%s\n    tls %s/cert.pem %s/key.pem\n    http3 on\n    http3_retry on\n    respond 200 "after a retry"\n' \
     "$retry_port" "$work" "$work" >> "$work/allium.conf"
@@ -52,6 +52,11 @@ check "path MTU" "$(client --stats /big.txt | awk '/^largest-datagram/ { print $
 # backend, a plain request beside it, and the close handshake.
 check "websocket" "$(timeout 60 "$work/venv/bin/python" -I tests/h3/ws.py "$port" "$work/cert.pem" /ws 3 2>&1 | tr '\n' ' ' || true)" \
     "extended connect 1 websocket 200 one: m0 one: m1 one: m2 page 200 hello over h3 close 8 1000 ended "
+# Its log line comes when it ends, with the bytes sent to the client: three
+# echoes of 9 bytes and a close frame of 4.
+for _ in $(seq 20); do [ -s "$work/ws.log" ] && break; sleep 0.1; done
+check "websocket logged" "$(python3 -c 'import json, sys
+for l in open(sys.argv[1]): d = json.loads(l); print(d["uri"], d["status"], d["bytes"], d["upstream"] != "")' "$work/ws.log" 2>&1)" "/ws 200 31 True"
 # A 300 KB body arrives over many packets and is read as it comes.
 check "POST body" "$(client --post 300000 /hello)" "200 13 hello over h3"
 check "four at once" "$(client /hello /hello /big.txt /missing | cut -d' ' -f1 | tr '\n' ' ')" "200 200 200 404 "

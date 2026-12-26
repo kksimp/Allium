@@ -250,7 +250,7 @@ pub fn Store.lock(self, name str, now int, stale_s int) Lock ! StoreError
         owner_text := read_opt("{path}/owner")?
         held := owner_text else ""
         parts := held.split(" ")
-        since := if parts.len() == 3 then parts[2].to_int() else 0 else 0
+        since := if parts.len() == 3 then (parts[2].to_int() else 0) else 0
         if attempt == 0 and since > 0 and now - since > stale_s
             try_remove("{path}/owner")
             try_remove(path)
@@ -284,7 +284,7 @@ fn kv_lock(root str, k Kv, name str, now int, stale_s int) Lock ! StoreError
             return kv_fail(path, err.msg)
         held := found else ""
         parts := held.split(" ")
-        since := if parts.len() == 3 then parts[2].to_int() else 0 else 0
+        since := if parts.len() == 3 then (parts[2].to_int() else 0) else 0
         if attempt == 0 and since > 0 and now - since > stale_s
             del(path) else err
                 return kv_fail(path, err.msg)

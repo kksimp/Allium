@@ -1636,7 +1636,7 @@ fn in_memory(body msg.Body) bytes?
     match body
         msg.Body.Empty => return b""
         msg.Body.Data(b) => return b
-        _ => return none
+        msg.Body.File(_, _, _, _) | msg.Body.Ranges(_, _, _, _) | msg.Body.Stream(_) => return none
 
 fn h2_body(s http2.Stream, body msg.Body, skip bool) int
     match body
