@@ -21,6 +21,10 @@ COALESCE_WAIT_MS := 5000
 ## 4.2.2's heuristically cacheable ones that make sense to keep here).
 KEEP := {200, 203, 204, 300, 301, 308, 404, 410}
 
+## The largest body of a reply that may be kept and sent again without a lookup
+## (`Reply.again_until`).
+AGAIN_MAX := 65536
+
 ## How many locks the entries are spread over.
 CACHE_SHARDS := 64
 
@@ -34,6 +38,9 @@ pub struct Cache
     filling Mutex[Set[str]]
     ## Bytes used in each `disk` directory seen (cache_disk.ail).
     disks Mutex[Map[str, int]]
+    ## Goes up after each purge, so a reply kept elsewhere (`Reply.again_until`)
+    ## is not sent once its entry was purged.
+    pub changes Atomic[int]
 
 struct Stored
     status int
@@ -47,6 +54,8 @@ struct Stored
     vary List[msg.Header]
     used int
     size int
+    ## Monotonic milliseconds of the last hit.
+    hit_at int = 0
 
 pub fn new_cache() Cache
     Cache(
@@ -55,6 +64,7 @@ pub fn new_cache() Cache
         tick: Atomic(0),
         filling: Mutex(Set[str]()),
         disks: Mutex(Map[str, int]()),
+        changes: Atomic(0),
     )
 
 ## Removes the entry stored under `key`, or with `prefix` every entry whose
@@ -71,7 +81,9 @@ pub fn purge(cache Cache, key str, prefix bool) int
                     if e := m.remove(k)
                         cache.used.add(-e.size)
                         n += 1
-    n + disk_purge(cache, key, prefix)
+    n += disk_purge(cache, key, prefix)
+    cache.changes.add(1)
+    n
 
 ## The shard that holds `key`.
 fn shard_of(cache Cache, key str) Mutex[Map[str, Stored]]
@@ -98,6 +110,9 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
         return Found.Skip
     key := route.expand(child_text(c, "key", "\{method}\{host}\{uri}"), v)
     now := now_ms()
+    # Read before the entry: a purge after this makes the reply too old to keep.
+    changes := cache.changes.load()
+    mut before := 0
     mut got := Stored(
         status: 0,
         headers: [],
@@ -114,6 +129,8 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
     with shard_of(cache, key) as mut m
         if m.contains(key) and m[key].stale_until > now and vary_matches(m[key].vary, req)
             m[key].used = cache.tick.add(1)
+            before = m[key].hit_at
+            m[key].hit_at = now
             got = m[key]
             hit = true
     if not hit
@@ -128,6 +145,14 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
     mut r := reply_of(got, now)
     if got.fresh_until > now
         r.set("cache-status", "allium; hit")
+        if got.vary.len() == 0
+            and got.body.len() <= AGAIN_MAX
+            and before > 0
+            and now - before < 1000
+            # A busy entry: the reply stays the same until its `age` is a second more.
+            next := got.at + ((now - got.at) / 1000 + 1) * 1000
+            r.again_until = time.now_ms() + next.min(got.fresh_until) - now
+            r.again_at = changes
         return Found.Fresh(key, r)
     r.set("cache-status", "allium; fwd=stale")
     Found.Stale(key, r)

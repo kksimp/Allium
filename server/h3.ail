@@ -1314,15 +1314,7 @@ fn h3_answer(j H3Job, index int, sh Shared, live Live)
         and body.len() == 0
         and not own
         and plain_fields(fields, live.ctxs[index])
-        keep_ready_h3(
-            live.ctxs[index].ready[t.site],
-            req.path,
-            live.ctxs[index].files.valid_ms(),
-            t.chosen.id,
-            reply,
-            sink.date,
-            sink.out.loop,
-        )
+        keep_ready_h3(live.ctxs[index], t.site, req, t.chosen.id, reply, sink.date, sink.out.loop)
     log_one(sh, live, t, req, reply, sent)
 
 fn is_early(early Atomic[bool]?) bool

@@ -1,11 +1,12 @@
-## The short path for static files over HTTP/1.1 and HTTP/3: a reply the
+## The short path for static files and cache hits over HTTP/1.1 and HTTP/3: a reply the
 ## full path made, kept as the bytes it sent, and sent again to the next
 ## plain `GET` for the same path of the same site.
 ##
 ## Nothing here decides what a reply says. A reply is kept only when the
 ## site's configuration and the path alone decide it (`simple_site`), used
 ## only for a request with nothing else that could (`plain_get`), and for
-## as long as the open-file cache trusts the file (`file_cache`'s `valid`).
+## as long as the open-file cache trusts the file (`file_cache`'s `valid`) or
+## the response cache says (`msg.Reply.again_until`: a second at most).
 ## A setting not named in `SIMPLE_SETTINGS` sends its site down the full
 ## path, so a new setting is safe until someone adds it there.
 ##
@@ -21,8 +22,12 @@ use std.net.http2
 ## A reply as it was sent: all of it for a small file, the head for a file
 ## that is sent from its descriptor.
 struct Ready
-    ## When its file was looked at (`msg.Reply.file_at`).
-    at int
+    ## Until when it may be sent, in milliseconds since 1970.
+    until int
+    ## The response cache's `changes` when it was made: a purge ends it.
+    changes int
+    ## The handler named in the log.
+    handler str
     ## The bytes, with the `Date` value `date` at `date_at`. It is
     ## made anew when the second changes, so replies in between copy nothing.
     ## Over HTTP/3 they are the body's, and `head` comes before them.
@@ -48,6 +53,9 @@ struct Ready
 ## for the others.
 struct ReadySite
     on bool
+    ## Whether a reply is found by the host and target asked for, as in the
+    ## response cache, and not by the path alone.
+    whole_key bool
     ## Whether the access log of any of its routes names a reply header.
     log_headers bool
     lanes List[Mutex[Map[str, Ready]]]
@@ -66,7 +74,8 @@ READY_LANES := 3
 READY_PATHS := 4096
 READY_BYTES := 33554432
 
-## The settings that leave a `files` reply to the path alone.
+## The settings that leave a `files` reply to the path alone, and a cache hit
+## to the host and target.
 SIMPLE_SETTINGS := {
     "root",
     "files",
@@ -93,6 +102,7 @@ fn ready_sites(plan route.Plan) List[ReadySite]
         on := simple_site(s.root, plan)
         out.push(ReadySite(
             on: on,
+            whole_key: s.root.ids().any(|i| simple_cached(plan.routes[i])),
             log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
             lanes: [
                 Mutex(Map[str, Ready]())
@@ -103,13 +113,30 @@ fn ready_sites(plan route.Plan) List[ReadySite]
     out
 
 ## Whether every route of a site is chosen by the path alone and answers
-## from files, with only settings that depend on nothing else.
+## from files or through the response cache, with only settings that depend on
+## nothing else.
 fn simple_site(n route.Node, plan route.Plan) bool
-    n.by_path() and n.ids().all(|i| simple_route(plan.routes[i]))
+    n.by_path() and n.ids().all(|i| simple_route(plan.routes[i]) or simple_cached(plan.routes[i]))
 
 fn simple_route(s List[config.Setting]) bool
     s.any(|x| x.name == "files")
         and s.all(|x| SIMPLE_SETTINGS.contains(x.name) and (x.name != "files" or x.children.len() == 0))
+
+## Whether a route's `cache` finds replies by its default key and method. A
+## backend is not asked for a hit, so what `proxy` says does not matter.
+fn simple_cached(s List[config.Setting]) bool
+    c := config.find(s, "cache") else return false
+    c.on("bool", true)
+        and c.children.all(|x| CACHE_SETTINGS.contains(x.name))
+        and s.any(|x| x.name == "proxy")
+        and s.all(|x| x.name == "cache" or x.name == "proxy" or (x.name != "files" and SIMPLE_SETTINGS.contains(x.name)))
+
+## What of `cache` leaves a hit to the host and target.
+CACHE_SETTINGS := {"size", "ttl", "stale", "coalesce"}
+
+## The key of `req`'s reply in the lanes of `rs`.
+fn ready_key(rs ReadySite, req msg.Request) str
+    if rs.whole_key then "{req.host}{req.target}" else req.path
 
 ## Whether `req`, which has no body, is a plain `GET`: no header that a
 ## static reply depends on.
@@ -144,7 +171,7 @@ fn send_ready(
 ) int
     now := time.now_ms()
     tick(mut clock, now)
-    valid := ctx.files.valid_ms()
+    key := ready_key(ctx.ready[site], req)
     mut out := b""
     mut sent := 0
     mut file := ""
@@ -152,12 +179,13 @@ fn send_ready(
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
     with ctx.ready[site].lanes[ready_lane(ctx.ready[site], task.worker(), h1_lane(keep_alive))] as mut m
-        if r := m.get(req.path)
-            if now - r.at < valid
+        if r := m.get(key)
+            if now < r.until and r.changes == ctx.cache.changes.load()
                 if r.date != clock.date
-                    m[req.path].whole = with_date(r.whole, r.date_at, clock.date)
-                    m[req.path].date = clock.date
-                out = m[req.path].whole
+                    m[key].whole = with_date(r.whole, r.date_at, clock.date)
+                    m[key].date = clock.date
+                out = m[key].whole
+                reply.handler = r.handler
                 sent = r.sent
                 file = r.file
                 mtime = r.mtime
@@ -194,24 +222,41 @@ fn send_kept(conn net.Conn, out bytes, fd int, n int) ! http1.Bad
     http1.wr(conn, out)?
     http1.send_range(conn, fd, 0, n)?
 
-## Keeps `r`, the full path's reply to a plain `GET` for `path`, when it is
-## a whole file.
-fn keep_ready(rs ReadySite, path str, valid int, id int, r msg.Reply, x http1.Exchange)
-    if valid <= 0 or r.status != 200 or r.handler != "files" or r.file_at == 0
-        return
+## Until when `r`, the full path's reply to `req`, may be sent again: a whole
+## file, or a hit of the response cache. 0 for any other.
+fn again_until(req msg.Request, r msg.Reply, ctx Ctx) int
     # An ACME challenge's answer comes before a file of the same name.
-    if path.starts_with("/.well-known/acme-challenge/")
+    if r.status != 200 or req.path.starts_with("/.well-known/acme-challenge/")
+        return 0
+    if r.again_until > 0
+        return r.again_until
+    valid := ctx.files.valid_ms()
+    if valid <= 0 or r.handler != "files" or r.file_at == 0
+        return 0
+    r.file_at + valid
+
+## The response cache's `changes` for `r`: what it was when `r` was read there.
+fn changes_of(r msg.Reply, ctx Ctx) int
+    if r.again_until > 0 then r.again_at else ctx.cache.changes.load()
+
+## Keeps `r`, the full path's reply to the plain `GET` `req`, when it may be
+## sent again.
+fn keep_ready(ctx Ctx, site int, req msg.Request, id int, r msg.Reply, x http1.Exchange)
+    until := again_until(req, r, ctx)
+    if until == 0
         return
     match r.body
         msg.Body.Data(b) =>
-            if r.file != ""
-                keep(rs, path, id, r, x, b, "", b.len())
-        msg.Body.File(fd, file, off, n) => keep(rs, path, id, r, x, b"", file, n)
+            if r.file != "" or r.again_until > 0
+                keep(ctx, site, req, until, id, r, x, b, "", b.len())
+        msg.Body.File(fd, file, off, n) => keep(ctx, site, req, until, id, r, x, b"", file, n)
         Empty | Ranges | Stream => return
 
 fn keep(
-    rs ReadySite,
-    path str,
+    ctx Ctx,
+    site int,
+    req msg.Request,
+    until int,
     id int,
     r msg.Reply,
     x http1.Exchange,
@@ -219,11 +264,14 @@ fn keep(
     file str,
     sent int,
 )
+    rs := ctx.ready[site]
     head := http1.head_bytes(r, x, false)
     mark := "\r\ndate: {x.date}\r\n".to_bytes()
     found := head.find(mark) else return
-    add_ready(rs, path, ready_lane(rs, task.worker(), h1_lane(x.keep_alive)), Ready(
-        at: r.file_at,
+    add_ready(rs, ready_key(rs, req), ready_lane(rs, task.worker(), h1_lane(x.keep_alive)), Ready(
+        until: until,
+        changes: changes_of(r, ctx),
+        handler: r.handler,
         whole: head + body,
         date: x.date,
         date_at: found + 8,
@@ -284,20 +332,21 @@ fn h3_ready(
     if http1.fields_over(req.headers, live.limits) != none
         return none
     now := time.now_ms()
-    valid := live.ctxs[index].files.valid_ms()
+    key := ready_key(live.ctxs[index].ready[site], req)
     mut head := b""
     mut body := b""
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
     log_headers := live.ctxs[index].ready[site].log_headers
     with live.ctxs[index].ready[site].lanes[ready_lane(live.ctxs[index].ready[site], loop, LANE_H3)] as mut m
-        if r := m.get(req.path)
-            if now - r.at < valid
+        if r := m.get(key)
+            if now < r.until and r.changes == live.ctxs[index].cache.changes.load()
                 head = r.head
+                reply.handler = r.handler
                 if r.date != date
                     head = h3.answer_head(200, date, r.headers, r.sent, r.sent)
-                    m[req.path].head = head
-                    m[req.path].date = date
+                    m[key].head = head
+                    m[key].date = date
                 body = r.whole
                 id = r.route
                 if log_headers
@@ -309,21 +358,18 @@ fn h3_ready(
     log_one(sh, live, Target(site: site, chosen: route.Chosen(id: id)), req, reply, body.len())
     (head, body)
 
-## Keeps `r`, the full path's reply over HTTP/3 to a plain `GET` for `path`,
-## when it is a file held in memory.
-fn keep_ready_h3(rs ReadySite, path str, valid int, id int, r msg.Reply, date str, loop int)
-    if valid <= 0 or r.status != 200 or r.handler != "files" or r.file_at == 0 or r.file == ""
+## Keeps `r`, the full path's reply over HTTP/3 to the plain `GET` `req`, when
+## it may be sent again and is held in memory.
+fn keep_ready_h3(ctx Ctx, site int, req msg.Request, id int, r msg.Reply, date str, loop int)
+    until := again_until(req, r, ctx)
+    body := kept_body(r) else return
+    if until == 0 or r.length != body.len()
         return
-    # An ACME challenge's answer comes before a file of the same name.
-    if path.starts_with("/.well-known/acme-challenge/")
-        return
-    body := match r.body
-        msg.Body.Data(b) => b
-        Empty | File | Ranges | Stream => return
-    if r.length != body.len()
-        return
-    add_ready(rs, path, ready_lane(rs, loop, LANE_H3), Ready(
-        at: r.file_at,
+    rs := ctx.ready[site]
+    add_ready(rs, ready_key(rs, req), ready_lane(rs, loop, LANE_H3), Ready(
+        until: until,
+        changes: changes_of(r, ctx),
+        handler: r.handler,
         whole: body,
         date: date,
         date_at: 0,
@@ -334,6 +380,15 @@ fn keep_ready_h3(rs ReadySite, path str, valid int, id int, r msg.Reply, date st
         headers: r.headers,
         head: h3.answer_head(200, date, r.headers, r.length, body.len()),
     ))
+
+## The body of `r` when it is all in memory and may be sent again: a small
+## file's or a cache hit's.
+fn kept_body(r msg.Reply) bytes?
+    if r.file == "" and r.again_until == 0
+        return none
+    match r.body
+        msg.Body.Data(b) => b
+        Empty | File | Ranges | Stream => none
 
 fn size_of(e Ready) int
     e.whole.len() + e.head.len()
@@ -363,6 +418,17 @@ fn with_date(whole bytes, at int, date str) bytes
     assert(not on(":80\n    root /w\n    files\n    /a\n        respond 200\n"))
     assert(not on(":80\n    root /w\n    files\n    when header x-a\n        root /v\n"))
 
+@test fn cache_hits_are_simple_by_the_default_key()
+    on := |text str| ready_of(":80\n{text}    proxy -> 127.0.0.1:9000\n")[0]
+    assert(on("    cache\n        size 1mb\n        ttl 1m\n        stale 1m\n").on)
+    assert(on("    cache\n").whole_key)
+    assert(not on("    cache\n        key \{path}\n").on)
+    assert(not on("    cache\n        methods GET HEAD\n").on)
+    assert(not on("    cache off\n").on)
+    assert(not on("    cache\n    header x-a b\n").on)
+    assert(not on("").on)
+    assert(not ready_of(":80\n    root /w\n    files\n")[0].whole_key)
+
 @test fn a_kept_reply_gets_a_new_date()
     whole := b"HTTP/1.1 200 OK\r\ndate: Tue, 22 Dec 2026 10:00:00 GMT\r\n\r\nbody"
     assert_eq(
@@ -375,7 +441,9 @@ fn with_date(whole bytes, at int, date str) bytes
     body := bytes.from_list([(97).to_u8() for _ in 0..65536])
     for i in 0..2000
         add_ready(rs, "/{i}", i % rs.lanes.len(), Ready(
-            at: 0,
+            until: 0,
+            changes: 0,
+            handler: "files",
             whole: body,
             date: "",
             date_at: 0,

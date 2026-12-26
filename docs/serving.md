@@ -366,6 +366,13 @@ The cache lives in memory, is kept across reloads, and is not shared between
 machines. Replies are kept uncompressed and compressed again for each
 client. The [admin API](admin-api.md) purges entries by key or prefix.
 
+A busy hit of up to 64 KB is sent again without another lookup, for at most a second at a
+time: until its `Age` goes up, it is no longer fresh, or anything is purged. This needs a site
+whose routes are chosen by path alone and use only `cache` (with `size`, `ttl`, `stale` or
+`coalesce`), `proxy` and the settings that static files allow (see
+[the open-file cache](#the-open-file-cache)); a request with a range, a condition or an upgrade, and a reply with
+`Vary`, always take the lookup. The replies sent are the same.
+
 `disk PATH [max SIZE]` in a `cache` block also keeps replies in files under
 `PATH` (1 GiB at most by default), so they outlive a restart and the cache
 can hold more than its memory `size`. A memory miss looks on disk, and a
@@ -909,7 +916,7 @@ authenticated, and it names every site and backend.
 | `allium_request_duration_seconds` | histogram | `site` |
 | `allium_response_bytes_total` | counter | `site` |
 | `allium_requests_in_flight` | gauge | |
-| `allium_ready_replies_total` | counter | static files answered with a kept reply or a kept head |
+| `allium_ready_replies_total` | counter | static files and cache hits answered with a kept reply or a kept head |
 | `allium_upstream_up` | gauge | `backend`: 0 while it is marked down or failing health checks |
 | `allium_upstream_active_requests` | gauge | `backend` |
 | `allium_upstream_failures` | gauge | `backend`: failures in a row |

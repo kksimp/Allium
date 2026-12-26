@@ -1369,7 +1369,7 @@ fn h1_round(
         return ROUND_CLOSE
     sh.inflight.add(-1)
     if plain and keep == keep_alive
-        keep_ready(ctx.ready[si], req.path, ctx.files.valid_ms(), t.chosen.id, reply, x)
+        keep_ready(ctx, si, req, t.chosen.id, reply, x)
     if tun := reply.tunnel
         # A WebSocket: the connection is the tunnel's until it ends, and
         # is logged then, with every byte sent to the client.
