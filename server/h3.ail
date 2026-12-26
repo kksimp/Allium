@@ -100,6 +100,8 @@ struct H3Out
     conn str
     id int
     data bytes
+    ## More to send right after `data`: the body of a reply that is whole.
+    body bytes = b""
     fin bool
     tun H3Tun? = none
     ## A body piece sent on a credit from the loop.
@@ -172,6 +174,9 @@ struct H3Sink
     ## Pieces the task may still send without waiting for a credit: a reply
     ## starts with `H3_CREDITS` of them, as nothing of it waits yet.
     free Atomic[int]
+    ## The `Date` of the second `date_s` (since 1970), when the request came.
+    date str
+    date_s int
 
 ## A reply being written by a task, and the credits it was given whose
 ## pieces have not arrived.
@@ -258,6 +263,9 @@ struct H3Conn
     credits List[H3Credit] = []
     ## How many of them are used: only those can be waiting.
     using int = 0
+    ## The `Date` header's text for the second `date_s` (`h3_sink`).
+    date str = ""
+    date_s int = -1
 
 ## The `Alt-Svc` header that tells clients of port `port` about HTTP/3 on
 ## the same port (RFC 7838), when it has `http3 on`.
@@ -479,7 +487,11 @@ fn no_datagram() net.Datagram?
 
 ## Sends a request task's reply `piece` on its stream.
 fn h3_piece(mut hc H3Conn, piece H3Out)
-    hc.q.send(piece.id, piece.data, piece.fin)
+    if piece.body.len() > 0
+        hc.q.send(piece.id, piece.data, false)
+        hc.q.send(piece.id, piece.body, piece.fin)
+    else
+        hc.q.send(piece.id, piece.data, piece.fin)
     if piece.credited or piece.fin
         for i in 0..hc.credits.len()
             if hc.credits[i].id == piece.id
@@ -528,6 +540,30 @@ fn h3_credit(mut hc H3Conn, id int) Channel[bool]
     go := Channel[bool](H3_CREDITS)
     hc.credits.push(H3Credit(id: id, go: go, granted: H3_CREDITS))
     go
+
+## Where the task that answers stream `id` of `hc` puts its reply. The date
+## is written once a second for each connection, not for every reply.
+fn h3_sink(mut hc H3Conn, id int, key str, out H3Replies) H3Sink
+    now := time.now_ms()
+    if now / 1000 != hc.date_s
+        hc.date_s = now / 1000
+        hc.date = msg.http_date(now)
+    H3Sink(
+        out: out,
+        key: key,
+        id: id,
+        go: h3_credit(mut hc, id),
+        free: Atomic(H3_CREDITS),
+        date: hc.date,
+        date_s: hc.date_s,
+    )
+
+## The `Date` for a reply sent now.
+fn H3Sink.date_now(self) str
+    now := time.now_ms()
+    if now / 1000 == self.date_s
+        return self.date
+    msg.http_date(now)
 
 ## Runs `hc`'s timers and sends what it has to send; while `draining`, an
 ## idle connection is closed. True once it has closed.
@@ -783,13 +819,7 @@ fn h3_read(
                 hc.reqs[id] = r
                 hc.q.stop_sending(id, h3.H3_NO_ERROR)
                 hc.answers += 1
-                g.add(spawn h3_too_large(H3Sink(
-                    out: out,
-                    key: key,
-                    id: id,
-                    go: h3_credit(mut hc, id),
-                    free: Atomic(H3_CREDITS),
-                )))
+                g.add(spawn h3_too_large(h3_sink(mut hc, id, key, out)))
                 return
             continue
         if r.data_left > 0 or r.buf.len() == 0
@@ -811,10 +841,10 @@ fn h3_read(
         match f
             h3.H3Frame.Headers(section) =>
                 if not r.headed
-                    got := hc.qpack.decode(id, section) else err
+                    read := hc.qpack.decode_into(mut r.fields, id, section) else err
                         hc.q.close(h3.QPACK_DECOMPRESSION_FAILED, err.reason)
                         return
-                    fields := got else
+                    if not read
                         r.buf = whole
                         if not r.blocked
                             r.blocked = true
@@ -826,12 +856,11 @@ fn h3_read(
                                 )
                         return
                     r.blocked = false
-                    r.fields = fields
                     r.headed = true
                     # The route is looked up now only for a body that may
                     # follow; a request that has ended has none.
-                    if not (r.fin and r.buf.len() == 0) and not is_ws(fields)
-                        r.limit = h3_limit(fields, hc.q.peer, index, sh, env.live)
+                    if not (r.fin and r.buf.len() == 0) and not is_ws(r.fields)
+                        r.limit = h3_limit(r.fields, hc.q.peer, index, sh, env.live)
             _ => continue
     if r.ws
         if r.fin
@@ -855,13 +884,7 @@ fn h3_read(
             r.sent = true
             r.ws = true
             hc.answers += 1
-            g.add(spawn h3_ws(r.fields, hc.q.peer, index, sh, H3Sink(
-                out: out,
-                key: key,
-                id: id,
-                go: h3_credit(mut hc, id),
-                free: Atomic(H3_CREDITS),
-            )))
+            g.add(spawn h3_ws(r.fields, hc.q.peer, index, sh, h3_sink(mut hc, id, key, out)))
             hc.reqs[id] = r
             return
     if r.fin
@@ -877,13 +900,7 @@ fn h3_read(
             fields: r.fields,
             body: bytes.from_list(body),
             peer: hc.q.peer,
-            sink: H3Sink(
-                out: out,
-                key: key,
-                id: id,
-                go: h3_credit(mut hc, id),
-                free: Atomic(H3_CREDITS),
-            ),
+            sink: h3_sink(mut hc, id, key, out),
             early: if hc.q.done then none else hc.confirmed,
         )))
     hc.reqs[id] = r
@@ -1036,14 +1053,8 @@ fn h3_ws(fields List[http2.Field], peer str, index int, sh Shared, sink H3Sink)
         sent := h3_reply(sink, req.method, reply)
         log_one(sh, live, t, req, reply, sent)
         return
-    mut hs := [
-        msg.Header(name: "server", value: "allium"),
-        msg.Header(name: "date", value: msg.http_date(time.now_ms())),
-    ]
-    for h in reply.headers
-        if h.name != "server" and h.name != "date"
-            hs.push(h)
-    out.send(H3Out(conn: key, id: id, data: h3.reply_head(200, hs), fin: false))
+    head := h3.answer_head(200, sink.date_now(), reply.headers, -1, 0)
+    out.send(H3Out(conn: key, id: id, data: head, fin: false))
     h3_data(out, key, id, tun.early)
     tun.conn.set_timeout(H3_WS_WRITE_MS)
     ended := Channel[int](1)
@@ -1281,23 +1292,27 @@ fn h3_reply(sink H3Sink, method str, r msg.Reply) int
     out := sink.out
     key := sink.key
     id := sink.id
-    mut hs := [
-        msg.Header(name: "server", value: "allium"),
-        msg.Header(name: "date", value: msg.http_date(time.now_ms())),
-    ]
-    for h in r.headers
-        if h.name != "server" and h.name != "date"
-            hs.push(h)
     skip := msg.bodiless(method, r.status)
-    if r.length >= 0 and not skip
-        hs.push(msg.Header(name: "content-length", value: "{r.length}"))
+    length := if skip then -1 else r.length
+    date := sink.date_now()
     whole := whole_body(r.body, skip)
     if body := whole
         # A reply that fits in one piece goes to the loop in one message. It
         # needs no credit: nothing waits on its stream yet.
-        out.send(H3Out(conn: key, id: id, data: h3.reply_frames(r.status, hs, body), fin: true))
+        out.send(H3Out(
+            conn: key,
+            id: id,
+            data: h3.answer_head(r.status, date, r.headers, length, body.len()),
+            body: body,
+            fin: true,
+        ))
         return body.len()
-    out.send(H3Out(conn: key, id: id, data: h3.reply_head(r.status, hs), fin: false))
+    out.send(H3Out(
+        conn: key,
+        id: id,
+        data: h3.answer_head(r.status, date, r.headers, length, 0),
+        fin: false,
+    ))
     sent := h3_body(sink, r.body, skip)
     out.send(H3Out(conn: key, id: id, data: b"", fin: true))
     sent

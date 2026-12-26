@@ -334,6 +334,19 @@ fn Decoder.required(self, enc int) int ! QpackError
 ## (the stream is blocked: decode it again after more encoder data). A
 ## section that used the dynamic table is acknowledged.
 pub fn Decoder.decode(mut self, stream int, section bytes) List[http2.Field]? ! QpackError
+    mut out := List[http2.Field]()
+    if not self.decode_into(mut out, stream, section)?
+        return none
+    out
+
+## `decode` onto the end of `out`, so the fields are never copied; false
+## while the stream is blocked, with `out` as it was.
+pub fn Decoder.decode_into(
+    mut self,
+    mut out List[http2.Field],
+    stream int,
+    section bytes,
+) bool ! QpackError
     mut r := Reader(b: section)
     ric := self.required(r.int(r.byte()?, 8)?)?
     first := r.byte()?
@@ -344,8 +357,7 @@ pub fn Decoder.decode(mut self, stream int, section bytes) List[http2.Field]? ! 
         if base < 0
             return qp("a negative Base")
     if ric > self.inserts
-        return none
-    mut out := List[http2.Field]()
+        return false
     mut total := 0
     while r.at < section.len()
         b := r.byte()?
@@ -390,7 +402,7 @@ pub fn Decoder.decode(mut self, stream int, section bytes) List[http2.Field]? ! 
         put_int(mut self.out, 128, 7, stream)
         if ric > self.known
             self.known = ric
-    out
+    true
 
 ## A dynamic entry a field section refers to: it must be below the
 ## section's Required Insert Count.

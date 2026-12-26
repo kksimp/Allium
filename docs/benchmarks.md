@@ -621,6 +621,32 @@ Requests per second, medians of 6 to 8 rounds in turn on one 4-core cloud host
 The plain rows compare Allium without and with the new short path, the TLS rows the same
 Allium, short path included, without and with the AIL change.
 
+### HTTP/3 replies with fewer copies (cloud check, 2026-12-26)
+
+Answering a 1 KB file over HTTP/3 allocated 12.2 KB in 136 pieces. It now takes
+10.2 KB in 113, and the server uses about 11% less CPU per request. Allium
+before and after the change, run in turn on one 4-core cloud host with two
+server cores, medians:
+
+| | Before | After | Runs of each |
+|---|---:|---:|---|
+| Requests per second | 118,600 | 132,700 | 14 of 5 s |
+| Server CPU per request | 13.6 µs | 12.1 µs | 10 of 10 s |
+
+What changed:
+
+- A reply's status and headers are written straight into the frame that is
+  sent. They were collected in a list, encoded, and copied into the frame.
+- The body goes to the packet writer as it is. It was first joined to the
+  headers.
+- The `date` header is formatted once per second for each connection, and the
+  request's headers are decoded into the list the request keeps.
+
+One of 25 runs of the new build was much slower than the others, at 56,000
+requests per second. It did not happen again in 24 more runs. Builds from
+before this change had shown the same on 23 December (30,000 to 68,000), so it
+is probably not new, but its cause is not known.
+
 ### HTTP/3 with fewer allocations (cloud check, 2026-12-22)
 
 Answering a 1 KB file over HTTP/3 allocated 49 KB in 566 pieces. It now takes
