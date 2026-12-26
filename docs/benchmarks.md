@@ -354,6 +354,38 @@ Allium on AIL main 44ed17fd.
   request grows from 10.9 to 13.8 µs, that of nginx from 10.6 to 11.4 µs. On the slower
   host used for [larger files](#larger-files-cloud-check-2026-12-23) that gap did not show.
 
+### Many proxied connections, and the proxy rows on AIL main 2a9be56c (cloud check, 2026-12-26)
+
+With thousands of connections, AIL's scheduler searched a long list of
+waiting tasks each time the proxy waited for a backend. With 6,000 connections
+that took a fifth of the server's CPU. The search now starts near the right
+place ([kksimp/ail#3164](https://github.com/kksimp/ail/pull/3164)). The proxy
+with 6,000 connections, the earlier and the later build in turn on a 4-core
+cloud host with two server cores, medians of four rounds
+([all runs](../bench/results/2026-12-26-cloud-2a9be56/README.md)):
+
+| | AIL 26bf1fb1 | AIL 2a9be56c | Change |
+|---|---:|---:|---:|
+| Requests per second | 30,266 | 38,482 | 27% more |
+| CPU per request | 66.4 µs | 51.5 µs | 22% less |
+
+Rows 3, 5, 8, 9 and 11, with at most 256 connections, did not change by more
+than the runs vary. Against nginx on the same host, 3 runs of 10 s, no errors
+([summary](../bench/results/2026-12-26-cloud-2a9be56/summary.md)):
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 3 | Reverse proxy | 170,233 | 67,136 | 39% |
+| 5 | HTTP/2 over TLS | 369,543 | 134,783 | 36% |
+| 8 | HTTP/3 over QUIC | 373,324 | 97,625 | 26% |
+| 9 | Proxy cache hit | 202,338 | 111,246 | 55% |
+| 11 | Least-connections balancing | 173,330 | 64,550 | 37% |
+
+This host is much faster than the one of 2026-12-23, and the shares
+differ from that table in both directions, so a share depends on the host as
+well as on the version. On rows 3 and 11 the load generator was at its limit
+with nginx, so nginx could be faster than shown.
+
 ### HTTP/2 with whole replies, and the proxy rows again (cloud check, 2026-12-23)
 
 Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,
