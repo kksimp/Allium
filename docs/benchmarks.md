@@ -407,6 +407,12 @@ with two server cores, medians of eight 10-second runs
 Balancing now costs about as much as proxying to one backend. More than half
 of what is left is the kernel sending and waking the backend and the client.
 
+A later change the same day finds the backends of a `proxy` line by where the
+line is written, instead of comparing all of its settings with the stored ones,
+which took longer the more backends there were. Row 11, with 8 backends, went
+from 47,193 to 50,051 req/s (6% more, medians of 5 runs in turn, faster in every
+run, on a slower host than above).
+
 ### HTTP/2 with whole replies, and the proxy rows again (cloud check, 2026-12-23)
 
 Against nginx on one 4-core cloud host with two server cores, 3 runs of 10 s,
