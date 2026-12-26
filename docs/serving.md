@@ -511,12 +511,15 @@ again with the current `Date` to the next plain `GET` for the path (one that kee
 connection open and one that closes it are kept apart). This needs a site that only
 serves files: every route has `files` (without a block of its own) and is chosen by its
 path, and the settings are among `root`, `index`, `media_type`, `default_media_type`,
-`max_body`, `read_timeout`, `log`, `tls` and `http2`. Any other setting, a `when` route,
+`max_body`, `read_timeout`, `log`, `tls`, `http2`, `http3`, `http3_retry`,
+`http3_early_data` and `http3_congestion`. Any other setting, a `when` route,
 and a request with a range, a condition (`If-None-Match` and the like) or an upgrade take
 the usual way, with the same reply. For a larger file only the head of the reply is kept: the
 file is still looked up and opened for every request, and one whose size or modification
 time changed takes the usual way. Each worker thread keeps its own replies, so cores do
 not wait for one another, and up to 32 MiB of them are kept per port.
+Over HTTP/3 the same sites keep replies for files of up to 64 KB, by the same rules. Such a
+reply is sent by the task that reads the connection, with no task of its own for the request.
 `allium_ready_replies_total` counts the requests answered so.
 
 `try` lists paths to test in order; the first that names an existing file (or,

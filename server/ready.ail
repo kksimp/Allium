@@ -1,6 +1,6 @@
-## The short path for static files over HTTP/1.1: a reply the full
-## path made, kept as the bytes it sent, and sent again to the next plain
-## `GET` for the same path of the same site.
+## The short path for static files over HTTP/1.1 and HTTP/3: a reply the
+## full path made, kept as the bytes it sent, and sent again to the next
+## plain `GET` for the same path of the same site.
 ##
 ## Nothing here decides what a reply says. A reply is kept only when the
 ## site's configuration and the path alone decide it (`simple_site`), used
@@ -12,9 +12,11 @@
 ## tests/e2e/ready.py asks both paths the same questions and compares.
 use config
 use files
+use h3
 use http1
 use msg
 use route
+use std.net.http2
 
 ## A reply as it was sent: all of it for a small file, the head for a file
 ## that is sent from its descriptor.
@@ -23,6 +25,7 @@ struct Ready
     at int
     ## The bytes, with the `Date` value `date` at `date_at`. It is
     ## made anew when the second changes, so replies in between copy nothing.
+    ## Over HTTP/3 they are the body's, and `head` comes before them.
     whole bytes
     date str
     date_at int
@@ -34,11 +37,13 @@ struct Ready
     sent int
     ## The route that answered, for its `log` setting.
     route int
-    ## The reply's headers, when the access log names any.
+    ## The reply's headers, when the access log names any or `head` is kept.
     headers List[msg.Header]
+    ## Over HTTP/3, the HEADERS frame and the start of the DATA frame.
+    head bytes = b""
 
 ## The replies kept for one site of one port, by path. Each thread keeps its
-## own, first those that keep the connection open, then those that close it
+## own, those of each kind (`LANE_KEEP`) in a lane of their own
 ## (`ready_lane`): a list they all took them from would make every core wait
 ## for the others.
 struct ReadySite
@@ -48,6 +53,13 @@ struct ReadySite
     lanes List[Mutex[Map[str, Ready]]]
     ## Bytes kept by every site of the port.
     used Atomic[int]
+
+## The kinds of lane: HTTP/1.1 replies that keep the connection open, those
+## that close it, and HTTP/3 replies.
+LANE_KEEP := 0
+LANE_CLOSE := 1
+LANE_H3 := 2
+READY_LANES := 3
 
 ## Paths kept per lane of a site, and bytes kept per port; a full lane
 ## starts again empty.
@@ -66,6 +78,10 @@ SIMPLE_SETTINGS := {
     "log",
     "tls",
     "http2",
+    "http3",
+    "http3_retry",
+    "http3_early_data",
+    "http3_congestion",
 }
 
 ## Per site of the plan, its replies: none yet, and never any for a site
@@ -80,7 +96,7 @@ fn ready_sites(plan route.Plan) List[ReadySite]
             log_headers: s.root.ids().any(|i| logs_headers(plan.routes[i], plan.global)),
             lanes: [
                 Mutex(Map[str, Ready]())
-                for _ in 0..(if on then 2 * (task.threads() + 1) else 0)
+                for _ in 0..(if on then READY_LANES * (task.threads() + 1) else 0)
             ],
             used: used,
         ))
@@ -100,16 +116,19 @@ fn simple_route(s List[config.Setting]) bool
 fn plain_get(req msg.Request) bool
     if req.method != "GET" or req.version != "HTTP/1.1"
         return false
-    for h in req.headers
-        if h.name.starts_with("if-") or h.name == "range" or h.name == "upgrade"
-            return false
-    true
+    not req.headers.any(|h| decides(h.name))
 
-## The lane of `rs` this thread takes replies from. A pool that grew since
+## Whether a static reply can depend on the request header `name`.
+fn decides(name str) bool
+    name.starts_with("if-") or name == "range" or name == "upgrade"
+
+## The lane of `rs` that thread `of` takes replies of `kind` from. A pool that grew since
 ## `ready_sites` shares the lanes there are.
-fn ready_lane(rs ReadySite, keep_alive bool) int
-    lane := 2 * task.worker() + (if keep_alive then 0 else 1)
-    lane % rs.lanes.len()
+fn ready_lane(rs ReadySite, of int, kind int) int
+    (READY_LANES * of + kind) % rs.lanes.len()
+
+fn h1_lane(keep_alive bool) int
+    if keep_alive then LANE_KEEP else LANE_CLOSE
 
 ## Sends the reply kept for `req`'s path, counts it and logs it. `ROUND_NONE`
 ## when there is none, or its file must be looked at again.
@@ -132,7 +151,7 @@ fn send_ready(
     mut mtime := 0
     mut id := 0
     mut reply := msg.Reply(status: 200, handler: "files")
-    with ctx.ready[site].lanes[ready_lane(ctx.ready[site], keep_alive)] as mut m
+    with ctx.ready[site].lanes[ready_lane(ctx.ready[site], task.worker(), h1_lane(keep_alive))] as mut m
         if r := m.get(req.path)
             if now - r.at < valid
                 if r.date != clock.date
@@ -203,7 +222,7 @@ fn keep(
     head := http1.head_bytes(r, x, false)
     mark := "\r\ndate: {x.date}\r\n".to_bytes()
     found := head.find(mark) else return
-    add_ready(rs, path, x.keep_alive, Ready(
+    add_ready(rs, path, ready_lane(rs, task.worker(), h1_lane(x.keep_alive)), Ready(
         at: r.file_at,
         whole: head + body,
         date: x.date,
@@ -215,10 +234,10 @@ fn keep(
         headers: if rs.log_headers then r.headers else [],
     ))
 
-fn add_ready(rs ReadySite, path str, keep_alive bool, e Ready)
+fn add_ready(rs ReadySite, path str, lane int, e Ready)
     mut freed := 0
     mut size := size_of(e)
-    with rs.lanes[ready_lane(rs, keep_alive)] as mut m
+    with rs.lanes[lane] as mut m
         if m.contains(path)
             freed += size_of(m[path])
             m.remove(path)
@@ -232,8 +251,92 @@ fn add_ready(rs ReadySite, path str, keep_alive bool, e Ready)
             size = 0
     rs.used.add(size - freed)
 
+## Whether an HTTP/3 request with `fields` and no body is a plain `GET` that a
+## site of `ctx` may have a reply ready for.
+fn plain_fields(fields List[http2.Field], ctx Ctx) bool
+    mut get := false
+    for f in fields
+        if f.name == ":method"
+            get = f.value == "GET"
+        elif f.name == ":protocol" or decides(f.name)
+            return false
+    get and ctx.ready.any(|s| s.on)
+
+## The reply kept for the HTTP/3 request `fields`, counted and logged as sent:
+## the bytes before the body, and the body. None when the full path must
+## answer. It runs on the task of loop `loop`, whose lane it takes replies from,
+## so it never waits for a file.
+fn h3_ready(
+    fields List[http2.Field],
+    peer str,
+    index int,
+    sh Shared,
+    live Live,
+    date str,
+    loop int,
+)(bytes, bytes)?
+    if not plain_fields(fields, live.ctxs[index])
+        return none
+    mut req := h3_prepare(live, fields, peer, index) else return none
+    site := live.ctxs[index].port.site_for(req.host)
+    if site < 0 or not live.ctxs[index].ready[site].on
+        return none
+    if http1.fields_over(req.headers, live.limits) != none
+        return none
+    now := time.now_ms()
+    valid := live.ctxs[index].files.valid_ms()
+    mut head := b""
+    mut body := b""
+    mut id := 0
+    mut reply := msg.Reply(status: 200, handler: "files")
+    log_headers := live.ctxs[index].ready[site].log_headers
+    with live.ctxs[index].ready[site].lanes[ready_lane(live.ctxs[index].ready[site], loop, LANE_H3)] as mut m
+        if r := m.get(req.path)
+            if now - r.at < valid
+                head = r.head
+                if r.date != date
+                    head = h3.answer_head(200, date, r.headers, r.sent, r.sent)
+                    m[req.path].head = head
+                    m[req.path].date = date
+                body = r.whole
+                id = r.route
+                if log_headers
+                    reply.headers = r.headers
+    if head.len() == 0
+        return none
+    begin_trace(mut req, live.plan.global)
+    sh.metrics.ready.add(1)
+    log_one(sh, live, Target(site: site, chosen: route.Chosen(id: id)), req, reply, body.len())
+    (head, body)
+
+## Keeps `r`, the full path's reply over HTTP/3 to a plain `GET` for `path`,
+## when it is a file held in memory.
+fn keep_ready_h3(rs ReadySite, path str, valid int, id int, r msg.Reply, date str, loop int)
+    if valid <= 0 or r.status != 200 or r.handler != "files" or r.file_at == 0 or r.file == ""
+        return
+    # An ACME challenge's answer comes before a file of the same name.
+    if path.starts_with("/.well-known/acme-challenge/")
+        return
+    body := match r.body
+        msg.Body.Data(b) => b
+        Empty | File | Ranges | Stream => return
+    if r.length != body.len()
+        return
+    add_ready(rs, path, ready_lane(rs, loop, LANE_H3), Ready(
+        at: r.file_at,
+        whole: body,
+        date: date,
+        date_at: 0,
+        file: "",
+        mtime: r.file_mtime,
+        sent: body.len(),
+        route: id,
+        headers: r.headers,
+        head: h3.answer_head(200, date, r.headers, r.length, body.len()),
+    ))
+
 fn size_of(e Ready) int
-    e.whole.len()
+    e.whole.len() + e.head.len()
 
 ## `whole` with the date at `at` replaced by `date`; every date is as long.
 fn with_date(whole bytes, at int, date str) bytes
@@ -242,6 +345,7 @@ fn with_date(whole bytes, at int, date str) bytes
 @test fn only_plain_file_sites_are_simple()
     on := |text str| ready_of(text)[0].on
     assert(on(":80\n    root /w\n    files\n"))
+    assert(on(":443\n    tls c k\n    http3 on\n    root /w\n    files\n"))
     assert(on(":80\n    root /w\n    files\n    /a/*\n        index x.html\n    ~ \\.js$\n        media_type js -> text/x\n"))
     for extra in [
         "compress off",
@@ -270,7 +374,7 @@ fn with_date(whole bytes, at int, date str) bytes
     rs := ready_of(":80\n    root /w\n    files\n")[0]
     body := bytes.from_list([(97).to_u8() for _ in 0..65536])
     for i in 0..2000
-        add_ready(rs, "/{i}", i % 3 > 0, Ready(
+        add_ready(rs, "/{i}", i % rs.lanes.len(), Ready(
             at: 0,
             whole: body,
             date: "",
