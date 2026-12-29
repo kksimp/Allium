@@ -285,8 +285,9 @@ fn H2Up.next_data(mut self) bytes ! str
 ## The request's header fields: the pseudo-headers, then the headers the
 ## HTTP/1.1 proxy would send, without those HTTP/2 forbids (RFC 9113
 ## 8.2.2), and `te: trailers` when the client asked for trailers (gRPC).
-fn h2_fields(req msg.Request, g Group, b Backend, v route.Vars) List[http2.Field]
-    hs := up_headers(req, g, b, v)
+## `asked` is the request before a gRPC-Web call was turned into gRPC.
+fn h2_fields(req msg.Request, asked msg.Request, g Group, b Backend, v route.Vars) List[http2.Field]
+    hs := up_headers(req, asked, g, b, v)
     mut authority := ""
     for h in hs
         if h.name == "host"
@@ -327,7 +328,7 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
     mut sent := whole_body(req)?
     if w := web
         sent = to_grpc(sent, w)?
-    fields := h2_fields(sent, g, b, v)
+    fields := h2_fields(sent, req, g, b, v)
     gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
     begin(pool, b)
     mut up := h2_connect(pool, b, g.opts, gap_ms) else err
@@ -353,7 +354,7 @@ fn h2_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
             continue
         r.headers.push(msg.Header(name: f.name, value: f.value))
     r.upstream_headers = r.headers
-    edit_headers(mut r.headers, g.opts, "header_down", v)
+    edit_headers(mut r.headers, g.opts, "header_down", req, v)
     note_load(pool, g, b, r.headers)
     cell := Mutex(List[msg.Header]())
     st := ref H2Body(up: up, trailers: cell)

@@ -434,7 +434,7 @@ fn attempt_one(
     head := http1.request_head(
         req.method,
         upstream_target(req, g.opts, b),
-        up_headers(req, g, b, v),
+        up_headers(req, req, g, b, v),
     )
     mut out := if req.body.len() > 0 then head + req.body else head
     if pp > 0
@@ -456,7 +456,7 @@ fn attempt_one(
         # A streamed body has been read, so it can't go to another backend.
         return failed(err.status, err.message, err.retry and not has_upload(req))
     if rh.status == 101
-        return tunnel_of(pool, g, b, conn, mut rd, r.upstream_headers, v)
+        return tunnel_of(pool, g, b, conn, mut rd, r.upstream_headers, req, v)
     rd.read_ms = gap
     conn.set_timeout(gap)
     note_load(pool, g, b, r.upstream_headers)
@@ -472,7 +472,7 @@ fn attempt_one(
             or hd.name == "content-length"
             continue
         r.headers.push(hd)
-    edit_headers(mut r.headers, g.opts, "header_down", v)
+    edit_headers(mut r.headers, g.opts, "header_down", req, v)
     reuse := rh.keep_alive and pp == 0
     match rh.framing
         http1.Framing.NoBody =>
@@ -619,6 +619,7 @@ fn tunnel_of(
     conn net.Conn,
     mut rd http1.Reader,
     headers List[msg.Header],
+    req msg.Request,
     v route.Vars,
 ) msg.Reply
     mut r := msg.Reply(status: 101, handler: "proxy", upstream: b.text)
@@ -627,7 +628,7 @@ fn tunnel_of(
         if HOP.contains(hd.name) or connection_named.contains(hd.name)
             continue
         r.headers.push(hd)
-    edit_headers(mut r.headers, g.opts, "header_down", v)
+    edit_headers(mut r.headers, g.opts, "header_down", req, v)
     r.headers.push(msg.Header(name: "upgrade", value: "websocket"))
     r.headers.push(msg.Header(name: "connection", value: "upgrade"))
     r.tunnel = msg.Tunnel(
@@ -673,23 +674,26 @@ fn no_slash_end(x str) str
 
 ## The headers sent to the backend: the client's, without hop-by-hop
 ## ones, with `Host` (unless `pass_host off`), the `X-Forwarded-*` set,
-## and the `header_up` edits.
-fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header]
+## and the `header_up` edits, whose placeholders name parts of `asked`, the
+## request as the client sent it.
+fn up_headers(req msg.Request, asked msg.Request, g Group, b Backend, v route.Vars) List[msg.Header]
     named := tokens_of(req.headers, "connection")
     mut out := List[msg.Header]()
     pass_host := bool_opt(g.opts, "pass_host", true)
     host := if pass_host and req.host != "" then host_header(req) else backend_host(b.target)
     out.push(msg.Header(name: "host", value: host))
-    for h in req.headers
-        if h.name == "host" or HOP.contains(h.name) or named.contains(h.name)
+    # By index: a loop over the list itself copies it first.
+    for i in 0..req.headers.len()
+        name := req.headers[i].name
+        if name == "host" or HOP.contains(name) or named.contains(name)
             continue
-        if h.name == "x-forwarded-for"
-            or h.name == "x-forwarded-proto"
-            or h.name == "x-forwarded-host"
-            or h.name == "content-length"
-            or h.name == "forwarded"
+        if name == "x-forwarded-for"
+            or name == "x-forwarded-proto"
+            or name == "x-forwarded-host"
+            or name == "content-length"
+            or name == "forwarded"
             continue
-        out.push(h)
+        out.push(req.headers[i])
     prior := req.header_all("x-forwarded-for").join(", ")
     # The address this connection came from: the trusted proxy's, when the
     # client's came from its header (server/realip.ail).
@@ -720,7 +724,7 @@ fn up_headers(req msg.Request, g Group, b Backend, v route.Vars) List[msg.Header
     if req.wants_websocket() and bool_opt(g.opts, "websocket", true)
         out.push(msg.Header(name: "connection", value: "upgrade"))
         out.push(msg.Header(name: "upgrade", value: "websocket"))
-    edit_headers(mut out, g.opts, "header_up", v)
+    edit_headers(mut out, g.opts, "header_up", asked, v)
     out
 
 ## One `Forwarded` element (RFC 7239 4): `for`, `proto` and `host`. An
@@ -748,7 +752,13 @@ fn backend_host(t config.Target) str
 
 ## Applies `header_up` or `header_down` settings: `-Name` removes, a value
 ## sets (placeholders expanded).
-fn edit_headers(mut hs List[msg.Header], opts List[config.Setting], name str, v route.Vars)
+fn edit_headers(
+    mut hs List[msg.Header],
+    opts List[config.Setting],
+    name str,
+    req msg.Request,
+    v route.Vars,
+)
     for st in config.find_all(opts, name)
         n := st.text("name", "")
         if del := n.strip_prefix("-")
@@ -757,7 +767,7 @@ fn edit_headers(mut hs List[msg.Header], opts List[config.Setting], name str, v 
         else
             low := n.to_lower()
             hs = hs.filter(|h| h.name != low)
-            hs.push(msg.Header(name: low, value: route.expand(st.text("value", ""), v)))
+            hs.push(msg.Header(name: low, value: route.expand(st.text("value", ""), req, v)))
 
 ## The tokens of every value of header `name`, lower case.
 fn tokens_of(hs List[msg.Header], name str) List[str]

@@ -143,7 +143,6 @@ fn answer_routed(ctx Ctx, req msg.Request, t Target) msg.Reply
     if t.site < 0
         return msg.error_page(if ctx.port.tls then 421 else 404)
     v := route.Vars(
-        req: req,
         route: t.chosen.id,
         captures: t.chosen.captures,
         root: text_setting(ctx.plan.routes[t.chosen.id], "root", "path", ""),
@@ -229,7 +228,7 @@ fn to_https(req msg.Request) msg.Reply
 
 ## Access rules, CORS preflights, authentication, rate limits, host
 ## redirects, then the handler.
-fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site str) msg.Reply
+fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, v route.Vars, site str) msg.Reply
     if not allowed(ctx.plan.routes[ch.id], first)
         return msg.error_page(403)
     if r := mw.country_refusal(ctx.plan.routes[ch.id], first)
@@ -250,19 +249,17 @@ fn run_chain(ctx Ctx, first msg.Request, ch route.Chosen, vars route.Vars, site 
         mw.Outcome.Pass(u) => u
     if user == first.user
         # Nothing changed: no copies of the request.
-        mut r := after_auth(ctx, first, ctx.plan.routes[ch.id], vars, site)
+        mut r := after_auth(ctx, first, ctx.plan.routes[ch.id], v, site)
         r.user = user
         return r
     mut req := first
     req.user = user
-    mut v := vars
-    v.req = req
     mut r := after_auth(ctx, req, ctx.plan.routes[ch.id], v, site)
     r.user = req.user
     r
 
 ## Rate limits, host redirects and the handler, for a request let in.
-fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars, site str) msg.Reply
+fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v route.Vars, site str) msg.Reply
     # A request routed again by an internal redirect was counted already.
     verdict := if first.internal then mw.Verdict() else mw.check_all(ctx.lim, s, first)
     if not verdict.ok
@@ -273,13 +270,11 @@ fn after_auth(ctx Ctx, first msg.Request, s List[config.Setting], v0 route.Vars,
         time.sleep_ms(verdict.delay_ms)
     if not s.any(|x| x.name == "plugin")
         # No middleware can change the request: no copies of it.
-        return after_plugins(ctx, first, s, v0, site)
+        return after_plugins(ctx, first, s, v, site)
     mut req := first
-    mut v := v0
     # Extension middleware (`plugin`), in file order.
     if r := run_plugins(s, mut req)
         return r
-    v.req = req
     after_plugins(ctx, req, s, v, site)
 
 ## Host redirects and the handler, after the rate limits and plugins.
@@ -376,7 +371,7 @@ fn run_handler(
     handler config.Setting,
 ) msg.Reply
     match handler.name
-        "respond" => respond(handler, v)
+        "respond" => respond(handler, req, v)
         "redirect" => redirect_to(handler, req, v, true)
         "files" =>
             if v.route >= 0 and v.route < ctx.files_at.len() and ctx.files_at[v.route] == handler.at
@@ -428,10 +423,10 @@ fn in_ranges(st config.Setting, ip List[u8]) bool
     route.in_any(route.ranges_of(words), ip)
 
 ## `respond STATUS [BODY]`.
-fn respond(st config.Setting, v route.Vars) msg.Reply
+fn respond(st config.Setting, req msg.Request, v route.Vars) msg.Reply
     code := st.status("status", 200)
     if st.has("body")
-        return msg.text(code, route.expand(st.text("body", ""), v))
+        return msg.text(code, route.expand(st.text("body", ""), req, v))
     if code >= 400
         return msg.error_page(code)
     msg.empty(code)
@@ -440,7 +435,7 @@ fn respond(st config.Setting, v route.Vars) msg.Reply
 ## a host: the request's path and query are kept (`redirect www.a -> a`).
 fn redirect_to(st config.Setting, req msg.Request, v route.Vars, keep bool) msg.Reply
     code := st.status("status", 301)
-    to := route.expand(st.text("to", "/"), v)
+    to := route.expand(st.text("to", "/"), req, v)
     if to.starts_with("/") or to.contains("://")
         return msg.redirect(code, to)
     msg.redirect(code, "{req.scheme()}://{to}{req.target}")
@@ -513,9 +508,9 @@ fn finish(req msg.Request, s List[config.Setting], packed files.Cache, mut r msg
         if n := name.strip_prefix("-")
             r.remove(n.to_lower())
         elif n := name.strip_prefix("+")
-            r.add(n.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
+            r.add(n.to_lower(), route.expand(h.text("value", ""), req, route.Vars()))
         else
-            r.set(name.to_lower(), route.expand(h.text("value", ""), route.Vars(req: req)))
+            r.set(name.to_lower(), route.expand(h.text("value", ""), req, route.Vars()))
     if c := config.find(s, "compress")
         compress_reply(req, c, packed, mut r)
 

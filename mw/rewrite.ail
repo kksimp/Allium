@@ -17,8 +17,8 @@ use route
         caps := match m
             config.Value.Where(w) => matches(w, req.path) else continue
             _ => continue
-        v := route.Vars(req: req, captures: caps)
-        to := route.expand(st.text("to", ""), v)
+        v := route.Vars(captures: caps)
+        to := route.expand(st.text("to", ""), req, v)
         if not to.starts_with("/")
             continue
         return with_target(req, to)

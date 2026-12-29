@@ -50,7 +50,7 @@ pub fn script_of(req msg.Request, h config.Setting, s List[config.Setting], v ro
     mut tries := [req.path]
     if t := config.find(s, "try")
         if t.texts("paths") != ["off"]
-            tries = [route.expand(p, v) for p in t.texts("paths")]
+            tries = [route.expand(p, req, v) for p in t.texts("paths")]
     for p in tries
         if p.starts_with("=")
             return Script.Missing
@@ -239,7 +239,7 @@ fn cgi_params(
         p.push(("HTTP_HOST", req.host))
     for st in config.find_all(h.children, "param")
         key := st.text("name", "")
-        val := route.expand(st.text("value", ""), v)
+        val := route.expand(st.text("value", ""), req, v)
         p = [x for x in p if x.0 != key]
         p.push((key, val))
     p
@@ -490,7 +490,7 @@ fn php_site(dir str) !
         unreachable("{err}")
     s := c.sites[0].settings
     h := config.find(s, "fastcgi") else unreachable("fastcgi")
-    show := |p str| show_script(script_of(fcgi_req(p), h, s, route.Vars(req: fcgi_req(p))))
+    show := |p str| show_script(script_of(fcgi_req(p), h, s, route.Vars()))
     assert_eq(show("/"), "run /index.php ")
     assert_eq(show("/index.php/a/b"), "run /index.php /a/b")
     assert_eq(show("/blog/"), "run /blog/index.php ")

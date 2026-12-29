@@ -2,9 +2,8 @@
 ## the rest of the table in docs/config.md. `{{` and `}}` are literal braces.
 use msg
 
-## What placeholders are filled from.
+## What placeholders are filled from besides the request itself.
 pub struct Vars
-    pub req msg.Request
     pub captures List[str] = []
     pub root str = ""
     pub request_id str = ""
@@ -14,7 +13,7 @@ pub struct Vars
 ## `t` with each placeholder replaced. An unknown placeholder is left as
 ## written, so a typo shows in the output rather than vanishing (the
 ## configuration check reports unknown names before this runs).
-pub fn expand(t str, v Vars) str
+pub fn expand(t str, req msg.Request, v Vars) str
     if not t.contains("\{")
         return t.replace("}}", "}")
     cs := t.chars()
@@ -34,7 +33,7 @@ pub fn expand(t str, v Vars) str
                 out.push(t.slice(i, cs.len()))
                 break
             name := t.slice(i + 1, j)
-            out.push(value_of(name, v) else "\{{name}}")
+            out.push(value_of(name, req, v) else "\{{name}}")
             i = j + 1
             continue
         if c == '}' and i + 1 < cs.len() and cs[i + 1] == '}'
@@ -46,41 +45,40 @@ pub fn expand(t str, v Vars) str
     out.join("")
 
 ## The value of one placeholder, or none when the name is unknown.
-pub fn value_of(name str, v Vars) str?
-    # `v.req` is read in place: bound to a local, the request would be copied.
+pub fn value_of(name str, req msg.Request, v Vars) str?
     match name
-        "host" => v.req.host
-        "uri" => v.req.uri()
-        "path" => v.req.path
-        "query" => v.req.query
-        "query_suffix" => if v.req.query == "" then "" else "?{v.req.query}"
-        "scheme" => v.req.scheme()
-        "method" => v.req.method
-        "protocol" => v.req.version
-        "remote_ip" => v.req.remote_ip()
-        "remote_port" => v.req.remote_port()
-        "remote_user" => v.req.user
-        "country" => v.req.country
-        "server_port" => "{v.req.port}"
+        "host" => req.host
+        "uri" => req.uri()
+        "path" => req.path
+        "query" => req.query
+        "query_suffix" => if req.query == "" then "" else "?{req.query}"
+        "scheme" => req.scheme()
+        "method" => req.method
+        "protocol" => req.version
+        "remote_ip" => req.remote_ip()
+        "remote_port" => req.remote_port()
+        "remote_user" => req.user
+        "country" => req.country
+        "server_port" => "{req.port}"
         "forwarded_for" =>
-            if prior := v.req.header("x-forwarded-for")
-                return "{prior}, {v.req.remote_ip()}"
-            v.req.remote_ip()
+            if prior := req.header("x-forwarded-for")
+                return "{prior}, {req.remote_ip()}"
+            req.remote_ip()
         "request_id" => v.request_id
         "root" => v.root
-        "tls_version" => v.req.tls_version
-        "tls_client_name" => v.req.client_name
+        "tls_version" => req.tls_version
+        "tls_client_name" => req.client_name
         _ =>
             if n := name.to_int()
                 if n >= 1 and n <= 9
                     return if n < v.captures.len() then v.captures[n] else ""
                 return none
             if h := name.strip_prefix("header.")
-                return v.req.header(h.to_lower()) else ""
+                return req.header(h.to_lower()) else ""
             if k := name.strip_prefix("cookie.")
-                return cookie_value(v.req, k) else ""
+                return cookie_value(req, k) else ""
             if k := name.strip_prefix("arg.")
-                return query_value(v.req.query, k) else ""
+                return query_value(req.query, k) else ""
             none
 
 @test fn placeholders_expand()
@@ -97,11 +95,11 @@ pub fn value_of(name str, v Vars) str?
         host: "ex.com",
         peer: "10.0.0.1:5000",
     )
-    v := Vars(req: req, captures: ["/a", "a"])
-    assert_eq(expand("https://\{host}\{uri}", v), "https://ex.com/a?x=1")
+    v := Vars(captures: ["/a", "a"])
+    assert_eq(expand("https://\{host}\{uri}", req, v), "https://ex.com/a?x=1")
     assert_eq(
-        expand("\{path}\{query_suffix} \{remote_ip}:\{remote_port}", v),
+        expand("\{path}\{query_suffix} \{remote_ip}:\{remote_port}", req, v),
         "/a?x=1 10.0.0.1:5000",
     )
-    assert_eq(expand("\{header.User-Agent}/\{cookie.k}/\{arg.x}/\{1}", v), "t/v/1/a")
-    assert_eq(expand("\{\{literal}} \{nope}", v), "\{literal} \{nope}")
+    assert_eq(expand("\{header.User-Agent}/\{cookie.k}/\{arg.x}/\{1}", req, v), "t/v/1/a")
+    assert_eq(expand("\{\{literal}} \{nope}", req, v), "\{literal} \{nope}")

@@ -34,7 +34,7 @@ fn opts(dir str) Options
 ## when one route serves the whole site).
 fn go(o Options, r msg.Request) msg.Reply
     mut at := r
-    mut reply := serve(at, o, route.Vars(req: at))
+    mut reply := serve(at, o, route.Vars())
     mut hops := 0
     while reply.reroute != "" and hops < 10
         to := reply.reroute
@@ -42,7 +42,7 @@ fn go(o Options, r msg.Request) msg.Reply
         at.path = if q >= 0 then to.slice(0, q) else to
         at.query = if q >= 0 then to.slice(q + 1, to.len()) else ""
         at.target = to
-        reply = serve(at, o, route.Vars(req: at))
+        reply = serve(at, o, route.Vars())
         hops += 1
     _ := match reply.body
         msg.Body.File(fd, p, off, n) =>
@@ -190,18 +190,15 @@ fn go(o Options, r msg.Request) msg.Reply
     dir := test.temp_dir()
     site(dir)?
     mut o := opts(dir)
-    assert_eq(
-        serve(req("/sub/", []), o, route.Vars(req: req("/sub/", []))).reroute,
-        "/sub/index.html",
-    )
+    assert_eq(serve(req("/sub/", []), o, route.Vars()).reroute, "/sub/index.html")
     mut q := req("/sub/", [])
     q.query = "a=1"
-    assert_eq(serve(q, o, route.Vars(req: q)).reroute, "/sub/index.html?a=1")
+    assert_eq(serve(q, o, route.Vars()).reroute, "/sub/index.html?a=1")
     o.try = ["\{path}", "/index.php?\{query}"]
     mut p := req("/pretty/url", [])
     p.query = "x=2"
-    assert_eq(serve(p, o, route.Vars(req: p)).reroute, "/index.php?x=2")
-    assert_eq(serve(req("/a.txt", []), o, route.Vars(req: req("/a.txt", []))).reroute, "")
+    assert_eq(serve(p, o, route.Vars()).reroute, "/index.php?x=2")
+    assert_eq(serve(req("/a.txt", []), o, route.Vars()).reroute, "")
 
 @test fn range_headers_parse()
     assert_eq(parse_ranges("bytes=0-0", 5), [(0, 0)])
@@ -269,10 +266,7 @@ fn go(o Options, r msg.Request) msg.Reply
     d := go(o, req("/static/sub", []))
     assert_eq(d.status, 301)
     assert_eq(d.header("location"), "/static/sub/")
-    assert_eq(
-        serve(req("/static/sub/", []), o, route.Vars(req: req("/static/sub/", []))).reroute,
-        "/static/sub/index.html",
-    )
+    assert_eq(serve(req("/static/sub/", []), o, route.Vars()).reroute, "/static/sub/index.html")
     assert_eq(go(o, req("/other/a.txt", [])).status, 404)
 
 ## A named route as try's last entry is an internal redirect to it, with
@@ -283,7 +277,7 @@ fn go(o Options, r msg.Request) msg.Reply
     mut o := opts(dir)
     o.try = ["\{path}", "@app"]
     assert_eq(go(o, req("/a.txt", [])).length, 10)
-    assert_eq(serve(req("/nope", []), o, route.Vars(req: req("/nope", []))).reroute, "@app")
+    assert_eq(serve(req("/nope", []), o, route.Vars()).reroute, "@app")
 
 @test fn link_targets_are_compared_by_segment()
     assert_eq(below("/srv/www", "/srv/www/a/b"), ["a", "b"])

@@ -183,12 +183,12 @@ fn disk_purge(cache Cache, key str, prefix bool) int
     _ := store(first, c, "GETa.test/d", req, msg.text(200, "on disk"))
     # A new cache, as after a restart: the memory is empty, the disk is not.
     second := new_cache()
-    got := lookup(second, c, req, route.Vars(req: req))
+    got := lookup(second, c, req, route.Vars())
     assert_eq(status_of(got), "fresh")
     other := get_req("/other")
-    assert_eq(status_of(lookup(second, c, other, route.Vars(req: other))), "miss")
+    assert_eq(status_of(lookup(second, c, other, route.Vars())), "miss")
     # One entry in memory (brought back by the hit) and one on disk.
     assert_eq(purge(second, "GETa.test/", true), 2)
-    assert_eq(status_of(lookup(new_cache(), c, req, route.Vars(req: req))), "miss")
+    assert_eq(status_of(lookup(new_cache(), c, req, route.Vars())), "miss")
     for f in fs.walk(dir) else []
         fs.remove(f) else continue
