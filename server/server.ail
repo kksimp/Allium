@@ -1487,15 +1487,16 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
     if s.protocol != "" and s.protocol != "websocket"
         h2_send(s, on, method, msg.error_page(501))
         return
-    for f in s.fields
-        if f.name == ":method"
-            method = f.value
-        elif f.name == ":path"
-            target = f.value
-        elif f.name == ":authority"
-            authority = f.value
-        elif not f.name.starts_with(":")
-            headers.push(msg.Header(name: f.name, value: f.value))
+    # By index: a loop over the list itself copies it first.
+    for i in 0..s.fields.len()
+        if s.fields[i].name == ":method"
+            method = s.fields[i].value
+        elif s.fields[i].name == ":path"
+            target = s.fields[i].value
+        elif s.fields[i].name == ":authority"
+            authority = s.fields[i].value
+        elif not s.fields[i].name.starts_with(":")
+            headers.push(msg.Header(name: s.fields[i].name, value: s.fields[i].value))
     if authority != "" and not headers.any(|h| h.name == "host")
         headers.push(msg.Header(name: "host", value: authority))
     if too := http1.fields_over(headers, live.limits)
@@ -1615,15 +1616,17 @@ fn h2_reply_fields(r msg.Reply, on On) List[http2.Field]
         tick(mut c, now)
         date = c.date
     fs.push(http2.Field(name: "date", value: date))
-    for h in r.headers
+    # By index: a loop over the list itself copies it first.
+    for i in 0..r.headers.len()
+        name := r.headers[i].name
         # Allium's own `server` and `date` stand; a backend's are left out.
-        if h.name == "connection"
-            or h.name == "transfer-encoding"
-            or h.name == "keep-alive"
-            or h.name == "server"
-            or h.name == "date"
+        if name == "connection"
+            or name == "transfer-encoding"
+            or name == "keep-alive"
+            or name == "server"
+            or name == "date"
             continue
-        fs.push(http2.Field(name: h.name, value: h.value))
+        fs.push(http2.Field(name: name, value: r.headers[i].value))
     fs
 
 ## Sends a reply on an HTTP/2 stream; returns the body bytes sent.

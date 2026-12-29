@@ -18,7 +18,7 @@ pub fn error_pages(s List[config.Setting], req msg.Request, v route.Vars, r msg.
         codes := st.statuses("status")
         if not codes.contains(r.status)
             continue
-        page := route.expand(st.text("page", ""), v)
+        page := route.expand(st.text("page", ""), req, v)
         if page.contains("://")
             return msg.redirect(302, page)
         if not page.starts_with("/")
@@ -53,7 +53,7 @@ fn page_reply(
         return orig
     if template
         text := page_text(mut got) else return orig
-        out := fill(text, v, orig.status).to_bytes()
+        out := fill(text, req, v, orig.status).to_bytes()
         got.body = msg.Body.Data(out)
         got.file = ""
         got.length = out.len()
@@ -87,7 +87,7 @@ fn page_reply(
 
 ## `text` with each `{name}` that names a placeholder filled in, escaped
 ## for HTML. Other braces (CSS, scripts) are left as written.
-pub fn fill(text str, v route.Vars, status int) str
+pub fn fill(text str, req msg.Request, v route.Vars, status int) str
     if not text.contains("\{")
         return text
     parts := text.split("\{")
@@ -98,7 +98,7 @@ pub fn fill(text str, v route.Vars, status int) str
             out.push("\{{part}")
             continue
         name := part.slice(0, end)
-        got := if is_name(name) then known(name, v, status) else none
+        got := if is_name(name) then known(name, req, v, status) else none
         if value := got
             out.push(files.esc(value))
             out.push(part.slice(end + 1, part.len()))
@@ -111,11 +111,11 @@ fn is_name(n str) bool
         and n.len() <= 64
         and n.chars().all(|c| c.is_alnum() or c == '_' or c == '.' or c == '-')
 
-fn known(name str, v route.Vars, status int) str?
+fn known(name str, req msg.Request, v route.Vars, status int) str?
     match name
         "status" => "{status}"
         "status_text" => msg.status_text(status)
-        _ => route.value_of(name, v)
+        _ => route.value_of(name, req, v)
 
 @test fn templates_fill_and_escape()
     req := msg.Request(
@@ -127,9 +127,9 @@ fn known(name str, v route.Vars, status int) str?
         host: "ex.com",
         peer: "10.0.0.1:5000",
     )
-    v := route.Vars(req: req, request_id: "r1")
+    v := route.Vars(request_id: "r1")
     page := "<style>body \{ margin: 0 }</style><h1>\{status} \{status_text}</h1>\{path} \{request_id} \{nope} \{"
     assert_eq(
-        fill(page, v, 404),
+        fill(page, req, v, 404),
         "<style>body \{ margin: 0 }</style><h1>404 Not Found</h1>/&lt;b&gt; r1 \{nope} \{",
     )

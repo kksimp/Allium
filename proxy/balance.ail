@@ -94,7 +94,7 @@ fn pick(mut m Map[str, Stat], g Group, req msg.Request, tried List[str], now int
         "first" => live[0]
         "random" => two_choices(g, live, m)
         "ip-hash" => hashed(g, live, req.remote_ip())
-        "hash" => hashed(g, live, route.expand(g.policy.1, route.Vars(req: req)))
+        "hash" => hashed(g, live, route.expand(g.policy.1, req, route.Vars()))
         _ => smooth(mut m, g, live, now)
 
 fn up(s Stat, now int) bool

@@ -153,6 +153,7 @@ pub fn Cache.lookup(self, rule Rule, req msg.Request, v route.Vars, site str) Lo
     # another's answers; `key` widens or narrows that.
     scope := if rule.key != "" then route.expand(
         rule.key,
+        req,
         v,
     ) else "{req.host}{req.path}|{api_key(req)}"
     norm := canonical(drop_fields(doc))

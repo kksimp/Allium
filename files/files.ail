@@ -83,7 +83,7 @@ fn serve_try(req msg.Request, o Options, v route.Vars, c Cache) msg.Reply
         if code := t.strip_prefix("=")
             n := code.to_int() else 404
             return msg.error_page(n)
-        want := route.expand(t, v)
+        want := route.expand(t, req, v)
         if i == last
             # A path, or a named route (`@app`) the request goes to as it is.
             if not want.starts_with("/") and not t.starts_with("@")

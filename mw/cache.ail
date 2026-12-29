@@ -108,7 +108,7 @@ pub fn lookup(cache Cache, c config.Setting, req msg.Request, v route.Vars) Foun
     methods := child_texts(c, "methods", "names")
     if not (if methods.len() > 0 then methods.contains(req.method) else req.method == "GET")
         return Found.Skip
-    key := route.expand(child_text(c, "key", "\{method}\{host}\{uri}"), v)
+    key := route.expand(child_text(c, "key", "\{method}\{host}\{uri}"), req, v)
     now := now_ms()
     # Read before the entry: a purge after this makes the reply too old to keep.
     changes := cache.changes.load()
@@ -363,7 +363,7 @@ fn status_of(f Found) str
     cache := new_cache()
     c := cache_rule("cache")
     req := get_req("/a")
-    v := route.Vars(req: req)
+    v := route.Vars()
     # No freshness and no ttl: not kept.
     _ := store(cache, c, "k1", req, msg.text(200, "x"))
     assert_eq(status_of(lookup(cache, c, req, v)), "miss")
@@ -375,13 +375,13 @@ fn status_of(f Found) str
     ns.set("cache-control", "no-store")
     b := get_req("/b")
     _ := store(cache, c, "GETa.test/b", b, ns)
-    assert_eq(status_of(lookup(cache, c, b, route.Vars(req: b))), "miss")
+    assert_eq(status_of(lookup(cache, c, b, route.Vars())), "miss")
     mut ck := msg.text(200, "z")
     ck.set("cache-control", "max-age=60")
     ck.set("set-cookie", "s=1")
     cr := get_req("/c")
     _ := store(cache, c, "GETa.test/c", cr, ck)
-    assert_eq(status_of(lookup(cache, c, cr, route.Vars(req: cr))), "miss")
+    assert_eq(status_of(lookup(cache, c, cr, route.Vars())), "miss")
     post := msg.Request(
         method: "POST",
         target: "/a",
@@ -390,7 +390,7 @@ fn status_of(f Found) str
         version: "HTTP/1.1",
         host: "a.test",
     )
-    assert_eq(status_of(lookup(cache, c, post, route.Vars(req: post))), "skip")
+    assert_eq(status_of(lookup(cache, c, post, route.Vars())), "skip")
 
 @test fn vary_and_eviction()
     cache := new_cache()
@@ -400,17 +400,17 @@ fn status_of(f Found) str
     mut r := msg.text(200, "hello")
     r.set("vary", "Accept-Language")
     _ := store(cache, c, "GETa.test/v", a, r)
-    assert_eq(status_of(lookup(cache, c, a, route.Vars(req: a))), "fresh")
+    assert_eq(status_of(lookup(cache, c, a, route.Vars())), "fresh")
     mut fr := a
     fr.headers = [msg.Header(name: "accept-language", value: "fr")]
-    assert_eq(status_of(lookup(cache, c, fr, route.Vars(req: fr))), "miss")
+    assert_eq(status_of(lookup(cache, c, fr, route.Vars())), "miss")
     # Entries over a share of the size are not kept; many small ones push
     # the oldest out.
     big := get_req("/big")
     _ := store(cache, c, "GETa.test/big", big, msg.text(200, "x".repeat(200)))
-    assert_eq(status_of(lookup(cache, c, big, route.Vars(req: big))), "miss")
+    assert_eq(status_of(lookup(cache, c, big, route.Vars())), "miss")
     for i in 0..20
         q := get_req("/n{i}")
         _ := store(cache, c, "GETa.test/n{i}", q, msg.text(200, "n"))
     assert(cache.used.load() <= 1024)
-    assert_eq(status_of(lookup(cache, c, a, route.Vars(req: a))), "miss")
+    assert_eq(status_of(lookup(cache, c, a, route.Vars())), "miss")

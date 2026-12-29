@@ -328,7 +328,7 @@ fn h3_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
     if req.wants_websocket()
         return failed(502, "{b.key}: WebSocket over an HTTP/3 backend is not supported", false)
     sent := whole_body(req)?
-    fields := h2_fields(sent, g, b, v)
+    fields := h2_fields(sent, req, g, b, v)
     gap_ms := dur_opt(g.opts, "read_timeout", READ_MS)
     begin(pool, b)
     mut up := h3_connect(pool, b, g.opts, gap_ms) else err
@@ -354,7 +354,7 @@ fn h3_attempt(pool Pool, g Group, b Backend, req msg.Request, v route.Vars) msg.
             continue
         r.headers.push(msg.Header(name: f.name, value: f.value))
     r.upstream_headers = r.headers
-    edit_headers(mut r.headers, g.opts, "header_down", v)
+    edit_headers(mut r.headers, g.opts, "header_down", req, v)
     note_load(pool, g, b, r.headers)
     cell := Mutex(List[msg.Header]())
     st := ref H3Body(up: up, trailers: cell)
