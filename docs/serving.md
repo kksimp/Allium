@@ -1016,6 +1016,13 @@ and the server's memory grows by about 115 MB (28 MB to 143 MB in that
 test). Set `AIL_GC_GOAL_MB` in the environment to choose another goal; Allium
 then leaves the setting to AIL (AIL rule mem.gc.9).
 
+The goal is not a limit: Allium sets no memory limit of its own. If you set
+one with `AIL_MAX_MEMORY_MB`, give it at least twice the memory the server
+normally uses. Closer to that, a large allocation can fail although enough
+memory is free in total, because no free piece is long enough, and the
+server then stops
+([kksimp/ail#3658](https://github.com/kksimp/ail/issues/3658)).
+
 `workers` in the global block sets the size of that pool: a number from 1
 to 64, or `auto` for every core the machine has (slower efficiency cores
 included). Without it the pool is the cores the process may use (the fast
