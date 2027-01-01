@@ -1,6 +1,6 @@
-## The short path for static files and cache hits over HTTP/1.1 and HTTP/3: a reply the
-## full path made, kept as the bytes it sent, and sent again to the next
-## plain `GET` for the same path of the same site.
+## The short path for static files and cache hits over HTTP/1.1, HTTP/2 and
+## HTTP/3: a reply the full path made, kept as the bytes it sent, and sent again to
+## the next plain `GET` for the same path of the same site.
 ##
 ## Nothing here decides what a reply says. A reply is kept only when the
 ## site's configuration and the path alone decide it (`simple_site`), used
@@ -46,6 +46,10 @@ struct Ready
     headers List[msg.Header]
     ## Over HTTP/3, the HEADERS frame and the start of the DATA frame.
     head bytes = b""
+    ## Over HTTP/2, the reply's fields (the date second, as `h2_reply_fields`
+    ## puts it) and the reply made from them and `whole` (server/ready_h2.ail).
+    fields List[http2.Field] = []
+    answer http2.Answer? = none
 
 ## The replies kept for one site of one port, by path. Each thread keeps its
 ## own, those of each kind (`LANE_KEEP`) in a lane of their own
@@ -63,11 +67,12 @@ struct ReadySite
     used Atomic[int]
 
 ## The kinds of lane: HTTP/1.1 replies that keep the connection open, those
-## that close it, and HTTP/3 replies.
+## that close it, HTTP/3 replies and HTTP/2 replies.
 LANE_KEEP := 0
 LANE_CLOSE := 1
 LANE_H3 := 2
-READY_LANES := 3
+LANE_H2 := 3
+READY_LANES := 4
 
 ## Paths kept per lane of a site, and bytes kept per port; a full lane
 ## starts again empty.
@@ -299,7 +304,7 @@ fn add_ready(rs ReadySite, path str, lane int, e Ready)
             size = 0
     rs.used.add(size - freed)
 
-## Whether an HTTP/3 request with `fields` and no body is a plain `GET` that a
+## Whether an HTTP/2 or HTTP/3 request with `fields` and no body is a plain `GET` that a
 ## site of `ctx` may have a reply ready for.
 fn plain_fields(fields List[http2.Field], ctx Ctx) bool
     mut get := false

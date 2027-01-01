@@ -1564,7 +1564,7 @@ fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
     keys := self.spaces[sp].tx else return b""
     pn := self.spaces[sp].next_pn
     self.spaces[sp].next_pn += 1
-    payload := frames_bytes(frames)
+    payload := frames_parts(frames)
     mut head := List[u8]()
     if sp == APP
         head.push((64 | (self.phase << 2) | 3).to_u8())
@@ -1581,7 +1581,7 @@ fn Conn.packet(mut self, sp int, frames List[Frame], pad int, now int) bytes
         if sp == INITIAL
             put_varint(mut head, self.token.len())
             head.push_bytes(self.token)
-        n := 4 + payload.len() + 16
+        n := 4 + frames_len(frames) + 16
         head.push((64 | (n >> 8)).to_u8())
         head.push((n & 255).to_u8())
     for s in [24, 16, 8, 0]

@@ -164,7 +164,7 @@ fn client_initial(h Header, pn int, f Frame, k Keys) bytes
     head.push((n & 255).to_u8())
     for s in [24, 16, 8, 0]
         head.push(((pn >> s) & 255).to_u8())
-    mut d := protect(bytes.from_list(head), 4, pn, payload, k).to_list()
+    mut d := protect(bytes.from_list(head), 4, pn, [payload], k).to_list()
     while d.len() < 1200
         d.push(0.to_u8())
     bytes.from_list(d)

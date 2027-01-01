@@ -28,6 +28,7 @@ CONF = f"""global
     admin 127.0.0.1:{ADMIN}
     log {DIR}/cache.log format json
 :{SITE}
+    http2 on
     cache
         ttl 3s
     proxy -> 127.0.0.1:{BACK}
@@ -132,6 +133,19 @@ def main():
     get(c, "a", "/r", range="bytes=0-1")
     if ready() != used:
         return "a range request took the short path"
+    # Over HTTP/2, where this curl has it: many hits on one connection, then a purge.
+    url = f"http://127.0.0.1:{SITE}/h2"
+    curl = ["curl", "-s", "-i", "--noproxy", "*", "--http2-prior-knowledge"]
+    if b"HTTP2" in subprocess.run(["curl", "-V"], capture_output=True).stdout:
+        for fetched in (1, 2):
+            used = ready()
+            out = subprocess.run(curl + [url] * 40, capture_output=True).stdout.decode()
+            bodies = re.findall(r"^\[.*?\]", out, re.M)
+            if len(bodies) != 40 or any(json.loads(b)[1:3] != ["/h2", fetched] for b in bodies):
+                return f"over HTTP/2, fetch {fetched}: {out[:300]!r}"
+            if out.count("cache-status: allium; hit") != 39 or ready() - used < 30:
+                return f"over HTTP/2: {ready() - used} by the short path"
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req).read()
     time.sleep(0.3)
     lines = [json.loads(x) for x in open(f"{DIR}/cache.log")]
     if len({json.dumps(sorted(x)) for x in lines if x["uri"] == "/x"}) > 2:

@@ -648,6 +648,36 @@ Requests per second, medians of 6 to 8 rounds in turn on one 4-core cloud host
 The plain rows compare Allium without and with the new short path, the TLS rows the same
 Allium, short path included, without and with the AIL change.
 
+### The short path over HTTP/2, and the proxy rows on AIL v0.3.1 (cloud check, 2027-01-01)
+
+Small static files over HTTP/2 now take the short path too: the task that reads the
+connection sends the kept reply itself, where each request had a task of its own. Allium
+before (AIL v0.3.0) and after (AIL v0.3.1), run in turn on one 4-core cloud host with two
+server cores, medians of four 10-second runs
+([all runs](../bench/results/2027-01-01-cloud-v031/README.md)):
+
+| HTTP/2, 1 KB file | Before | After |
+|---|---:|---:|
+| Requests per second | 121,700 | 270,400 |
+| Server CPU per request | 15.6 µs | 6.9 µs |
+
+The harness on the same host right before, requests per second, medians of 3:
+
+| Row | Workload | nginx | Allium | Allium's share |
+|---|---|---:|---:|---:|
+| 3 | Reverse proxy | 97,216 (load-capped) | 59,100 | 61% or less |
+| 5 | HTTP/2 over TLS | 240,170 | 252,144 | 105% (within the spread of the runs) |
+| 8 | HTTP/3 over QUIC | 272,358 | 169,034 | 62% |
+| 9 | Proxy cache hit | 136,537 | 177,994 | 130% |
+| 11 | Least-connections balancing | 95,295 (load-capped) | 57,993 | 61% or less |
+
+The slowest 1% of HTTP/2 requests take 92 ms or more, against 48 ms with nginx: with
+6,400 requests open at once, Allium answers them less evenly.
+
+An HTTP/3 packet is now sealed in one step with one copy of its data. Over HTTP/3 that made
+no difference beyond the noise of these runs: 118,700 and 119,400 requests per second, 13.6
+and 13.1 µs of CPU.
+
 ### The short path over HTTP/3 and for cache hits (cloud check, 2026-12-26)
 
 Small static files over HTTP/3, and busy cache hits, now take the short path that small

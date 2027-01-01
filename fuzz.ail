@@ -486,7 +486,7 @@ fn positionless(c config.Config) str
     for i in 0..4
         head.push(((n >> (8 * (3 - i))) & 255).to_u8())
     keys, _ := quic.initial_keys(id)
-    pkt := quic.protect(bytes.from_list(head), 4, n, body, keys)
+    pkt := quic.protect(bytes.from_list(head), 4, n, [body], keys)
     hs := quic.split_datagram(pkt, 8) else err
         unreachable("our own Initial does not split: {err}")
     assert_eq(hs.len(), 1)

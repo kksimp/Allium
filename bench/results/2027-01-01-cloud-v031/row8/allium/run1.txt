@@ -1,0 +1,41 @@
+starting benchmark...
+spawning thread #0: 32 total client(s). Timing-based test with 0s of warm-up time and 8s of main duration for measurements.
+spawning thread #1: 32 total client(s). Timing-based test with 0s of warm-up time and 8s of main duration for measurements.
+Warm-up started for thread #1.
+Warm-up started for thread #0.
+progress: 9% of clients started
+progress: 18% of clients started
+progress: 28% of clients started
+progress: 37% of clients started
+progress: 46% of clients started
+progress: 56% of clients started
+progress: 65% of clients started
+progress: 75% of clients started
+progress: 84% of clients started
+progress: 93% of clients started
+Warm-up phase is over for thread #0.
+Main benchmark duration is started for thread #0.
+Warm-up phase is over for thread #1.
+Main benchmark duration is started for thread #1.
+TLS Protocol: TLSv1.3
+Cipher: TLS_AES_128_GCM_SHA256
+Server Temp Key: X25519 253 bits
+Application protocol: h3
+Main benchmark duration is over for thread #0. Stopping all clients.
+Stopped all clients for thread #0
+Main benchmark duration is over for thread #1. Stopping all clients.
+Stopped all clients for thread #1
+
+finished in 8.02s, 171555.88 req/s, 189.91MB/s
+requests: 1372447 total, 1378847 started, 1372447 done, 1372447 succeeded, 0 failed, 0 errored, 0 timeout
+status codes: 1372447 2xx, 0 3xx, 0 4xx, 0 5xx
+traffic: 1.48GB (1593115635) total, 166.24MB (174320207) headers (space savings 33.16%), 1.31GB (1405542400) data
+UDP datagram: 28021 sent, 1157481 received
+                     min         max         mean         sd        +/- sd
+time for request:     3.48ms       1.13s     20.15ms     38.50ms    99.67%
+time for connect:     4.40ms     32.66ms     19.40ms      8.66ms    48.44%
+time to 1st byte:    16.63ms    187.68ms     52.98ms     50.94ms    85.94%
+req/s           :    1911.35     4123.84     2679.79      620.56    71.88%
+p99_us: 42247
+server_cpu_busy: 85% 85%
+load_cpu_busy: 62% 64%

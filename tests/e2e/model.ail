@@ -38,8 +38,8 @@ fn main() !
         io.exit(2)
     m := Mock(
         name: a[0],
-        delay: if a.len() > 2 then a[2].to_int() else 0 else 0,
-        tokens: if a.len() > 3 then a[3].to_int() else 8 else 8,
+        delay: (if a.len() > 2 then a[2].to_int() else 0) else 0,
+        tokens: (if a.len() > 3 then a[3].to_int() else 8) else 8,
         busy: Atomic(0),
         outbox: Mutex(List[Note]()),
         calls: Atomic(0),
@@ -322,7 +322,7 @@ fn mcp_sse(c net.Conn, m Mock, r Req) bool ! net.NetError
 
 fn mcp_post(c net.Conn, m Mock, r Req) bool ! net.NetError
     q := r.path.split("?")
-    session := if q.len() > 1 then q[1].strip_prefix("session=") else "" else ""
+    session := (if q.len() > 1 then q[1].strip_prefix("session=") else "") else ""
     ans := mcp_answer(m, r.body)
     if ans != ""
         with m.outbox as mut box
