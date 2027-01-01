@@ -79,11 +79,10 @@ you already have, set `AIL_SRC=/path/to/ail`; the script moves it to the
 pinned commit.
 
 AIL builds itself from a published seed binary. Hosts that can't reach the
-seed mirror (some cloud sandboxes) fall back to the *seed chain*: the script
-downloads the oldest seed on AIL's GitHub releases and rebuilds the compiler
-at the commit each later seed was cut from, about a minute per step, until it
-reaches the pin. When AIL publishes a new seed to GitHub releases, the chain
-in `tools/ail.sh` can be shortened.
+seed mirror (some cloud sandboxes) fall back to the compiler in AIL's
+ready-built release (v0.3.0), checked against the release's `SHA256SUMS`, and
+build the pinned AIL with it. A later pin that this compiler cannot build needs
+the commit each newer seed was cut from in `CHAIN_COMMITS` in `tools/ail.sh`.
 
 To move Allium to a newer AIL, change `.ail-version` and `AIL_COMMIT`
 together and run `tools/test.sh`. During development the pin may name an

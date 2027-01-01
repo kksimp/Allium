@@ -180,7 +180,7 @@ fn log_at(s List[config.Setting]) int
             return i
     -1
 
-## Logs the request `req`, answered with `reply`, `bytes` of body and in `ms`
+## Logs the request `req`, answered with `reply`, `sent` bytes of body and in `ms`
 ## milliseconds, as the `log` setting in force says (with the global one as
 ## the fallback). Everything is read in place: a copy of the request, the
 ## reply or the setting for every line cost more than the line itself.
@@ -190,22 +190,22 @@ pub fn record(
     global List[config.Setting],
     req msg.Request,
     reply msg.Reply,
-    bytes int,
+    sent int,
     ms float,
 )
     i := log_at(s)
     if i >= 0
-        record_as(logs, s[i], req, reply, bytes, ms)
+        record_as(logs, s[i], req, reply, sent, ms)
         return
     k := log_at(global)
     if k >= 0
-        record_as(logs, global[k], req, reply, bytes, ms)
+        record_as(logs, global[k], req, reply, sent, ms)
 
-fn record_as(logs Logs, st config.Setting, req msg.Request, reply msg.Reply, bytes int, ms float)
+fn record_as(logs Logs, st config.Setting, req msg.Request, reply msg.Reply, sent int, ms float)
     to := st.text("to", "off")
     if to == "off"
         return
-    l := line_of(st, req, reply, bytes, ms)
+    l := line_of(st, req, reply, sent, ms)
     if to == "stdout"
         print(l)
     elif to == "stderr"
@@ -219,20 +219,20 @@ fn record_as(logs Logs, st config.Setting, req msg.Request, reply msg.Reply, byt
             io.eprint("allium: can't write the access log {to}: {err}")
 
 ## One log line.
-pub fn line_of(st config.Setting, req msg.Request, reply msg.Reply, bytes int, ms float) str
+pub fn line_of(st config.Setting, req msg.Request, reply msg.Reply, sent int, ms float) str
     if st.has("template")
         # `{remote_user}` is the user `auth` let in, which the reply holds.
         mut r := req
         r.user = reply.user
-        return template(st.text("template", ""), r, reply, bytes, ms)
+        return template(st.text("template", ""), r, reply, sent, ms)
     match st.text("format", "combined")
-        "common" => common(req, reply, bytes)
-        "json" => json_line(req, reply, bytes, ms)
-        _ => "{common(req, reply, bytes)} \"{q(req.header("referer") else "-")}\" \"{q(req.header("user-agent") else "-")}\""
+        "common" => common(req, reply, sent)
+        "json" => json_line(req, reply, sent, ms)
+        _ => "{common(req, reply, sent)} \"{q(req.header("referer") else "-")}\" \"{q(req.header("user-agent") else "-")}\""
 
-fn common(r msg.Request, reply msg.Reply, bytes int) str
+fn common(r msg.Request, reply msg.Reply, sent int) str
     user := if reply.user == "" then "-" else q(reply.user)
-    "{r.remote_ip()} - {user} [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {reply.status} {bytes}"
+    "{r.remote_ip()} - {user} [{clf_time(time.now_ms())}] \"{q(request_line(r))}\" {reply.status} {sent}"
 
 fn request_line(r msg.Request) str
     "{r.method} {r.target} {r.version}"
@@ -268,11 +268,11 @@ fn clf_time(ms int) str
     "{d:02}/{MONTHS[m - 1]}/{y}:{s / 3600:02}:{s % 3600 / 60:02}:{s % 60:02} +0000"
 
 ## One JSON object, written straight to text; `Json` escapes what needs it.
-fn json_line(r msg.Request, e msg.Reply, bytes int, ms float) str
+fn json_line(r msg.Request, e msg.Reply, sent int, ms float) str
     user := if e.user == "" then "" else ",\"user\":{js(e.user)}"
     upstream := if e.upstream == "" then "" else ",\"upstream\":{js(e.upstream)}"
     notes := json_notes(e.notes_now())
-    "\{\"time\":\"{iso(time.now_ms())}\",\"remote_ip\":{js(r.remote_ip())},\"host\":{js(r.host)},\"method\":{js(r.method)},\"uri\":{js(r.target)},\"protocol\":{js(r.version)},\"status\":{e.status},\"bytes\":{bytes},\"duration_ms\":{Json.Num(ms).to_text()},\"tls\":{r.tls}{user},\"referer\":{js(r.header("referer") else "")},\"user_agent\":{js(r.header("user-agent") else "")}{upstream}{notes}}"
+    "\{\"time\":\"{iso(time.now_ms())}\",\"remote_ip\":{js(r.remote_ip())},\"host\":{js(r.host)},\"method\":{js(r.method)},\"uri\":{js(r.target)},\"protocol\":{js(r.version)},\"status\":{e.status},\"bytes\":{sent},\"duration_ms\":{Json.Num(ms).to_text()},\"tls\":{r.tls}{user},\"referer\":{js(r.header("referer") else "")},\"user_agent\":{js(r.header("user-agent") else "")}{upstream}{notes}}"
 
 ## `s` as a JSON string.
 fn js(s str) str
@@ -297,7 +297,7 @@ fn iso(ms int) str
     "{y:04}-{m:02}-{d:02}T{s / 3600:02}:{s % 3600 / 60:02}:{s % 60:02}.{ms % 1000:03}Z"
 
 ## A custom template: request placeholders plus the log-only ones.
-fn template(t str, req msg.Request, reply msg.Reply, bytes int, ms float) str
+fn template(t str, req msg.Request, reply msg.Reply, sent int, ms float) str
     if not t.contains("\{")
         return route.expand(t, req, route.Vars())
     # Log-only placeholders are filled in first, their values with braces
@@ -313,7 +313,7 @@ fn template(t str, req msg.Request, reply msg.Reply, bytes int, ms float) str
             rest = rest.slice(2, rest.len())
             continue
         end := rest.find("}") else break
-        if got := log_value(rest.slice(1, end), req, reply, bytes, ms)
+        if got := log_value(rest.slice(1, end), req, reply, sent, ms)
             out.push(got.replace("\{", "\{\{").replace("}", "}}"))
         else
             out.push(rest.slice(0, end + 1))
@@ -322,11 +322,11 @@ fn template(t str, req msg.Request, reply msg.Reply, bytes int, ms float) str
     route.expand(out.join(""), req, route.Vars())
 
 ## A log-only placeholder's value, or none for a request placeholder.
-fn log_value(name str, req msg.Request, e msg.Reply, bytes int, ms float) str?
+fn log_value(name str, req msg.Request, e msg.Reply, sent int, ms float) str?
     up := e.upstream != ""
     match name
         "status" => "{e.status}"
-        "bytes_sent" => "{bytes}"
+        "bytes_sent" => "{sent}"
         "duration" => "{ms}"
         "duration_s" => seconds(ms)
         "request_line" => request_line(req)

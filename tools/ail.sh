@@ -8,8 +8,8 @@
 # AIL_SRC=DIR uses an existing kksimp/ail checkout instead of that clone (it is moved to the pinned commit).
 #
 # AIL builds itself from a published seed (AIL ADR 0855). Some hosts can't reach the seed mirror; for those this
-# script falls back to the oldest seed on GitHub releases and rebuilds the compiler at each later seed's commit
-# until it reaches the pin (the "seed chain", about a minute per step).
+# script starts from the compiler in AIL's ready-built release instead, and rebuilds it at each later seed's commit
+# if the pin needs that (the "seed chain").
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pin="$(head -n 1 "$root/.ail-version")"
@@ -29,31 +29,38 @@ if [ "$(git -C "$src" rev-parse HEAD)" != "$pin" ]; then
     say "AIL at $pin"
 fi
 
-# The seed chain: the GitHub seed, then the commit each later seed was cut from. Only used when fetch-seed fails.
-CHAIN_SEED=seed-2026.11.21a
-CHAIN_COMMITS="b0f34391 94c2607b f084d30a cdb9660a 5eff19eb c4a731875^ 555977a9 eae20bf9 266f882b 04f4f2a2 96bce25a bb65a7ec 41f4c4f0 418e40c5 65f678f7 f7a785d4 d2a59896 3c0ffe21 ec9e770c dd69fd06 a5178c49"
+# The seed chain: the compiler from AIL's ready-built release, then the commit each later seed was cut from, if
+# the pin needs any (none so far). Only used when fetch-seed fails.
+CHAIN_RELEASE=v0.3.0
+CHAIN_COMMITS=""
 
 seed_chain() {
-    local want_tag work prev n c wt out asset id
+    local want_tag work prev n c wt out name id
     want_tag="$(head -n 1 "$src/tools/release/SEED_TAG")"
     case "$(uname -s)-$(uname -m)" in
-        Linux-x86_64) asset=ail-seed-x86_64-linux ;;
-        Linux-aarch64 | Linux-arm64) asset=ail-seed-aarch64-linux ;;
-        Darwin-arm64) asset=ail-seed-aarch64-macos ;;
+        Linux-x86_64) name=ail-$CHAIN_RELEASE-linux-x64 ;;
+        Linux-aarch64 | Linux-arm64) name=ail-$CHAIN_RELEASE-linux-arm64 ;;
+        Darwin-arm64) name=ail-$CHAIN_RELEASE-macos-arm64 ;;
         *) echo "ail.sh: no seed for $(uname -s) $(uname -m)" >&2; exit 2 ;;
     esac
     work="$cache/seed-chain"
     rm -rf "$work"; mkdir -p "$work"
-    say "seed mirror unreachable: rebuilding through the seed chain from $CHAIN_SEED"
-    if command -v gh >/dev/null 2>&1; then
-        id="$(gh api "repos/kksimp/ail/releases/tags/$CHAIN_SEED" --jq ".assets[] | select(.name == \"$asset\") | .id")"
-        gh api -H "Accept: application/octet-stream" "repos/kksimp/ail/releases/assets/$id" > "$work/seed"
-    else
-        curl -fsSL -o "$work/seed" "https://github.com/kksimp/ail/releases/download/$CHAIN_SEED/$asset"
-    fi
-    chmod +x "$work/seed"
-    git -C "$src" rev-parse --is-shallow-repository | grep -q true && git -C "$src" fetch -q --unshallow origin
-    prev="$work/seed"; n=0
+    say "seed mirror unreachable: starting from the compiler in AIL's $CHAIN_RELEASE release"
+    for f in "$name.tar.gz" SHA256SUMS; do
+        if command -v gh >/dev/null 2>&1; then
+            id="$(gh api "repos/kksimp/ail/releases/tags/$CHAIN_RELEASE" --jq ".assets[] | select(.name == \"$f\") | .id")"
+            gh api -H "Accept: application/octet-stream" "repos/kksimp/ail/releases/assets/$id" > "$work/$f"
+        else
+            curl -fsSL -o "$work/$f" "https://github.com/kksimp/ail/releases/download/$CHAIN_RELEASE/$f"
+        fi
+    done
+    (cd "$work" && grep " $name.tar.gz\$" SHA256SUMS > sum &&
+        if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sum >/dev/null; else shasum -a 256 -c sum >/dev/null; fi) ||
+        { echo "ail.sh: $name.tar.gz does not match SHA256SUMS" >&2; exit 1; }
+    tar -xzf "$work/$name.tar.gz" -C "$work" "ail-$CHAIN_RELEASE/.native/ail"
+    prev="$work/ail-$CHAIN_RELEASE/.native/ail"; n=0
+    [ -z "$CHAIN_COMMITS" ] || ! git -C "$src" rev-parse --is-shallow-repository | grep -q true ||
+        git -C "$src" fetch -q --unshallow origin
     for c in $CHAIN_COMMITS; do
         n=$((n + 1)); wt="$work/wt$n"; out="$work/c$n"
         git -C "$src" worktree add -f --detach "$wt" "$c" >/dev/null 2>&1

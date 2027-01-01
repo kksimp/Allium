@@ -48,8 +48,8 @@ Fuzzing and the review that went with it in December 2026 found and fixed:
   a 16 KB HEADERS frame that names one 4 KB table entry thousands of times
   decoded to megabytes of fields, which were then joined in quadratic time.
   One request could take minutes of CPU. The AIL fix bounds header lists at
-  the 64 KB Allium announces; Allium takes it with its next AIL pin. Allium
-  itself now holds HTTP/2 and HTTP/3 fields to the same count and size
+  the 64 KB Allium announces. Allium
+  itself also holds HTTP/2 and HTTP/3 fields to the same count and size
   limits as an HTTP/1.1 head.
 - **HTTP/3 request bodies** were held whole, with no limit, until the
   request ended, and each DATA piece copied the body so far. Worse, every
