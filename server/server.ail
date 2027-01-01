@@ -1422,15 +1422,15 @@ fn challenge(sh Shared, req msg.Request) msg.Reply?
 fn route_of(t Target, live Live) int
     if t.chosen.id < live.plan.routes.len() then t.chosen.id else 0
 
-fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, bytes int)
+fn log_one(sh Shared, live Live, t Target, req msg.Request, reply msg.Reply, sent int)
     ms := (time.mono_ns() - req.start_ns).to_float() / 1000000.0
     site := if t.site >= 0
         and t.site < live.plan.sites.len() then live.plan.sites[t.site].name else "-"
-    count(sh.metrics, site, reply.status, ms, bytes)
-    end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, bytes)
+    count(sh.metrics, site, reply.status, ms, sent)
+    end_trace(sh.spans, sh.spans_dropped, req, reply.status, site, sent)
     if log_to(live.plan.routes[route_of(t, live)], live.plan.global) == "off"
         return
-    record(sh.logs, live.plan.routes[route_of(t, live)], live.plan.global, req, reply, bytes, ms)
+    record(sh.logs, live.plan.routes[route_of(t, live)], live.plan.global, req, reply, sent, ms)
 
 ## HTTP/2 (RFC 9113) through `std.net.http2`: each stream becomes a
 ## request, answered by the same code as HTTP/1.1.

@@ -154,18 +154,18 @@ pub fn Recovery.on_ack(
         if p.pn == largest and acked.any(|x| x.ack_eliciting) and not self.stale
             self.rtt.sample(now - p.at_us, ack_delay, max_ack_delay, confirmed)
             rtt = now - p.at_us
-    mut bytes := 0
+    mut total := 0
     mut probe := -1
     for p in acked
         if p.probe
             probe = p.pn
         if p.ack_eliciting
             self.in_flight -= p.size
-            bytes += p.size
+            total += p.size
             if not self.bbr
                 self.on_acked_cc(p)
-    if self.bbr and bytes > 0
-        self.on_acked_bbr(acked, bytes, rtt, now)
+    if self.bbr and total > 0
+        self.on_acked_bbr(acked, total, rtt, now)
     lost := self.detect_lost(now)
     self.pto_count = 0
     AckResult(acked: acked.len(), probe: probe, lost: lost)
@@ -260,13 +260,13 @@ fn Recovery.on_acked_cc(mut self, p Sent)
 ## BBR's part of an ACK: a delivery rate sample from the newest packet
 ## acknowledged (the larger of its send and ACK intervals, so neither a
 ## burst of sends nor of ACKs inflates it), then the model and the window.
-fn Recovery.on_acked_bbr(mut self, acked List[Sent], bytes int, rtt int, now int)
+fn Recovery.on_acked_bbr(mut self, acked List[Sent], total int, rtt int, now int)
     mut newest := acked[0]
     for p in acked
         if p.delivered > newest.delivered
             or (p.delivered == newest.delivered and p.at_us > newest.at_us)
             newest = p
-    self.delivered += bytes
+    self.delivered += total
     self.delivered_at = now
     send_span := newest.at_us - newest.first_at
     ack_span := now - newest.delivered_at
@@ -274,8 +274,8 @@ fn Recovery.on_acked_bbr(mut self, acked List[Sent], bytes int, rtt int, now int
     rate := if span > 0 then (self.delivered - newest.delivered) * 1000000 / span else -1
     self.first_at = newest.at_us
     self.b.on_ack(rate, rtt, self.delivered, newest.delivered, self.in_flight, self.mss, now)
-    self.b.on_acked(bytes, self.cwnd, now)
-    self.cwnd = self.b.window(self.cwnd, bytes, self.mss, 10 * self.mss)
+    self.b.on_acked(total, self.cwnd, now)
+    self.cwnd = self.b.window(self.cwnd, total, self.mss, 10 * self.mss)
 
 ## The pacing rate in bytes a round trip of `srtt` (RFC 9002 7.7): BBR's,
 ## or about the window a round trip, twice that in slow start and 1.25
