@@ -1201,6 +1201,9 @@ struct On
     here str
     ## The `Date` value of the connection's HTTP/2 replies, made once a second.
     clock Mutex[Clock]
+    ## The thread an HTTP/2 connection began on, whose lane of ready replies it
+    ## uses (server/ready_h2.ail).
+    thread int = 0
 
 ## Answers requests with one configuration, `live`. True when a reload
 ## happened: the head already read is in `next`, for a round with the new
@@ -1442,11 +1445,28 @@ fn serve_h2(conn net.Conn, index int, sh Shared, early bytes, peer str, ver int,
         client: if tls_ver == "" then "" else conn.client_name(),
         here: conn.local(),
         clock: Mutex(Clock()),
+        thread: task.worker(),
     )
     # Each stream reads the configuration and its context in place
     # (`Live.ctxs`); a stream after a reload takes the new ones.
     # Extended CONNECT carries WebSockets over HTTP/2 (RFC 8441, server/ws.ail).
-    opts := http2.ServeOpts(early: early, extended_connect: true, parallel: true, fields_only: true)
+    mut opts := http2.ServeOpts(
+        early: early,
+        extended_connect: true,
+        parallel: true,
+        fields_only: true,
+    )
+    if live.ctxs[index].ready.any(|s| s.on)
+        # Files answered a moment ago go out with no task of their own (server/ready.ail).
+        opts.at_once = http2.AtOnce(
+            ask: |fields| if sh.version.load() == ver then h2_ready(
+                fields,
+                sh,
+                on,
+                live,
+                live.ctxs[index],
+            ) else none,
+        )
     http2.serve_streams_with(conn, opts, |s| h2_stream_in(
         s,
         index,
@@ -1552,6 +1572,8 @@ fn h2_answer(s http2.Stream, index int, sh Shared, on On, live Live, ctx Ctx)
         reply.headers.push(alt)
     sent := h2_send(s, on, method, reply)
     sh.inflight.add(-1)
+    if t.site >= 0 and ctx.ready[t.site].on and body.len() == 0 and plain_fields(s.fields, ctx)
+        keep_ready_h2(ctx, t.site, req, t.chosen.id, reply, on)
     log_one(sh, live, t, req, reply, sent)
 
 ## Answers an extended CONNECT for a WebSocket: with a tunnel, `200` and

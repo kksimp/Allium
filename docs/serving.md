@@ -525,8 +525,9 @@ the usual way, with the same reply. For a larger file only the head of the reply
 file is still looked up and opened for every request, and one whose size or modification
 time changed takes the usual way. Each worker thread keeps its own replies, so cores do
 not wait for one another, and up to 32 MiB of them are kept per port.
-Over HTTP/3 the same sites keep replies for files of up to 64 KB, by the same rules. Such a
-reply is sent by the task that reads the connection, with no task of its own for the request.
+Over HTTP/2 and HTTP/3 the same sites keep replies for files of up to 64 KB, by the same
+rules. Such a reply is sent by the task that serves the connection, with no task of its own
+for the request.
 `allium_ready_replies_total` counts the requests answered so.
 
 `try` lists paths to test in order; the first that names an existing file (or,

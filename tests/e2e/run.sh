@@ -1173,7 +1173,7 @@ if command -v python3 >/dev/null; then
     {
         printf 'global\n    bind 127.0.0.1\n    metrics 127.0.0.1:%s\n' $((rs + 2))
         for i in 0 1; do
-            printf ':%s\n    root %s/ready\n    files\n    log %s/logs/ready%s.log format json\n' $((rs + i)) "$work" "$work" "$i"
+            printf ':%s\n    root %s/ready\n    files\n    http2 on\n    log %s/logs/ready%s.log format json\n' $((rs + i)) "$work" "$work" "$i"
             [ "$i" = 1 ] && echo '    compress off'
             printf '    /sub/*\n        index index.html\n'
         done

@@ -384,8 +384,13 @@ pub fn frames_len(frames List[Frame]) int
         n += frame_len(f)
     n
 
-## The wire form of `frames`, built with one copy of the data they carry.
-@allow("expr.match.3") pub fn frames_bytes(frames List[Frame]) bytes
+## The wire form of `frames`.
+pub fn frames_bytes(frames List[Frame]) bytes
+    bytes.concat(frames_parts(frames))
+
+## The wire form of `frames` in pieces, in order; the data they carry is not
+## copied.
+@allow("expr.match.3") pub fn frames_parts(frames List[Frame]) List[bytes]
     mut parts := List[bytes]()
     # The frames, and the starts of frames, since the last data.
     mut small := List[u8]()
@@ -397,11 +402,9 @@ pub fn frames_len(frames List[Frame]) int
                 small.clear()
                 parts.push(data)
             _ => put_frame(mut small, f)
-    if parts.len() == 0
-        return bytes.from_list(small)
     if small.len() > 0
         parts.push(bytes.from_list(small))
-    bytes.concat(parts)
+    parts
 
 ## A STREAM frame up to its data, always with its length, so more frames
 ## may follow.

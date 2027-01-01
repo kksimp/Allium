@@ -1,0 +1,124 @@
+## The short path for static files and cache hits (server/ready.ail) over HTTP/2.
+use http1
+use msg
+use mw
+use route
+use std.net.http2
+
+## The reply kept for the HTTP/2 request `fields`, counted and logged as sent;
+## none when the full path must answer. It runs on the connection's own task
+## (std.net.http2.19), so it never waits for a file.
+fn h2_ready(fields List[http2.Field], sh Shared, on On, live Live, ctx Ctx) http2.Answer?
+    if not plain_fields(fields, ctx)
+        return none
+    mut req := h2_plain(fields, on, live, ctx) else return none
+    site := ctx.port.site_for(req.host)
+    if site < 0 or not ctx.ready[site].on
+        return none
+    if http1.fields_over(req.headers, live.limits) != none
+        return none
+    now := time.now_ms()
+    mut date := ""
+    with on.clock as mut c
+        tick(mut c, now)
+        date = c.date
+    key := ready_key(ctx.ready[site], req)
+    mut out := no_answer()
+    mut sent := 0
+    mut id := 0
+    mut reply := msg.Reply(status: 200, handler: "files")
+    with ctx.ready[site].lanes[ready_lane(ctx.ready[site], on.thread, LANE_H2)] as mut m
+        if r := m.get(key)
+            if now < r.until and r.changes == ctx.cache.changes.load()
+                out = r.answer
+                reply.handler = r.handler
+                if r.date != date
+                    out = dated(r, date)
+                    m[key].answer = out
+                    m[key].date = date
+                sent = r.sent
+                id = r.route
+                if ctx.ready[site].log_headers
+                    reply.headers = r.headers
+    a := out else return none
+    real_client(mut req, live.plan.global)
+    req.country = mw.country_of(live.geo, req.remote_ip())
+    begin_trace(mut req, live.plan.global)
+    sh.metrics.ready.add(1)
+    log_one(sh, live, Target(site: site, chosen: route.Chosen(id: id)), req, reply, sent)
+    a
+
+fn no_answer() http2.Answer?
+    none
+
+## The request of a plain `GET` with `fields`, as `h2_answer` makes it; none
+## when it has no `:authority` or a bad path or host.
+fn h2_plain(fields List[http2.Field], on On, live Live, ctx Ctx) msg.Request?
+    start := time.mono_ns()
+    mut target := ""
+    mut authority := ""
+    mut headers := List[msg.Header]()
+    headers.reserve(fields.len())
+    for f in fields
+        if f.name == ":path"
+            target = f.value
+        elif f.name == ":authority"
+            authority = f.value
+        elif not f.name.starts_with(":")
+            headers.push(msg.Header(name: f.name, value: f.value))
+    if authority == ""
+        return none
+    if not headers.any(|h| h.name == "host")
+        headers.push(msg.Header(name: "host", value: authority))
+    q := target.find("?") else target.len()
+    path := http1.normalize(target.slice(0, q)) else return none
+    host := http1.host_name(authority) else return none
+    msg.Request(
+        method: "GET",
+        target: target,
+        path: path,
+        query: if q < target.len() then target.slice(q + 1, target.len()) else "",
+        version: "HTTP/2",
+        headers: headers,
+        host: host,
+        peer: on.peer,
+        tls: ctx.port.tls,
+        port: ctx.port.port,
+        tls_version: on.tls_ver,
+        client_name: on.client,
+        local: local_addr(on.here, live.bind, ctx.port.port),
+        start_ns: start,
+    )
+
+## The HTTP/2 reply `r` with the date `date`.
+fn dated(r Ready, date str) http2.Answer?
+    mut fs := r.fields
+    fs[1].value = date
+    a := http2.answer_of(200, fs, r.whole) else return none
+    a
+
+## Keeps `r`, the full path's reply over HTTP/2 to the plain `GET` `req`, sent on
+## `on`, when it may be sent again and is held in memory.
+fn keep_ready_h2(ctx Ctx, site int, req msg.Request, id int, r msg.Reply, on On)
+    until := again_until(req, r, ctx)
+    body := kept_body(r) else return
+    if until == 0
+        return
+    rs := ctx.ready[site]
+    fields := h2_reply_fields(r, on)
+    a := http2.answer_of(200, fields, body) else return
+    add_ready(rs, ready_key(rs, req), ready_lane(rs, on.thread, LANE_H2), Ready(
+        until: until,
+        changes: changes_of(r, ctx),
+        handler: r.handler,
+        whole: body,
+        date: fields[1].value,
+        date_at: 0,
+        file: "",
+        mtime: r.file_mtime,
+        sent: body.len(),
+        route: id,
+        headers: if rs.log_headers then r.headers else [],
+        fields: fields,
+        answer: a,
+    ))

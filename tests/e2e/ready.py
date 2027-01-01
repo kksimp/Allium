@@ -86,6 +86,84 @@ def plain(path):
     return f"GET {path} HTTP/1.1\r\nhost: x\r\n\r\n".encode()
 
 
+def frame(kind, flags, stream, data=b""):
+    return len(data).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + data
+
+
+def ask2(port, requests):
+    """The replies to `requests` (method, path, headers), one after another on one
+    HTTP/2 connection without TLS: each header block without its date, and the body."""
+    out = []
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.settimeout(5)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0))
+        data = b""
+        for i, (method, path, headers) in enumerate(requests):
+            stream = 2 * i + 1
+            block = b""
+            pseudo = [(":method", method), (":scheme", "http"), (":path", path), (":authority", f"x:{port}")]
+            for k, v in pseudo + headers:
+                # A literal field with a new name, never indexed (RFC 7541 6.2.2).
+                block += b"\0" + bytes([len(k)]) + k.encode() + bytes([len(v)]) + v.encode()
+            s.sendall(frame(1, 5, stream, block))
+            head, body, ended = b"", b"", False
+            while not ended:
+                while len(data) < 9 or len(data) < 9 + int.from_bytes(data[:3], "big"):
+                    got = s.recv(65536)
+                    if not got:
+                        return out + [("closed", data)]
+                    data += got
+                n, kind, flags = int.from_bytes(data[:3], "big"), data[3], data[4]
+                payload, data = data[9:9 + n], data[9 + n:]
+                if kind == 1:
+                    head += payload
+                elif kind == 0:
+                    body += payload
+                    if n:
+                        s.sendall(b"".join(frame(8, 0, x, n.to_bytes(4, "big")) for x in (0, stream)))
+                elif kind in (3, 7):
+                    return out + [("reset", payload)]
+                ended = kind in (0, 1) and flags & 1
+            dates = re.findall(rb"\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT", head)
+            # The first is `date`, the second `last-modified`.
+            if not dates or abs(email.utils.parsedate_to_datetime(dates[0].decode()).timestamp() - time.time()) > 3:
+                return out + [("bad date", head)]
+            out.append((head.replace(dates[0], b"", 1).replace(b":%d" % port, b":PORT"), body))
+    return out
+
+
+def over_http2():
+    """What differs between the two sites over HTTP/2, or ""."""
+    extra = [
+        [], [("range", "bytes=0-9")], [("if-none-match", "*")], [("accept-encoding", "gzip, br")],
+        [("content-length", "0")], [("x-a", "b"), ("user-agent", "t")],
+    ]
+    before = ready_count()
+    n = 0
+    for method in ("GET", "HEAD", "POST"):
+        for path in PATHS:
+            for h in extra:
+                p = ("GET", path, [])
+                reqs = [p, p, (method, path, h), p]
+                short, full = ask2(SHORT, reqs), ask2(FULL, reqs)
+                if len(short) != 4 or short[-1][0] == "closed":
+                    return f"no answer over HTTP/2 for {method} {path} {h}: {short}"
+                if short != full:
+                    return f"different over HTTP/2 for {method} {path} {h}: {short} and {full}"
+                n += 1
+    if ready_count() - before < n:
+        return f"the short path answered only {ready_count() - before} of {4 * n} over HTTP/2"
+    # A kept reply gets the date of each new second.
+    for _ in range(3):
+        time.sleep(0.5)
+        got = ask2(SHORT, [("GET", "/a.bin", [])] * 5)
+        if len(got) != 5 or got[-1][0] in ("bad date", "closed"):
+            return f"over HTTP/2: {got[-1]}"
+        ask2(FULL, [("GET", "/a.bin", [])] * 5)
+    return ""
+
+
 def ready_count():
     text = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
         f"http://127.0.0.1:{METRICS}/metrics").read().decode()
@@ -139,6 +217,8 @@ def main():
         return f"of 100 closing requests only {closed_ready} used the short path"
     if ready_count() - before < len(cases):
         return f"the short path answered only {ready_count() - before}"
+    if bad := over_http2():
+        return bad
     # The log is written by its own task, so it may come a little later.
     a = b = []
     for _ in range(50):
@@ -167,11 +247,13 @@ def main():
         return "a replaced large file was sent old"
     # A replaced file is seen within `valid` (1 s).
     ask(SHORT, [plain("/x.json")])
+    ask2(SHORT, [("GET", "/x.json", [])])
     with open(os.path.join(WWW, "new"), "w") as f:
         f.write("[1, 2, 3]")
     os.replace(os.path.join(WWW, "new"), os.path.join(WWW, "x.json"))
     deadline = time.time() + 1.3
-    while ask(SHORT, [plain("/x.json")])[0][1] != b"[1, 2, 3]":
+    while (ask(SHORT, [plain("/x.json")])[0][1] != b"[1, 2, 3]"
+           or ask2(SHORT, [("GET", "/x.json", [])])[0][1] != b"[1, 2, 3]"):
         if time.time() > deadline:
             return "a replaced file is still sent old after 1.3 s"
         time.sleep(0.05)
